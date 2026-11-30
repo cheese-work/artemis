@@ -141,6 +141,9 @@ def test_create_draft_validation(store: AgentReleaseStore) -> None:
             store.create_draft(version, all_targets())
     with pytest.raises(InvalidRelease):
         store.create_draft("2.0.0", [artifact(), artifact()])  # duplicate target
+    for malformed in (None, "linux/amd64", 7, ["linux", "amd64"]):
+        with pytest.raises(InvalidRelease):
+            store.create_draft("2.0.0", [malformed])
     store.create_draft("2.0.0", [artifact(size=128 * 1024 * 1024)])
 
 

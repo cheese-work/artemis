@@ -100,7 +100,9 @@ def _parse_version(version: object) -> tuple[int, int, int]:
     return int(major), int(minor), int(patch)
 
 
-def _validate_artifact(item: Mapping[str, object]) -> tuple[str, str, str, int, str]:
+def _validate_artifact(item: object) -> tuple[str, str, str, int, str]:
+    if not isinstance(item, Mapping):
+        raise InvalidRelease("artifact must be a mapping")
     os_, arch = item.get("os"), item.get("arch")
     if not isinstance(os_, str) or not isinstance(arch, str) or (os_, arch) not in TARGETS:
         raise InvalidRelease(f"unsupported target {os_!r}/{arch!r}")
@@ -135,7 +137,7 @@ class AgentReleaseStore:
             raise ReleaseNotFound(version)
         return row
 
-    def create_draft(self, version: str, artifacts: Sequence[Mapping[str, object]]) -> None:
+    def create_draft(self, version: str, artifacts: Sequence[object]) -> None:
         parsed = _parse_version(version)
         rows = [_validate_artifact(item) for item in artifacts]
         if len({(row[0], row[1]) for row in rows}) != len(rows):
