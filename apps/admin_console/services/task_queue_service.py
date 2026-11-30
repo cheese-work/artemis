@@ -1551,6 +1551,9 @@ class TaskQueueService:
             )
             # Before worker_spawned: a host NACK during the wait still requeues.
             if sess_id and target.host_id and host_recording_enabled():
+                # Set first: a cancel inside the wait must still stop the assignment
+                # (request_stop on a missing row is a no-op).
+                recording_assigned = True
                 recording_assigned = await cls._assign_and_wait_for_recorder(target, str(sess_id))
             # From here a worker process may exist before it is registered: the host
             # NACK (requeue_starting) must treat this run as spawned.
@@ -1585,6 +1588,9 @@ class TaskQueueService:
             print(f"[QueueWorker] Task [{sess_id}] received cancellation signal.")
             if proc is not None and proc.returncode is None:
                 await cls._terminate_worker_process(proc)
+            # A host NACK requeue keeps the assignment for the next attempt.
+            if recording_assigned and sess_id and not task_item.get("requeue"):
+                cls._stop_recording(str(sess_id))
             raise
         except Exception:
             logger.exception(f"[QueueWorker] Unexpected error executing task [{sess_id}]")

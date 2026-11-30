@@ -247,3 +247,65 @@ async def test_nack_during_the_wait_does_not_stop_and_the_retry_reuses_the_recor
     (after_nack,) = clock.store.reconcile("host-a", 0.0)
     assert (after_nack.desired_state, after_nack.revision) == ("record", 1)
     assert clock.store.assign("host-a", "r1", 1).recording_id == first.recording_id
+
+
+def _cancel_item(tmp_path, monkeypatch):
+    snapshot = SimpleNamespace(environment={}, config_path=tmp_path / "snapshot.json")
+    config = SimpleNamespace(snapshot_for_spawn=AsyncMock(return_value=snapshot))
+    monkeypatch.setattr("apps.admin_console.services.config_store.get_config_store", lambda: config)
+    assert session_repo.create_queued_session("r1", "probe", "flash", "d1", 1.0, None)
+    item = {
+        "session_id": "r1",
+        "goal": "probe",
+        "profile": "flash",
+        "status": "starting",
+        "device_serial": "d1",
+        "ingress": "sdk",
+        "host_id": "host-a",
+    }
+    state.queue_items.append(item)
+    return item
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_the_wait_requests_stop(tmp_path, monkeypatch, clock, capture):
+    monkeypatch.setenv("ARTEMIS_HOST_RECORDING", "1")
+    item = _cancel_item(tmp_path, monkeypatch)
+    spawn = AsyncMock()
+    monkeypatch.setattr("asyncio.create_subprocess_exec", spawn)
+    release = asyncio.Event()
+    in_wait = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def block_in_wait():
+        loop.call_soon_threadsafe(in_wait.set)
+        asyncio.run_coroutine_threadsafe(release.wait(), loop).result(5)
+
+    clock.on_sleep = block_in_wait
+    task = asyncio.create_task(TaskQueueService._execute_task_item(item))
+    await asyncio.wait_for(in_wait.wait(), 5)
+    task.cancel()
+    release.set()
+    await asyncio.gather(task, return_exceptions=True)
+
+    spawn.assert_not_called()
+    (stopped,) = clock.store.reconcile("host-a", 0.0)
+    assert (stopped.desired_state, stopped.revision) == ("stop", 2)
+
+
+@pytest.mark.asyncio
+async def test_cancel_after_the_wait_requests_stop(tmp_path, monkeypatch, clock, capture):
+    monkeypatch.setenv("ARTEMIS_HOST_RECORDING", "1")
+    item = _cancel_item(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        "asyncio.create_subprocess_exec", AsyncMock(return_value=MagicMock(pid=1, returncode=0))
+    )
+    monkeypatch.setattr(TaskQueueService, "_start_output_forwarder", lambda *_args: None)
+    monkeypatch.setattr(
+        TaskQueueService, "_wait_for_worker_process", AsyncMock(side_effect=asyncio.CancelledError)
+    )
+
+    await asyncio.gather(TaskQueueService._execute_task_item(item), return_exceptions=True)
+
+    (stopped,) = clock.store.reconcile("host-a", 0.0)
+    assert (stopped.desired_state, stopped.revision) == ("stop", 2)
