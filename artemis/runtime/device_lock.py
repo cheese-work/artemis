@@ -337,13 +337,14 @@ class DeviceExecutionLock:
                     fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
                 except FileExistsError:
                     return False
+                written = False
                 try:
                     cls._write_all(fd, data)
-                except BaseException:
-                    cls._safe_unlink(path)
-                    raise
+                    written = True
                 finally:
                     os.close(fd)
+                    if not written:
+                        cls._safe_unlink(path)
             return True
         finally:
             cls._safe_unlink(temp_path)
