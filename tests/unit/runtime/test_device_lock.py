@@ -832,6 +832,30 @@ def test_hard_link_failure_falls_back_and_warns_once(monkeypatch, caplog):
     assert len([r for r in caplog.records if r.levelname == "WARNING"]) == 1
 
 
+def test_short_writes_are_completed_before_publication(monkeypatch):
+    real_write = os.write
+    monkeypatch.setattr(os, "write", lambda fd, data: real_write(fd, bytes(data)[:1]))
+    lock = DeviceExecutionLock("emulator-5554", "short-write")
+    assert lock._try_acquire_owner_lock_unguarded()
+    assert json.loads(lock.path.read_text())["token"] == lock.token
+    lock.release()
+
+
+def test_a_failed_write_publishes_nothing(tmp_path, monkeypatch):
+    real_write = os.write
+
+    def write_one_then_fail(fd, data):
+        if len(data) > 1:
+            return real_write(fd, bytes(data)[:1])
+        return 0
+
+    monkeypatch.setattr(os, "write", write_one_then_fail)
+    target = tmp_path / "record.lock"
+    with pytest.raises(OSError):
+        DeviceExecutionLock._publish_exclusive(target, {"token": "x"})
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_cleanup_removes_only_old_publication_temp_files(tmp_path):
     queue = tmp_path / "artemis-global-device.queue"
     queue.mkdir()

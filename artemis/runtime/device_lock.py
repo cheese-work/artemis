@@ -297,6 +297,15 @@ class DeviceExecutionLock:
             cls._safe_unlink(temp_path)
         return True
 
+    @staticmethod
+    def _write_all(fd: int, data: bytes) -> None:
+        """Write all of ``data`` or raise; ``os.write`` may write fewer bytes."""
+        while data:
+            written = os.write(fd, data)
+            if written <= 0:
+                raise OSError("short write while publishing lock record")
+            data = data[written:]
+
     @classmethod
     def _publish_exclusive(cls, path: Path, payload: dict) -> bool:
         """Create ``path`` with its whole record, or return False if it exists.
@@ -310,7 +319,7 @@ class DeviceExecutionLock:
         fd = os.open(temp_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         try:
             try:
-                os.write(fd, data)
+                cls._write_all(fd, data)
             finally:
                 os.close(fd)
             try:
@@ -329,7 +338,10 @@ class DeviceExecutionLock:
                 except FileExistsError:
                     return False
                 try:
-                    os.write(fd, data)
+                    cls._write_all(fd, data)
+                except BaseException:
+                    cls._safe_unlink(path)
+                    raise
                 finally:
                     os.close(fd)
             return True
