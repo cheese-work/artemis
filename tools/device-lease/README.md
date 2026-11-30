@@ -908,6 +908,12 @@ to execute, the owner journals one complete `work` manifest per leased device:
 ],"forwards":[{"direction":"reverse","local":"tcp:8765","remote":"tcp:8766"}]}
 ```
 
+For an ordinary local or managed run the broker journals a root-only `work`
+manifest at grant time (the attested binding PID/start/boot, no forwards), so no
+leader-socket `record-change` is needed to reach `verifying`. A manifest the owner
+records later for the same device supersedes it. A missing manifest, unknown
+descendant or forward, or a missing root still quarantines (CHE-10085).
+
 Spawn a worker paused at its own execution barrier, record its exact identity,
 then permit execution. The complete manifests must include the binding root's
 exact PID/start/boot identity. An omitted or mismatched root refuses recovery.
@@ -967,8 +973,26 @@ that are not group/world writable. Run `device-lease OP --help` for exact flags.
 | `write-readiness` | `--input OBSERVATIONS.json` | Validate and atomically publish per-device grants and observations |
 | `census-android-claims` | `--input CENSUS.json [--validate-reload]` | Attest a complete writer census, or preview a replacement without publishing |
 | `claim-android` | `--device-id ALIAS --owner OWNER --run-id RUN --reference AUDIT_REF` | Return owned claim ID, or refuse occupancy |
-| `release-android` | `--claim-id ID --owner OWNER --run-id RUN` | Remove only that owned claim |
+| `release-android` | `--claim-id ID --owner OWNER --run-id RUN --actor LABEL [--actor-run-id RUN]` | Remove only that exactly-owned claim and record a `claim_release` receipt |
 | `list-android-claims` | none | Read source metadata and all authoritative claim rows, including stale state |
+
+Claim deletion receipts (CHE-10235): `release-android` and the owner-consented
+claim handoff are the only two paths that delete a claim. Each successful deletion
+writes one receipt in the same SQLite transaction, through the broker audit outbox
+(`broker_audit`, exported to `leases.sqlite3.audit.jsonl`). If the receipt cannot be
+queued, the transaction rolls back and the claim stays. A wrong-owner or wrong-run
+request deletes nothing and writes no receipt. Receipt fields: `event`
+(`claim_release` or `claim_transfer`), `time`, `claim_id`, `device_id`, `agent`/`run_id`
+(the claim owner and its run), `issue` (the claim reference), `actor`, `actor_run_id`,
+`actor_verified` (always `false`), `outcome` (`deleted` or `transferred`) and, for a
+handoff, `lease_id`. For a handoff the actor is the acquiring principal and run, which
+exact-owner validation already requires to equal the claim owner and run.
+
+Trust limit: `--actor` and `--actor-run-id` are labels the caller types. Every
+process of the daemon's Unix user can claim any label, so a receipt attributes a
+deletion to a label, never to an authenticated identity. Use a label that names the
+real operator or tool; do not reuse another run's identity. Receipts are not written
+retroactively; deletions made before this change have no actor on record.
 
 A census input contains `generation` (positive integer), `observed_at` (epoch),
 `complete: true`, `writers: ["android", "artemis"]`, and `claims` (the full list of
@@ -1043,6 +1067,26 @@ inherit the same guard/database settings. Direct SDK launchers must set both.
 A guarded writer must use the configured SDK lock directory and contain the SDK
 admission check. Disabled staging must retain both wrapper environment settings
 and the exact owner-approved wrapper digest; this command never enables staging.
+
+Enumeration diagnostic (CHE-10235): when a registered, unrestricted, physical rig
+serial is missing from the shared server's `host:devices-l` answer, refresh reads
+sysfs (`/sys/bus/usb/devices`) once. It reads only `serial` and each interface's
+class/subclass/protocol, and only for serials it is looking for. A serial whose
+interface is ff/42/01 (ADB) is reported in the result as
+`enumeration_diagnostics`, for example:
+
+```json
+{"enumeration_diagnostics": [{"serial": "271b67798f1c7ece", "reason": "usb_adb_interface_present_adb_absent", "observed_at": 1795000000.0}]}
+```
+
+`reason` is `usb_adb_interface_present_adb_absent`, or `host_usb_observation_unavailable`
+(sysfs unreadable) or `host_usb_observation_stale` (older than the readiness age) for
+every missing serial. The diagnostic never makes a serial ready: it stays absent from
+`devices`, claims are kept, and every existing gate applies. ADB states `offline` and
+`unauthorized` are not enumeration gaps and add no diagnostic. It does not say why the
+phone dropped out (for example, it does not claim ENOBUFS). Detection sends no ADB or
+device command and starts no ADB server, resets no USB device or service, and
+deletes no claim.
 
 Refresh takes the shared flock from observations through both owner commits. It
 checks live service environments, reads only `host:devices-l` from the existing
@@ -1226,6 +1270,66 @@ The private leader socket remains the release boundary. `leader_id` is an
 explicit cooperative role check, not a credential. The in-process Broker's
 historical default is retained for callers outside live composition; production
 composition always requires a configured identity.
+
+### Physical claim-to-lease transfer (CHE-10283)
+
+A physical device has no startup proof, so the AVD route above cannot move its
+Android claim into a lease. `transfer-physical` is the owner-control route for
+that case. It runs on the private leader socket only. The holder socket refuses
+it. The AVD path and its `claim_handoff` rules are unchanged.
+
+```
+daemon.py --control-socket CTRL.sock transfer-physical \
+  --principal OWNER --agent-id OWNER --issue-id CHE-123 --run-id RUN \
+  --device-id a --managed-binding BINDING_ID --consent-file consent.json \
+  --actor OPERATOR --actor-run-id OPERATOR_RUN --ttl 1800 --idempotency-key KEY
+```
+
+`consent.json` is owner-only (0600) and holds exactly these keys: `claim_id`,
+`owner`, `run_id`, `census_generation`, `reference`, `device_id`, `serial`,
+`agent_id`, `issue_id` and `grant_reference`. Any missing or extra key refuses.
+The broker moves the claim only when all of these hold under the admission guard:
+
+1. `claim_id`, `owner`, `run_id` and `reference` match the live claim row, and
+   the claim owner is the request principal on the same managed run.
+2. `device_id` is the canonical ID of an unrestricted, identity-confirmed
+   physical device. `serial` is its admitted serial.
+3. `issue_id` and `agent_id` match the request and the live admission window.
+   `grant_reference` is that window's reference, and the window has not expired.
+4. `census_generation` is the current census generation and the census is fresh.
+5. No foreign SDK lock, queued ticket, reservation or other lease holds the
+   device. A queued ticket keeps its FIFO place and the claim stays put.
+
+The claim row, the new lease, the consent record and the `claim_transfer`
+receipt commit in one transaction. A failed or interrupted transaction leaves the
+claim live. A retry with the same `--idempotency-key` returns the same lease. A
+new key cannot transfer the claim twice. The lease expires with the admission
+window and the run budget, whichever is first. It adds no renewal path.
+
+**Actor attribution.** `--actor` and `--actor-run-id` name who ran the command.
+They are stored in the receipt as `actor`, `actor_run_id` and
+`actor_verified=false`, apart from the claim owner (CHE-10235). Nothing
+authenticates them.
+
+**SDK lock.** The launcher sets `ARTEMIS_DEVICE_LEASE_HANDOFF` with `phase` set
+to `work` and `generation` set to the consent `census_generation`. The broker
+checks the managed-run peer, the claim consent, the live admission window and the
+lease endpoint. It then installs the execution lock under the claim guard, and the
+SDK reads it back before it touches the device. A retry from the same peer reuses
+the lock. A second holder is refused. A foreign lock blocks the install. A lease
+alone, or a wrong `generation`, `phase`, `issue_id` or `device_id`, grants no SDK
+access. When the run ends the lease fences, and the SDK revalidation fails.
+
+**Release cleanup.** `verify-release` removes the lock file only if it still
+holds this lease's installed owner and the holder process is gone. A live
+holder blocks release with `execution_lock_busy`. A replaced or foreign lock is
+never touched.
+
+**Trust limit.** Broker, SDK and launcher share one Unix UID. The consent file,
+the actor label and the principal and run fields are cooperative controls, not
+credentials. Any process of that user can write them. The broker defends
+against stale, mismatched and racing requests. It does not defend against a
+hostile same-UID process.
 
 ## Managed Multica host binding (CHE-5868)
 

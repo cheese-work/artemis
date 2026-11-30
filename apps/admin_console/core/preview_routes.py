@@ -70,6 +70,8 @@ REAL = frozenset(
         "GET /api/runs/{session_id}/annotations/{annotation_id}/evidence",
         "GET /api/runs/{session_id}/comments",
         "POST /api/runs/{session_id}/comments",
+        "PATCH /api/runs/{session_id}/comments/{comment_id}",
+        "DELETE /api/runs/{session_id}/comments/{comment_id}",
         "GET /api/system/retention",
         "GET /api/system/storage",
         "GET /api/system/whoami",
@@ -203,6 +205,10 @@ DISABLED = frozenset(
         "POST /api/agent/challenge",
         "POST /api/agent/renew",
         "POST /api/agent/unenroll",
+        "POST /api/agent/uploads",
+        "GET /api/agent/uploads/{upload_id}",
+        "PATCH /api/agent/uploads/{upload_id}",
+        "DELETE /api/agent/uploads/{upload_id}",
         f"{WEBSOCKET} /api/agent/connect",
     }
 )
