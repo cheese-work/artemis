@@ -884,6 +884,28 @@ def test_fallback_close_error_still_removes_the_partial_record(tmp_path, monkeyp
     assert list(tmp_path.iterdir()) == []
 
 
+def test_fallback_close_error_after_a_good_write_publishes_nothing(tmp_path, monkeypatch):
+    real_close = os.close
+    closes = []
+
+    def no_link(*_args, **_kwargs):
+        raise PermissionError("no hard links here")
+
+    def close_then_raise(fd):
+        closes.append(fd)
+        real_close(fd)
+        # First close is the temp file; the fallback close raises after a whole write.
+        if len(closes) == 2:
+            raise OSError("close failed")
+
+    monkeypatch.setattr(os, "link", no_link)
+    monkeypatch.setattr(os, "close", close_then_raise)
+    with pytest.raises(OSError):
+        DeviceExecutionLock._publish_exclusive(tmp_path / "record.lock", {"token": "x"})
+    assert len(closes) == 2
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_cleanup_removes_only_old_publication_temp_files(tmp_path):
     queue = tmp_path / "artemis-global-device.queue"
     queue.mkdir()
