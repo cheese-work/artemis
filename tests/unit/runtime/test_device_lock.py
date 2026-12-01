@@ -856,6 +856,34 @@ def test_a_failed_write_publishes_nothing(tmp_path, monkeypatch):
     assert list(tmp_path.iterdir()) == []
 
 
+def test_fallback_close_error_still_removes_the_partial_record(tmp_path, monkeypatch):
+    real_write, real_close = os.write, os.close
+    calls = {"write": 0, "close": 0}
+
+    def no_link(*_args, **_kwargs):
+        raise PermissionError("no hard links here")
+
+    def fail_fallback_write(fd, data):
+        calls["write"] += 1
+        # First write fills the temp file; the fallback write on the target fails.
+        return real_write(fd, data) if calls["write"] == 1 else 0
+
+    def close_then_raise(fd):
+        calls["close"] += 1
+        real_close(fd)
+        # First close is the temp file; the fallback close raises.
+        if calls["close"] == 2:
+            raise OSError("close failed")
+
+    monkeypatch.setattr(os, "link", no_link)
+    monkeypatch.setattr(os, "write", fail_fallback_write)
+    monkeypatch.setattr(os, "close", close_then_raise)
+    with pytest.raises(OSError):
+        DeviceExecutionLock._publish_exclusive(tmp_path / "record.lock", {"token": "x"})
+    assert calls == {"write": 2, "close": 2}
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_cleanup_removes_only_old_publication_temp_files(tmp_path):
     queue = tmp_path / "artemis-global-device.queue"
     queue.mkdir()

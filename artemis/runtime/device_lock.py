@@ -342,9 +342,11 @@ class DeviceExecutionLock:
                     cls._write_all(fd, data)
                     written = True
                 finally:
-                    os.close(fd)
-                    if not written:
-                        cls._safe_unlink(path)
+                    try:
+                        os.close(fd)
+                    finally:
+                        if not written:
+                            cls._safe_unlink(path)
             return True
         finally:
             cls._safe_unlink(temp_path)
