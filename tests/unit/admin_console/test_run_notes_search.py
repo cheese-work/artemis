@@ -194,6 +194,151 @@ async def test_redacted_note_content_never_affects_read_only_results_or_counts(i
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["fts", "substring"])
+@pytest.mark.parametrize("scope", ["available", "everyone"])
+async def test_redacted_prompt_content_never_affects_read_only_results_counts_or_cursors(
+    indexed, qa, monkeypatch, mode, scope
+):
+    owner = "someone@example.com" if scope == "available" else QA
+    run = _own(
+        indexed,
+        'Login sk-abcdefghijklmnop1234 password="promptsecret99" '
+        'password="~~~~" data:image/png;base64,iVBORw0KGgoPromptImg77 gazelle',
+        owner=owner,
+    )
+    if scope == "available":
+        assert (await qa.get(f"/api/runs/{run}")).status_code == 200
+    monkeypatch.setattr(run_catalog, "search_mode", lambda conn: mode)
+
+    for probe in (
+        "sk-abcdefghijklmnop1234",
+        "abcdefghijklmnop1234",
+        "gazelle sk-abcdefghijklmnop1234",
+        "promptsecret99",
+        "iVBORw0KGgoPromptImg77",
+        "REDACTED",
+        "[REDACTED]",
+        "~~~~",
+    ):
+        response = await qa.get("/api/runs", params={"q": probe, "scope": scope})
+        assert response.status_code == 200, (mode, scope, probe, response.text)
+        body = response.json()
+        assert body["runs"] == [] and body["total"] == 0 and body["next_cursor"] is None, (
+            mode,
+            scope,
+            probe,
+        )
+        assert "sk-abcdefghijklmnop1234" not in response.text
+        assert "promptsecret99" not in response.text
+
+    visible = (await qa.get("/api/runs", params={"q": "gazelle", "scope": scope})).json()
+    assert [r["session_id"] for r in visible["runs"]] == [run] and visible["total"] == 1
+    assert visible["runs"][0]["snippet"]["field"] == "prompt"
+
+    # When another visible run genuinely matches a probe word, totals and cursors ignore the redacted prompt.
+    legit = _own(indexed, "promptsecret99 visible", owner=QA)
+    if scope == "everyone":
+        _sql(
+            indexed,
+            "UPDATE run_meta SET app_build = ? WHERE session_id = ?",
+            "promptsecret99",
+            legit,
+        )
+        _sql(
+            indexed,
+            "UPDATE sessions SET initial_goal = 'plain visible' WHERE session_id = ?",
+            legit,
+        )
+    page = (
+        await qa.get("/api/runs", params={"q": "promptsecret99", "scope": scope, "limit": 1})
+    ).json()
+    assert [r["session_id"] for r in page["runs"]] == [legit]
+    assert page["total"] == 1 and page["next_cursor"] is None
+
+
+@pytest.mark.asyncio
+async def test_open_mode_everyone_search_excludes_redacted_prompts_in_both_modes(
+    indexed, monkeypatch
+):
+    from httpx import ASGITransport, AsyncClient
+    from apps.admin_console.core.access_control import AccessIdentity, public_tier
+    from apps.admin_console.server import app
+
+    run = _own(indexed, 'deploy password="opensecret55" impala', owner="other@example.com")
+    app.dependency_overrides[public_tier] = lambda: AccessIdentity(None, False, "open", None)
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://localhost"
+        ) as client:
+            for mode in ("fts", "substring"):
+                monkeypatch.setattr(run_catalog, "search_mode", lambda conn, m=mode: m)
+                miss = (
+                    await client.get("/api/runs", params={"q": "opensecret55", "scope": "everyone"})
+                ).json()
+                assert miss["runs"] == [] and miss["total"] == 0 and miss["next_cursor"] is None
+                hit = (
+                    await client.get("/api/runs", params={"q": "impala", "scope": "everyone"})
+                ).json()
+                assert [r["session_id"] for r in hit["runs"]] == [run] and hit["total"] == 1
+    finally:
+        app.dependency_overrides.pop(public_tier, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["available", "everyone"])
+async def test_read_only_cursor_becomes_invalid_when_edited_prompt_match_is_redacted(
+    indexed, qa, scope
+):
+    owner = "someone@example.com" if scope == "available" else QA
+    older = _own(indexed, "promptcursortoken88", owner=owner, age_days=2)
+    newer = _own(indexed, "promptcursortoken88", owner=owner, age_days=1)
+    if scope == "available":
+        for sid in (older, newer):
+            assert (await qa.get(f"/api/runs/{sid}")).status_code == 200
+
+    first = (
+        await qa.get("/api/runs", params={"q": "promptcursortoken88", "scope": scope, "limit": 1})
+    ).json()
+    assert [r["session_id"] for r in first["runs"]] == [newer] and first["total"] == 2
+
+    _sql(
+        indexed,
+        "UPDATE sessions SET initial_goal = ? WHERE session_id = ?",
+        'password="promptcursortoken88"',
+        newer,
+    )
+
+    stale = await qa.get(
+        "/api/runs",
+        params={
+            "q": "promptcursortoken88",
+            "scope": scope,
+            "limit": 1,
+            "cursor": first["next_cursor"],
+        },
+    )
+    assert stale.status_code == 400 and stale.json()["error"] == "invalid_cursor"
+
+
+@pytest.mark.asyncio
+async def test_redacted_prompt_match_does_not_promote_read_only_note_hit_rank(indexed, qa):
+    older = _own(
+        indexed, 'password="ranktoken77" unrelated', owner="someone@example.com", age_days=5
+    )
+    newer = _own(indexed, "completely unrelated", owner="someone@example.com", age_days=1)
+    _comment(indexed, older, "ranktoken77 in note")
+    _comment(indexed, newer, "ranktoken77 in note")
+    for sid in (older, newer):
+        assert (await qa.get(f"/api/runs/{sid}")).status_code == 200
+
+    first = (
+        await qa.get("/api/runs", params={"q": "ranktoken77", "scope": "available", "limit": 1})
+    ).json()
+    assert [r["session_id"] for r in first["runs"]] == [newer]
+    assert first["total"] == 2 and first["next_cursor"] is not None
+
+
+@pytest.mark.asyncio
 async def test_read_only_cursor_becomes_invalid_when_edited_note_match_is_redacted(indexed, qa):
     older = _own(indexed, owner="someone@example.com", age_days=2)
     newer = _own(indexed, owner="someone@example.com", age_days=1)

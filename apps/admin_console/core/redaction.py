@@ -12,7 +12,7 @@ _IMAGE_DATA = re.compile(
 )
 
 
-_SEARCH_MASK = "[" + "~" * (len(REDACTED) - 2) + "]"
+_SEARCH_MASK = "\ufdd0" * len(REDACTED)
 
 
 def redact_image_data(value: Any, *, placeholder: str = REDACTED) -> Any:

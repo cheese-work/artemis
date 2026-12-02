@@ -222,6 +222,7 @@ class RunCatalogRepository:
         match: str | None = None,
         terms: list[str] | None = None,
         exclude_rids: Sequence[int] = (),
+        demote_goal_rids: Sequence[int] = (),
         cursor: tuple[float | None, str] | None = None,
         nulls: bool = False,
         limit: int = 50,
@@ -269,20 +270,34 @@ class RunCatalogRepository:
             )
         if match:
             rank = run_catalog.FTS_RANK_ORDER
+            rank_columns = run_catalog.FTS_RANK_COLUMNS
+            cte_params: list[Any] = []
+            if demote_goal_rids:
+                demoted = json.dumps(list(demote_goal_rids))
+                rank_columns = (
+                    "CASE WHEN m.rid IN (SELECT value FROM json_each(?)) THEN 1 "
+                    "ELSE (highlight(runs_fts, 0, char(1), char(2)) = runs_fts.prompt) END "
+                    "AS goal_miss, "
+                    "CASE WHEN m.rid IN (SELECT value FROM json_each(?)) "
+                    "THEN bm25(runs_fts, 0.0, 1.0, 1.0) "
+                    "ELSE bm25(runs_fts, 10.0, 1.0, 1.0) END AS score, "
+                    "-m.rid AS sort_rid"
+                )
+                cte_params = [demoted, demoted]
             sql = (
                 "WITH hits AS MATERIALIZED ("
-                f"SELECT m.session_id, {run_catalog.FTS_RANK_COLUMNS} "
+                f"SELECT m.session_id, {rank_columns} "
                 "FROM runs_fts JOIN run_meta m ON m.rid = runs_fts.rowid "
                 "JOIN sessions s ON s.session_id = m.session_id "
                 f"WHERE runs_fts MATCH ? AND {' AND '.join(where)}) "
                 f"SELECT {_COLUMNS} FROM hits JOIN run_meta m ON m.session_id = hits.session_id "
                 "JOIN sessions s ON s.session_id = hits.session_id"
             )
-            params.insert(0, match)
+            query_params = [*cte_params, match, *params]
             if cursor:
                 sql += f" WHERE ({rank}) > (SELECT {rank} FROM hits WHERE session_id = ?)"
-                params.append(cursor[1])
-            return f"{sql} ORDER BY {rank} LIMIT ?", [*params, limit]
+                query_params.append(cursor[1])
+            return f"{sql} ORDER BY {rank} LIMIT ?", [*query_params, limit]
         if nulls:
             where.append("s.start_time IS NULL")
             if cursor and cursor[0] is None:
@@ -322,17 +337,23 @@ class RunCatalogRepository:
                         return RunPage([], None, warnings)
                 else:
                     terms = run_catalog.substring_terms(q)
-            excluded = (
-                self._redacted_false_hits(
+            excluded: Sequence[int] = ()
+            demoted_goals: Sequence[int] = ()
+            if match and (redact_notes is not None or redact_prompt is not None):
+                excluded, demoted_goals = self._redacted_false_hits(
                     conn,
                     match,
                     redact_notes=redact_notes,
                     redact_prompt=redact_prompt,
                     **filters,
                 )
-                if match and (redact_notes is not None or redact_prompt is not None)
-                else ()
-            )
+            elif terms and redact_prompt is not None:
+                excluded = self._redacted_substring_false_hits(
+                    conn,
+                    terms,
+                    redact_prompt=redact_prompt,
+                    **filters,
+                )
             count_sql, count_params = self.list_query(
                 match=match, terms=terms, exclude_rids=excluded, count=True, **filters
             )
@@ -341,6 +362,7 @@ class RunCatalogRepository:
                 sql, params = self.list_query(
                     match=match,
                     exclude_rids=excluded,
+                    demote_goal_rids=demoted_goals,
                     cursor=decoded,
                     limit=limit + 1,
                     **filters,
@@ -363,6 +385,7 @@ class RunCatalogRepository:
                         continue
                     sql, params = self.list_query(
                         terms=terms,
+                        exclude_rids=excluded,
                         cursor=decoded,
                         nulls=nulls,
                         limit=limit + 1 - len(rows),
@@ -386,8 +409,8 @@ class RunCatalogRepository:
         redact_notes: Callable[[str | None], bool] | None = None,
         redact_prompt: Callable[[str | None], bool] | None = None,
         **filters: Any,
-    ) -> list[int]:
-        """``run_meta.rid`` rows matched in ``runs_fts`` only through redacted content."""
+    ) -> tuple[list[int], list[int]]:
+        """``(excluded_rids, demoted_goal_rids)`` for read-only FTS candidates."""
         where, params = self._filter_clauses(**filters)
         rows = conn.execute(
             "SELECT m.rid, m.session_id, m.requested_by, runs_fts.prompt, runs_fts.meta "
@@ -403,8 +426,12 @@ class RunCatalogRepository:
             or (redact_prompt is not None and redact_prompt(row["requested_by"]))
         ]
         if not candidates:
-            return []
-        notes = self._note_texts_in(conn, [row["session_id"] for row in candidates])
+            return [], []
+        notes = (
+            self._note_texts_in(conn, [row["session_id"] for row in candidates])
+            if run_catalog._notes_index_installed(conn)
+            else {}
+        )
         with closing(sqlite3.connect(":memory:")) as mem:
             mem.execute("CREATE VIRTUAL TABLE hits USING fts5(prompt, meta, notes)")
             mem.executemany(
@@ -426,13 +453,54 @@ class RunCatalogRepository:
                     for row in candidates
                 ],
             )
-            kept = {
-                r[0]
+            verified = {
+                r[0]: bool(r[1])
                 for r in mem.execute(
-                    "SELECT rowid FROM hits WHERE hits MATCH ?", (match,)
+                    "SELECT rowid, (highlight(hits, 0, char(1), char(2)) = hits.prompt) "
+                    "FROM hits WHERE hits MATCH ?",
+                    (match,),
                 ).fetchall()
             }
-        return [row["rid"] for row in candidates if row["rid"] not in kept]
+        excluded = [row["rid"] for row in candidates if row["rid"] not in verified]
+        demoted = [rid for rid, goal_miss in verified.items() if goal_miss]
+        return excluded, demoted
+
+    def _redacted_substring_false_hits(
+        self,
+        conn: sqlite3.Connection,
+        terms: list[str],
+        *,
+        redact_prompt: Callable[[str | None], bool],
+        **filters: Any,
+    ) -> list[int]:
+        """``run_meta.rid`` rows matched in substring mode only through redacted prompts."""
+        where, params = self._filter_clauses(**filters)
+        clause, term_params = run_catalog.substring_clause(terms)
+        rows = conn.execute(
+            f"SELECT m.rid, m.requested_by, s.initial_goal, ({run_catalog.META_TEXT}) AS meta "
+            "FROM sessions s JOIN run_meta m ON m.session_id = s.session_id "
+            f"WHERE {clause} AND {' AND '.join(where)}",
+            [*term_params, *params],
+        ).fetchall()
+        candidates = [row for row in rows if redact_prompt(row["requested_by"])]
+        if not candidates:
+            return []
+        patterns = [run_catalog.like_pattern(term) for term in terms]
+        check_sql = "SELECT " + " AND ".join(
+            "(? LIKE ? ESCAPE '\\' OR ? LIKE ? ESCAPE '\\')" for _ in patterns
+        )
+        excluded: list[int] = []
+        for row in candidates:
+            prompt = (
+                redact_for_search(row["initial_goal"])
+                if isinstance(row["initial_goal"], str)
+                else row["initial_goal"]
+            )
+            meta = row["meta"]
+            bind = [val for pat in patterns for val in (prompt, pat, meta, pat)]
+            if not conn.execute(check_sql, bind).fetchone()[0]:
+                excluded.append(row["rid"])
+        return excluded
 
     @staticmethod
     def _note_texts_in(

@@ -221,10 +221,11 @@ async def test_team_search_does_not_match_another_owners_secret(
     monkeypatch.setattr(run_catalog, "search_mode", lambda conn: mode)
 
     assert _run_ids(await _get(QA1, "/api/runs", q=query)) == {sid}
-    assert _run_ids(await _get(QA1, "/api/runs", scope="everyone", q=query)) == {sid}
-    for caller in (QA2, ADMIN):
+    assert _run_ids(await _get(QA1, "/api/runs", scope="everyone", q="Login")) == {sid}
+    for caller in (QA1, QA2, ADMIN):
         response = await _get(caller, "/api/runs", scope="everyone", q=query)
         assert _run_ids(response) == set()
+        assert response.json()["total"] == 0
         assert response.json()["next_cursor"] is None
     assert _run_ids(await _get(QA2, "/api/runs", scope="everyone", q=query, requester=QA1)) == set()
     assert _run_ids(await _get(QA2, "/api/runs", scope="everyone", q=" ")) == {sid}

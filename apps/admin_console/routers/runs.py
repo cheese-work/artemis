@@ -144,14 +144,9 @@ async def list_runs(
         bounds = {"since": _parse_time(since), "until": _parse_time(until)}
     except ValueError:
         return _error(400, "invalid_time", detail="since/until: epoch seconds or ISO-8601")
-    redact_notes = (
+    read_only = (
         (lambda owner: team or not scope.may_act_on(owner))
         if team or (scope.enforced and not scope.admin and scope.available)
-        else None
-    )
-    redact_prompt = (
-        (lambda owner: not scope.may_act_on(owner))
-        if scope.enforced and not scope.admin and scope.available
         else None
     )
     try:
@@ -168,8 +163,8 @@ async def list_runs(
             requester=requester,
             cursor=cursor,
             limit=limit,
-            redact_notes=redact_notes,
-            redact_prompt=redact_prompt,
+            redact_notes=read_only,
+            redact_prompt=read_only,
             **owner_filter,
             **bounds,
         )
