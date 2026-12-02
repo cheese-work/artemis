@@ -136,13 +136,111 @@ async def test_a_removed_run_note_text_is_not_returned(indexed, qa):
 
 
 @pytest.mark.asyncio
-async def test_a_read_only_run_note_snippet_is_redacted(indexed, qa):
-    run = _own(indexed, owner="someone@example.com")
+@pytest.mark.parametrize("scope", ["available", "everyone"])
+async def test_a_read_only_run_note_snippet_is_redacted(indexed, qa, scope):
+    owner = "someone@example.com" if scope == "available" else QA
+    run = _own(indexed, owner=owner)
     _comment(indexed, run, "leaked sk-abcdefghijklmnop1234 gnu")
+    if scope == "available":
+        assert (await qa.get(f"/api/runs/{run}")).status_code == 200
 
-    response = await qa.get("/api/runs", params={"q": "gnu", "scope": "everyone"})
+    response = await qa.get("/api/runs", params={"q": "gnu", "scope": scope})
 
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert [r["session_id"] for r in body["runs"]] == [run]
+    assert body["total"] == 1
+    assert body["runs"][0]["read_only"] is True
+    assert body["runs"][0]["snippet"] == {"field": "comment", "text": "leaked [REDACTED] gnu"}
     assert "sk-abcdefghijklmnop1234" not in response.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["available", "everyone"])
+async def test_redacted_note_content_never_affects_read_only_results_or_counts(indexed, qa, scope):
+    owner = "someone@example.com" if scope == "available" else QA
+    run = _own(indexed, owner=owner)
+    _comment(indexed, run, "leaked sk-abcdefghijklmnop1234 gnu")
+    _annotate(
+        indexed,
+        run,
+        'password="annotsecret99" data:image/png;base64,iVBORw0KGgoImgSecret88 narwhal',
+    )
+    if scope == "available":
+        assert (await qa.get(f"/api/runs/{run}")).status_code == 200
+
+    for probe in (
+        "sk-abcdefghijklmnop1234",
+        "abcdefghijklmnop1234",
+        "gnu sk-abcdefghijklmnop1234",
+        "annotsecret99",
+        "iVBORw0KGgoImgSecret88",
+        "REDACTED",
+    ):
+        response = await qa.get("/api/runs", params={"q": probe, "scope": scope})
+        assert response.status_code == 200, (probe, response.text)
+        body = response.json()
+        assert body["runs"] == [] and body["total"] == 0 and body["next_cursor"] is None, probe
+        assert "sk-abcdefghijklmnop1234" not in response.text
+        assert "annotsecret99" not in response.text
+
+    # When another visible run genuinely matches a probe word, counts and paging exclude the redacted note.
+    legit = _own(indexed, "annotsecret99 in my own goal")
+    page = (
+        await qa.get("/api/runs", params={"q": "annotsecret99", "scope": scope, "limit": 1})
+    ).json()
+    assert [r["session_id"] for r in page["runs"]] == [legit]
+    assert page["total"] == 1 and page["next_cursor"] is None
+
+
+@pytest.mark.asyncio
+async def test_read_only_cursor_becomes_invalid_when_edited_note_match_is_redacted(indexed, qa):
+    older = _own(indexed, owner="someone@example.com", age_days=2)
+    newer = _own(indexed, owner="someone@example.com", age_days=1)
+    comment = _comment(indexed, newer, "harmlesstoken99")
+    _comment(indexed, older, "harmlesstoken99")
+    for sid in (older, newer):
+        assert (await qa.get(f"/api/runs/{sid}")).status_code == 200
+
+    first = (
+        await qa.get("/api/runs", params={"q": "harmlesstoken99", "scope": "available", "limit": 1})
+    ).json()
+    assert [r["session_id"] for r in first["runs"]] == [newer] and first["total"] == 2
+    assert first["next_cursor"] is not None
+
+    _sql(
+        indexed,
+        "UPDATE run_comments SET body = ? WHERE comment_id = ?",
+        'password="harmlesstoken99"',
+        comment.comment_id,
+    )
+
+    stale = await qa.get(
+        "/api/runs",
+        params={
+            "q": "harmlesstoken99",
+            "scope": "available",
+            "limit": 1,
+            "cursor": first["next_cursor"],
+        },
+    )
+    assert stale.status_code == 400 and stale.json()["error"] == "invalid_cursor"
+
+
+@pytest.mark.asyncio
+async def test_snippet_for_literal_redacted_query_skips_synthetic_redaction_markers(indexed, qa):
+    run = _own(indexed, "goal sk-abcdefghijklmnop1234", owner="someone@example.com")
+    _comment(indexed, run, "older note says redacted on the receipt")
+    _comment(indexed, run, "newer note has sk-zzzzzzzzzzzzzzzz9999")
+    assert (await qa.get(f"/api/runs/{run}")).status_code == 200
+
+    body = (await qa.get("/api/runs", params={"q": "redacted", "scope": "available"})).json()
+
+    assert [r["session_id"] for r in body["runs"]] == [run]
+    assert body["runs"][0]["snippet"] == {
+        "field": "comment",
+        "text": "older note says redacted on the receipt",
+    }
 
 
 def test_editing_and_deleting_notes_keeps_the_index_current(indexed):

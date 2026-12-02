@@ -16,6 +16,8 @@
 
 import base64
 import binascii
+from collections.abc import Callable, Sequence
+from contextlib import closing
 from dataclasses import dataclass, field
 import json
 import math
@@ -24,6 +26,7 @@ import re
 import sqlite3
 from typing import Any
 
+from apps.admin_console.core.redaction import redact_for_search
 from artemis.config import TRACES_PATH
 from artemis.data_engine import run_catalog, run_snapshot
 
@@ -130,8 +133,8 @@ class RunCatalogRepository:
 
     # -- reads ----------------------------------------------------------------
 
-    def list_query(
-        self,
+    @staticmethod
+    def _filter_clauses(
         *,
         status: str | None = None,
         review: str | None = None,
@@ -147,18 +150,7 @@ class RunCatalogRepository:
         owned_only: bool = False,
         since: float | None = None,
         until: float | None = None,
-        match: str | None = None,
-        terms: list[str] | None = None,
-        cursor: tuple[float | None, str] | None = None,
-        nulls: bool = False,
-        limit: int = 50,
-        count: bool = False,
-    ) -> tuple[str, list[Any]]:
-        """SQL for one page, ranked for FTS or newest first on the start_time index.
-
-        Runs without a start time sort last; ``nulls=True`` selects that lane, which
-        ``list_runs`` queries only once the dated runs are exhausted.
-        """
+    ) -> tuple[list[str], list[Any]]:
         where = ["m.deleted_at IS NULL"]
         params: list[Any] = []
         if status:
@@ -208,6 +200,57 @@ class RunCatalogRepository:
         if until is not None:
             where.append("s.start_time < ?")
             params.append(until)
+        return where, params
+
+    def list_query(
+        self,
+        *,
+        status: str | None = None,
+        review: str | None = None,
+        app_build: str | None = None,
+        models: list[str] | None = None,
+        suite: str | None = None,
+        device: str | None = None,
+        host: str | None = None,
+        requester: str | None = None,
+        owner: str | None = None,
+        owners: list[str] | None = None,
+        shared_with: str | None = None,
+        owned_only: bool = False,
+        since: float | None = None,
+        until: float | None = None,
+        match: str | None = None,
+        terms: list[str] | None = None,
+        exclude_rids: Sequence[int] = (),
+        cursor: tuple[float | None, str] | None = None,
+        nulls: bool = False,
+        limit: int = 50,
+        count: bool = False,
+    ) -> tuple[str, list[Any]]:
+        """SQL for one page, ranked for FTS or newest first on the start_time index.
+
+        Runs without a start time sort last; ``nulls=True`` selects that lane, which
+        ``list_runs`` queries only once the dated runs are exhausted.
+        """
+        where, params = self._filter_clauses(
+            status=status,
+            review=review,
+            app_build=app_build,
+            models=models,
+            suite=suite,
+            device=device,
+            host=host,
+            requester=requester,
+            owner=owner,
+            owners=owners,
+            shared_with=shared_with,
+            owned_only=owned_only,
+            since=since,
+            until=until,
+        )
+        if exclude_rids:
+            where.append("m.rid NOT IN (SELECT value FROM json_each(?))")
+            params.append(json.dumps(list(exclude_rids)))
         if match and count:
             where.append("m.rid IN (SELECT rowid FROM runs_fts WHERE runs_fts MATCH ?)")
             params.append(match)
@@ -262,6 +305,8 @@ class RunCatalogRepository:
         q: str | None = None,
         cursor: str | None = None,
         limit: int = 50,
+        redact_notes: Callable[[str | None], bool] | None = None,
+        redact_prompt: Callable[[str | None], bool] | None = None,
         **filters: Any,
     ) -> RunPage:
         decoded = decode_cursor(cursor) if cursor else None
@@ -277,18 +322,37 @@ class RunCatalogRepository:
                         return RunPage([], None, warnings)
                 else:
                     terms = run_catalog.substring_terms(q)
+            excluded = (
+                self._redacted_false_hits(
+                    conn,
+                    match,
+                    redact_notes=redact_notes,
+                    redact_prompt=redact_prompt,
+                    **filters,
+                )
+                if match and (redact_notes is not None or redact_prompt is not None)
+                else ()
+            )
             count_sql, count_params = self.list_query(
-                match=match, terms=terms, count=True, **filters
+                match=match, terms=terms, exclude_rids=excluded, count=True, **filters
             )
             total = conn.execute(count_sql, count_params).fetchone()[0]
             if match:
                 sql, params = self.list_query(
-                    match=match, cursor=decoded, limit=limit + 1, **filters
+                    match=match,
+                    exclude_rids=excluded,
+                    cursor=decoded,
+                    limit=limit + 1,
+                    **filters,
                 )
                 rows = conn.execute(sql, params).fetchall()
                 if decoded and not rows:
                     anchor_sql, anchor_params = self.list_query(
-                        match=match, cursor=decoded, count=True, **filters
+                        match=match,
+                        exclude_rids=excluded,
+                        cursor=decoded,
+                        count=True,
+                        **filters,
                     )
                     if not conn.execute(anchor_sql, anchor_params).fetchone()[0]:
                         raise InvalidCursor("cursor is not a current search hit")
@@ -314,37 +378,101 @@ class RunCatalogRepository:
         )
         return RunPage(runs, next_cursor, warnings, total)
 
+    def _redacted_false_hits(
+        self,
+        conn: sqlite3.Connection,
+        match: str,
+        *,
+        redact_notes: Callable[[str | None], bool] | None = None,
+        redact_prompt: Callable[[str | None], bool] | None = None,
+        **filters: Any,
+    ) -> list[int]:
+        """``run_meta.rid`` rows matched in ``runs_fts`` only through redacted content."""
+        where, params = self._filter_clauses(**filters)
+        rows = conn.execute(
+            "SELECT m.rid, m.session_id, m.requested_by, runs_fts.prompt, runs_fts.meta "
+            "FROM runs_fts JOIN run_meta m ON m.rid = runs_fts.rowid "
+            "JOIN sessions s ON s.session_id = m.session_id "
+            f"WHERE runs_fts MATCH ? AND {' AND '.join(where)}",
+            [match, *params],
+        ).fetchall()
+        candidates = [
+            row
+            for row in rows
+            if (redact_notes is not None and redact_notes(row["requested_by"]))
+            or (redact_prompt is not None and redact_prompt(row["requested_by"]))
+        ]
+        if not candidates:
+            return []
+        notes = self._note_texts_in(conn, [row["session_id"] for row in candidates])
+        with closing(sqlite3.connect(":memory:")) as mem:
+            mem.execute("CREATE VIRTUAL TABLE hits USING fts5(prompt, meta, notes)")
+            mem.executemany(
+                "INSERT INTO hits (rowid, prompt, meta, notes) VALUES (?, ?, ?, ?)",
+                [
+                    (
+                        row["rid"],
+                        redact_for_search(row["prompt"])
+                        if redact_prompt is not None and redact_prompt(row["requested_by"])
+                        else row["prompt"],
+                        row["meta"],
+                        "\n".join(
+                            redact_for_search(body)
+                            if redact_notes is not None and redact_notes(row["requested_by"])
+                            else body
+                            for _field, body in notes.get(row["session_id"], ())
+                        ),
+                    )
+                    for row in candidates
+                ],
+            )
+            kept = {
+                r[0]
+                for r in mem.execute(
+                    "SELECT rowid FROM hits WHERE hits MATCH ?", (match,)
+                ).fetchall()
+            }
+        return [row["rid"] for row in candidates if row["rid"] not in kept]
+
+    @staticmethod
+    def _note_texts_in(
+        conn: sqlite3.Connection, session_ids: list[str]
+    ) -> dict[str, list[tuple[str, str]]]:
+        found: dict[str, list[tuple[str, str]]] = {}
+        if not session_ids:
+            return found
+        tables = [
+            (field, table)
+            for field, table in (("comment", "run_comments"), ("annotation", "run_annotations"))
+            if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
+            ).fetchone()
+        ]
+        if not tables:
+            return found
+        for start in range(0, len(session_ids), 400):
+            chunk = session_ids[start : start + 400]
+            marks = ", ".join("?" for _ in chunk)
+            union = " UNION ALL ".join(
+                f"SELECT '{field}' AS field, session_id, body, created_at FROM {table} "
+                f"WHERE session_id IN ({marks})"
+                for field, table in tables
+            )
+            rows = conn.execute(f"{union} ORDER BY created_at DESC", chunk * len(tables)).fetchall()
+            for row in rows:
+                found.setdefault(row["session_id"], []).append((row["field"], row["body"]))
+        return found
+
     def note_texts(self, session_ids: list[str]) -> dict[str, list[tuple[str, str]]]:
         """``(field, body)`` comments and annotations per run, newest first.
 
         Only for runs the caller already passed through the visibility join; the
         search index is never the source of a snippet.
         """
-        found: dict[str, list[tuple[str, str]]] = {}
         if not session_ids:
-            return found
-        marks = ", ".join("?" for _ in session_ids)
+            return {}
         with db_session(self.db_path) as conn:
-            tables = [
-                (field, table)
-                for field, table in (("comment", "run_comments"), ("annotation", "run_annotations"))
-                if conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
-                ).fetchone()
-            ]
-            if not tables:
-                return found
-            union = " UNION ALL ".join(
-                f"SELECT '{field}' AS field, session_id, body, created_at FROM {table} "
-                f"WHERE session_id IN ({marks})"
-                for field, table in tables
-            )
-            rows = conn.execute(
-                f"{union} ORDER BY created_at DESC", session_ids * len(tables)
-            ).fetchall()
-        for row in rows:
-            found.setdefault(row["session_id"], []).append((row["field"], row["body"]))
-        return found
+            return self._note_texts_in(conn, session_ids)
 
     def get_run(self, session_id: str, *, prefix_owners: list[str] | None = None) -> RunLookup:
         """Resolve a full id or owner-filtered prefix, including the tombstone decision."""

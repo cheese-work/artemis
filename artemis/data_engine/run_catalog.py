@@ -526,7 +526,9 @@ def substring_clause(terms: list[str], *, snapshots: bool = True) -> tuple[str, 
 _SNIPPET_RADIUS = 40
 
 
-def search_snippet(run: dict[str, Any], text: str) -> dict[str, str] | None:
+def search_snippet(
+    run: dict[str, Any], text: str, *, searchable_prompt: str | None = None
+) -> dict[str, str] | None:
     """Which field of an already-visible ``run`` matched ``text``, with the matched text.
 
     Built from the run as the API presents it (after the visibility join and redaction),
@@ -548,20 +550,29 @@ def search_snippet(run: dict[str, Any], text: str) -> dict[str, str] | None:
         ("host_id", run.get("host_id")),
     )
     for name, value in fields:
-        if isinstance(value, str) and (window := _window(value, terms)) is not None:
+        searchable = searchable_prompt if name == "prompt" else None
+        if (
+            isinstance(value, str)
+            and (window := _window(value, terms, searchable=searchable)) is not None
+        ):
             return {"field": name, "text": window}
     return None
 
 
-def note_snippet(notes: list[tuple[str, str]], text: str) -> dict[str, str] | None:
+def note_snippet(
+    notes: list[tuple[str, str]] | list[tuple[str, str, str]], text: str
+) -> dict[str, str] | None:
     """First ``(field, body)`` note holding a search term, as a snippet.
 
     ``notes`` are the already-visible run's comments and annotations, newest first,
     already redacted when the viewer is read-only; the field is ``comment`` or ``annotation``.
+    An optional third tuple item supplies non-word-masked text so ``[REDACTED]`` never matches.
     """
     terms = _fold_terms(text)
-    for name, body in notes:
-        if (window := _window(body, terms)) is not None:
+    for item in notes:
+        name, body = item[0], item[1]
+        searchable = item[2] if len(item) > 2 else None
+        if (window := _window(body, terms, searchable=searchable)) is not None:
             return {"field": name, "text": window}
     return None
 
@@ -570,10 +581,15 @@ def _fold_terms(text: str) -> list[str]:
     return [t.casefold() for t in _TERM.findall(text)][:_MAX_TERMS]
 
 
-def _window(value: str, terms: list[str]) -> str | None:
-    hits = [i for t in terms if (i := value.casefold().find(t)) >= 0]
+def _window(value: str, terms: list[str], *, searchable: str | None = None) -> str | None:
+    source = searchable if searchable is not None else value
+    hits = [i for t in terms if (i := source.casefold().find(t)) >= 0]
     if not hits:
         return None
+    if len(source) != len(value):
+        hits = [i for t in terms if (i := value.casefold().find(t)) >= 0]
+        if not hits:
+            return None
     start = max(0, min(hits) - _SNIPPET_RADIUS)
     end = min(len(value), min(hits) + _SNIPPET_RADIUS)
     return ("…" if start else "") + value[start:end] + ("…" if end < len(value) else "")

@@ -37,7 +37,7 @@ from apps.admin_console.core.ownership import (
     require_signed_in,
     scope_for,
 )
-from apps.admin_console.core.redaction import redact_image_data, redact_text
+from apps.admin_console.core.redaction import redact_for_search, redact_image_data, redact_text
 from artemis.data_engine import run_catalog
 
 try:
@@ -144,6 +144,16 @@ async def list_runs(
         bounds = {"since": _parse_time(since), "until": _parse_time(until)}
     except ValueError:
         return _error(400, "invalid_time", detail="since/until: epoch seconds or ISO-8601")
+    redact_notes = (
+        (lambda owner: team or not scope.may_act_on(owner))
+        if team or (scope.enforced and not scope.admin and scope.available)
+        else None
+    )
+    redact_prompt = (
+        (lambda owner: not scope.may_act_on(owner))
+        if scope.enforced and not scope.admin and scope.available
+        else None
+    )
     try:
         page = await asyncio.to_thread(
             run_catalog_repo.list_runs,
@@ -158,6 +168,8 @@ async def list_runs(
             requester=requester,
             cursor=cursor,
             limit=limit,
+            redact_notes=redact_notes,
+            redact_prompt=redact_prompt,
             **owner_filter,
             **bounds,
         )
@@ -165,11 +177,23 @@ async def list_runs(
         return _error(400, "invalid_cursor")
     except CatalogNotReady:
         return _error(503, "catalog_not_ready")
+    raw_prompts = {
+        run["session_id"]: run["prompt"] for run in page.runs if isinstance(run.get("prompt"), str)
+    }
     runs = [_present(run, scope, team=team) for run in page.runs]
     if q and q.strip():
         # Built from the presented page: visible runs only, prompt already redacted.
         for run in runs:
-            run["snippet"] = run_catalog.search_snippet(run, q)
+            raw_prompt = raw_prompts.get(run["session_id"])
+            run["snippet"] = run_catalog.search_snippet(
+                run,
+                q,
+                searchable_prompt=(
+                    redact_for_search(raw_prompt)
+                    if run["read_only"] and raw_prompt is not None
+                    else None
+                ),
+            )
         # A run found only by its notes: read them now, for these visible runs alone.
         unmatched = [run for run in runs if run["snippet"] is None]
         notes = await asyncio.to_thread(
@@ -178,7 +202,10 @@ async def list_runs(
         for run in unmatched:
             bodies = notes.get(run["session_id"], [])
             if run["read_only"]:
-                bodies = [(name, redact_text(redact_image_data(body))) for name, body in bodies]
+                bodies = [
+                    (name, redact_text(redact_image_data(body)), redact_for_search(body))
+                    for name, body in bodies
+                ]
             run["snippet"] = run_catalog.note_snippet(bodies, q)
     return {
         "runs": runs,
