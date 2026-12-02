@@ -1333,12 +1333,14 @@ async def test_named_stream_gets_only_its_own_runs_lifecycle_events(cloudflare):
 async def test_named_stream_gets_its_own_requeue_event_only(cloudflare):
     from apps.admin_console.core.ownership import owner_scope
 
+    assert "session_requeued" in tasks_router._RUN_BOUND_EVENTS
     one, two = _run(cloudflare, QA1), _run(cloudflare, QA2)
     stream = await _open_named_stream(
         one, owner_scope(AccessIdentity(QA1, False, "cloudflare"), "mine")
     )
     try:
         task_queue_service._broadcast_event("session_requeued", {"session_id": two})
+        task_queue_service._broadcast_event("session_requeued", {"device_serial": "d1"})
         task_queue_service._broadcast_event("session_requeued", {"session_id": one})
         event, data = await _next_event(stream)
         assert (event, data["session_id"]) == ("session_requeued", one)
@@ -1353,8 +1355,9 @@ async def test_open_mode_named_stream_gets_its_own_requeue_event_only(env):
     assert (await _next_event(stream))[0] == "info"
     try:
         task_queue_service._broadcast_event("session_requeued", {"session_id": "someone-elses"})
+        task_queue_service._broadcast_event("session_requeued", {"device_serial": "d1"})
         task_queue_service._broadcast_event("session_requeued", {"session_id": "mine"})
-        assert (await _next_event(stream))[1]["session_id"] == "mine"
+        assert (await _next_event(stream))[1].get("session_id") == "mine"
     finally:
         await stream.aclose()
 

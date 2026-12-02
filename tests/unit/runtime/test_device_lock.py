@@ -495,6 +495,31 @@ def test_queue_positions_park_pending_tickets_once():
     assert DeviceExecutionLock.queue_positions() == {}  # nothing to park on
 
 
+def test_queue_positions_dead_pending_and_dead_concrete_do_not_distort_parking(tmp_path):
+    def mark_dead(token: str) -> None:
+        ticket_file = next(p for p in _queue_files(tmp_path) if p.name.endswith(f"-{token}.wait"))
+        payload = json.loads(ticket_file.read_text(encoding="utf-8"))
+        payload["pid"] = 2**22 + 12345
+        ticket_file.write_text(json.dumps(payload), encoding="utf-8")
+
+    dead_pending = DeviceExecutionLock.reserve("t")
+    live_pending = DeviceExecutionLock.reserve("t")
+    on_a = DeviceExecutionLock.reserve("t", "A")
+    mark_dead(dead_pending)
+
+    assert DeviceExecutionLock.queue_positions() == {live_pending: 1, on_a: 2}
+
+    for tok in (dead_pending, live_pending, on_a):
+        DeviceExecutionLock.cancel_reservation(tok)
+
+    dead_b = DeviceExecutionLock.reserve("t", "B")
+    live_pending_2 = DeviceExecutionLock.reserve("t")
+    on_c = DeviceExecutionLock.reserve("t", "C")
+    mark_dead(dead_b)
+
+    assert DeviceExecutionLock.queue_positions() == {live_pending_2: 1, on_c: 2}
+
+
 def test_owner_lock_waits_for_shared_admission_guard(tmp_path, monkeypatch):
     """CHE-5297: the DLP-1 broker and Artemis lock writers share one exclusion."""
     import fcntl

@@ -455,21 +455,26 @@ class DeviceExecutionLock:
         queue_dir = get_temp_dir("device-locks") / "artemis-global-device.queue"
         if not queue_dir.exists():
             return {}
-        wait_files = sorted(queue_dir.glob("*.wait"))
-        owners = {path: cls._read_owner(path) for path in wait_files}
+        live_files: list[Path] = []
+        owners: dict[Path, DeviceLockOwner] = {}
+        for path in sorted(queue_dir.glob("*.wait")):
+            owner = cls._read_owner(path)
+            if owner is not None and cls._owner_is_alive(owner):
+                live_files.append(path)
+                owners[path] = owner
         targets = {
             cls._normalize_lock_id(o.device_id, o.lock_scope): o.lock_scope
             for o in owners.values()
-            if o is not None and cls._normalize_device_id(o.device_id) not in ("pending", "any")
+            if cls._normalize_device_id(o.device_id) not in ("pending", "any")
         }
         positions: dict[str, int] = {}
         for lock_id in sorted(targets):
             rank = 0
             for path in cls._build_device_queue(
-                wait_files, target_lock_id=lock_id, target_scope=targets[lock_id]
+                live_files, target_lock_id=lock_id, target_scope=targets[lock_id]
             ):
                 owner = owners.get(path)
-                if owner is None or owner.token in positions or not cls._owner_is_alive(owner):
+                if owner is None or owner.token in positions:
                     continue
                 rank += 1
                 positions[owner.token] = rank
