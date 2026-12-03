@@ -110,7 +110,9 @@ def mocked_session_repo(tmp_path):
 
     database = tmp_path / "sessions.db"
     StorageManager(database, tmp_path)
-    return MagicMock(db_path=database)
+    repo = MagicMock(db_path=database)
+    repo.lifecycle.db_path = database
+    return repo
 
 
 def test_paused_error_reads_persisted_reason(tmp_path):
