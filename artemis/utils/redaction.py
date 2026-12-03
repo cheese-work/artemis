@@ -94,11 +94,11 @@ _PASSWORD_HINT = re.compile(r"pass(?:word|code|wd)", re.IGNORECASE)
 _TYPED_VALUE_KEYS = frozenset({"text", "value", "input", "content", "typed_text", "input_text"})
 
 
-def _keep_head(match: re.Match[str]) -> str:
-    return f"{match.group('head')}{REDACTED}"
+def _keep_head(match: re.Match[str], placeholder: str = REDACTED) -> str:
+    return f"{match.group('head')}{placeholder}"
 
 
-def _redact_value(match: re.Match[str]) -> str:
+def _redact_value(match: re.Match[str], placeholder: str = REDACTED) -> str:
     """Replace the value but keep its quotes, so redacted JSON text stays parseable."""
     value = match.group("value")
     opener = re.match(r"\\*[\"']", value)
@@ -108,13 +108,13 @@ def _redact_value(match: re.Match[str]) -> str:
         if len(value) >= 2 * len(delimiter) and value.endswith(delimiter):
             closer = delimiter
     if match.string.startswith(
-        REDACTED, match.start("value") + len(opener.group() if opener else "")
+        (REDACTED, placeholder), match.start("value") + len(opener.group() if opener else "")
     ):
         return match.group(0)
-    return f"{match.group('head')}{opener.group() if opener else ''}{REDACTED}{closer}"
+    return f"{match.group('head')}{opener.group() if opener else ''}{placeholder}{closer}"
 
 
-def _redact_cookie(match: re.Match[str]) -> str:
+def _redact_cookie(match: re.Match[str], placeholder: str = REDACTED) -> str:
     rest = match.group("rest")
     opener = re.match(r"\\*[\"']", rest)
     quote = opener.group() if opener else match.group("lead") or ""
@@ -124,22 +124,24 @@ def _redact_cookie(match: re.Match[str]) -> str:
         end = None  # ``cookie="a=1"; b=2``: the quote closed one pair, more follow
     value, tail = (body[: end.start()], body[end.start() :]) if end else (body, "")
     head = match.group("head") + (opener.group() if opener else "")
-    tail = _COOKIE.sub(_redact_cookie, tail)  # a second header later on the same line
-    if not value.strip() or value.startswith(REDACTED):
+    tail = _COOKIE.sub(
+        lambda m: _redact_cookie(m, placeholder), tail
+    )  # a second header later on the same line
+    if not value.strip() or value.startswith((REDACTED, placeholder)):
         return f"{head}{value}{tail}"
-    return f"{head}{REDACTED}{tail}"
+    return f"{head}{placeholder}{tail}"
 
 
-def redact_text(text: str) -> str:
-    """Replace secrets in free text with ``[REDACTED]``, keeping the surrounding words."""
+def redact_text(text: str, *, placeholder: str = REDACTED) -> str:
+    """Replace secrets in free text with ``placeholder``, keeping the surrounding words."""
     if not text:
         return text
-    out = _SHAPES.sub(REDACTED, text)
-    out = _COOKIE.sub(_redact_cookie, out)
-    out = _ASSIGNMENT.sub(_redact_value, out)
+    out = _SHAPES.sub(placeholder, text)
+    out = _COOKIE.sub(lambda m: _redact_cookie(m, placeholder), out)
+    out = _ASSIGNMENT.sub(lambda m: _redact_value(m, placeholder), out)
     for pattern in _TYPED:
-        out = pattern.sub(_redact_value, out)
-    return _BEARER.sub(_keep_head, out)
+        out = pattern.sub(lambda m: _redact_value(m, placeholder), out)
+    return _BEARER.sub(lambda m: _keep_head(m, placeholder), out)
 
 
 def _mentions_password(mapping: dict[Any, Any]) -> bool:
