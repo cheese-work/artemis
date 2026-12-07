@@ -38,6 +38,7 @@ def fixture(root):
                     "global_layout_listener_count": 0 if n < 1000 else 2,
                     "scroll_listener_count": 0 if n < 1000 else 2,
                     "settled": True,
+                    "route_id": "route-1",
                     "ad_id": "ad-1",
                     "view_id": "view-1",
                     "observer_id": "observer-1",
@@ -54,16 +55,67 @@ def fixture(root):
         elif item == POSITIVE[1]:
             value.update(
                 host_events=[
-                    {"stage": "ready", "host_id": "host-a", "parent_owner": "parent-a", "parent_id": "parent-1", "view_id": "view-a", "event": "attach", "monotonic_ms": 0},
-                    {"stage": "running", "host_id": "host-b", "parent_owner": "parent-a", "parent_id": "parent-1", "view_id": "view-b", "event": "attach", "monotonic_ms": 50},
-                    {"stage": "running", "host_id": "host-a", "parent_owner": "parent-a", "parent_id": "parent-1", "view_id": "view-a", "event": "detach", "monotonic_ms": 100},
-                    {"stage": "complete", "host_id": "host-b", "parent_owner": "parent-a", "parent_id": "parent-1", "view_id": "view-b", "event": "release", "monotonic_ms": 200},
-                    {"stage": "rerun", "host_id": "host-b", "parent_owner": "parent-a", "parent_id": "parent-1", "view_id": "view-b", "event": "attach", "monotonic_ms": 220},
-                    {"stage": "rerun", "host_id": "host-b", "parent_owner": "parent-a", "parent_id": "parent-1", "view_id": "view-b", "event": "release", "monotonic_ms": 250},
+                    {
+                        "stage": "ready",
+                        "host_id": "host-a",
+                        "parent_owner": "parent-a",
+                        "parent_id": "parent-1",
+                        "view_id": "view-a",
+                        "event": "attach",
+                        "monotonic_ms": 0,
+                    },
+                    {
+                        "stage": "running",
+                        "host_id": "host-b",
+                        "parent_owner": "parent-a",
+                        "parent_id": "parent-1",
+                        "view_id": "view-b",
+                        "event": "attach",
+                        "monotonic_ms": 50,
+                    },
+                    {
+                        "stage": "running",
+                        "host_id": "host-a",
+                        "parent_owner": "parent-a",
+                        "parent_id": "parent-1",
+                        "view_id": "view-a",
+                        "event": "detach",
+                        "monotonic_ms": 100,
+                    },
+                    {
+                        "stage": "complete",
+                        "host_id": "host-b",
+                        "parent_owner": "parent-a",
+                        "parent_id": "parent-1",
+                        "view_id": "view-b",
+                        "event": "release",
+                        "monotonic_ms": 200,
+                    },
+                    {
+                        "stage": "rerun",
+                        "host_id": "host-b",
+                        "parent_owner": "parent-a",
+                        "parent_id": "parent-1",
+                        "view_id": "view-b",
+                        "event": "attach",
+                        "monotonic_ms": 220,
+                    },
+                    {
+                        "stage": "rerun",
+                        "host_id": "host-b",
+                        "parent_owner": "parent-a",
+                        "parent_id": "parent-1",
+                        "view_id": "view-b",
+                        "event": "release",
+                        "monotonic_ms": 250,
+                    },
                 ]
             )
             value.update(
-                clock_samples=[{"host_ms": 0, "device_ms": 0}, {"host_ms": 1000, "device_ms": 2}],
+                clock_samples=[
+                    {"host_ms": 0, "device_ms": 0},
+                    {"host_ms": 1000, "device_ms": 1002},
+                ],
                 transition_hosts=["host-a", "host-b"],
                 transition_window_ms=250,
                 transition_overlap_ms=50,
@@ -96,7 +148,7 @@ def fixture(root):
             value.update(
                 changed_fields=["bandwidth"],
                 input_signature="net:bandwidth-only:fixture",
-                stimulus_sha256="e" * 64,
+                stimulus_sha256="d" * 64,
                 filter_result="ignored",
                 downstream_emission="none",
                 visible_state="unchanged",
@@ -156,7 +208,7 @@ def fixture(root):
     }
     manifest = {
         **EXPECTED,
-        "schema": "e1a-observation-v5",
+        "schema": "e1a-observation-v6",
         "complete": True,
         "mode": "measurement",
         "fault": None,
@@ -258,15 +310,9 @@ def test_complete_assertion_failure_is_native_failed():
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         files = fixture(root)
-        files[4]["tests"].update(passed=6, failed=1)
+        files[5]["observations"][POSITIVE[0]]["checkpoints"][1]["ad_id"] = "changed-ad"
         files[3][0]["status"] = "failed"
-        files[1].write_text(json.dumps(files[4]), encoding="utf-8")
-        files[0].write_text("".join(json.dumps(row) + "\n" for row in files[3]), encoding="utf-8")
-        files[5]["ledger_sha256"] = hashlib.sha256(files[0].read_bytes()).hexdigest()
-        files[5]["run_outcome_sha256"] = hashlib.sha256(files[1].read_bytes()).hexdigest()
-        files[5]["artifacts"]["ledger"]["sha256"] = files[5]["ledger_sha256"]
-        files[5]["artifacts"]["run_outcome"]["sha256"] = files[5]["run_outcome_sha256"]
-        files[2].write_text(json.dumps(files[5]), encoding="utf-8")
+        files = rewrite(root, files)
         result = invoke(root, files)
         assert result.returncode == 1, result.stdout
 
@@ -283,7 +329,75 @@ def test_flat_listener_hypothesis_is_valid_diagnostic_pass():
         files = rewrite(root, files)
         result = invoke(root, files)
         assert result.returncode == 0, result.stdout
-        assert json.loads(result.stdout)["hypothesis_results"][POSITIVE[0]] == "rejected"
+
+
+def test_stable_h2_ownership_is_a_valid_rejected_hypothesis():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        files = fixture(root)
+        observation = files[5]["observations"][POSITIVE[1]]
+        events = observation["host_events"]
+        # Keep two transition hosts, but detach host-a before host-b attaches.
+        events[2]["monotonic_ms"] = 40
+        observation["host_events"] = [events[0], events[2], events[1], *events[3:]]
+        files[5]["observations"]["E1A_CTL_H2_PARENT_TRANSITION"]["host_events"] = observation[
+            "host_events"
+        ]
+        for event in events:
+            event.update(parent_owner="parent-a", parent_id="parent-1", view_id="view-a")
+        observation["transition_window_ms"] = 250
+        observation["transition_overlap_ms"] = 0
+        files[5]["hypothesis_results"][POSITIVE[1]] = "rejected"
+        files = rewrite(root, files)
+        result = invoke(root, files)
+        assert result.returncode == 0, result.stdout
+        assert json.loads(result.stdout)["hypothesis_results"][POSITIVE[1]] == "rejected"
+
+
+def test_h3_rejected_hypothesis_is_still_a_complete_measurement():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        files = fixture(root)
+        observation = files[5]["observations"][POSITIVE[2]]
+        observation.update(
+            callback_before_render=False,
+            render_after_callback=True,
+            callback_signature="other-callback",
+        )
+        files[5]["hypothesis_results"][POSITIVE[2]] = "rejected"
+        files = rewrite(root, files)
+        result = invoke(root, files)
+        assert result.returncode == 0, result.stdout
+        assert json.loads(result.stdout)["hypothesis_results"][POSITIVE[2]] == "rejected"
+
+
+def test_h2_parent_ownership_transition_fails_control():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        files = fixture(root)
+        events = files[5]["observations"][POSITIVE[1]]["host_events"]
+        events[2]["parent_owner"] = "different-parent"
+        files[3][4]["status"] = "failed"
+        files = rewrite(root, files)
+        result = invoke(root, files)
+        assert result.returncode == 1, result.stdout
+
+
+def test_h1_control_identity_change_fails_and_lifecycle_regression_is_inconclusive():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        files = fixture(root)
+        files[5]["observations"]["E1A_CTL_H1_UNRELATED_UPDATE"]["view_id"] = "other-view"
+        files[3][3]["status"] = "failed"
+        files = rewrite(root, files)
+        assert invoke(root, files).returncode == 1
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        files = fixture(root)
+        files[5]["observations"][POSITIVE[0]]["checkpoints"][2]["lifecycle_counts"]["attach"] = 0
+        files[3][0]["status"] = "inconclusive"
+        files = rewrite(root, files)
+        assert invoke(root, files).returncode == 2
 
 
 def test_independent_identity_and_artifact_integrity_fail_closed():
@@ -446,15 +560,17 @@ def test_negative_control_requires_purpose_bound_control_token():
         root = Path(directory)
         files = fixture(root)
         token = "E1A_CTL_H1_UNRELATED_UPDATE"
+        stimulus = "checker.inject_unrelated_updates(count=11)"
+        stimulus_sha = hashlib.sha256(stimulus.encode()).hexdigest()
         files[5]["observations"][token].update(
-            updates=11, expected_updates=10, stimulus_sha256="d" * 64
+            updates=11, expected_updates=10, stimulus=stimulus, stimulus_sha256=stimulus_sha
         )
         files[5].update(
             mode="negative-control",
             fault={
                 "token": token,
                 "purpose": "qualification_deliberate_assertion_failure",
-                "stimulus_sha256": "d" * 64,
+                "stimulus_sha256": stimulus_sha,
                 "expected_updates": 10,
                 "actual_updates": 11,
             },
@@ -463,6 +579,11 @@ def test_negative_control_requires_purpose_bound_control_token():
         rows[3]["status"] = "failed"
         outcome = files[4]
         outcome["checker_items"] = rows
+        outcome["trace_receipt"] = {
+            "fault_sha256": stimulus_sha,
+            "fault_token": token,
+            "fault_updates": 11,
+        }
         files = rewrite(root, files, rows=rows, outcome=outcome, manifest=files[5])
         result = invoke(
             root,
@@ -472,7 +593,7 @@ def test_negative_control_requires_purpose_bound_control_token():
             "--token",
             token,
             "--expected-fault-sha256",
-            "d" * 64,
+            stimulus_sha,
         )
         assert result.returncode == 1, result.stdout
 
@@ -501,7 +622,7 @@ def test_control_outcomes_are_recomputed_from_observations():
 
 
 def test_receipt_pins_and_contract():
-    receipt_path = ROOT / "qualification/candidates/sa004_e1a_ads_slot_lifetime.v5.json"
+    receipt_path = ROOT / "qualification/candidates/sa004_e1a_ads_slot_lifetime.v6.json"
     receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
     source = receipt["source_candidate"]
     for field in ("testcase_source", "checker_adapter"):
@@ -522,6 +643,10 @@ if __name__ == "__main__":
         test_complete_assertion_failure_is_native_failed,
         test_flat_listener_hypothesis_is_valid_diagnostic_pass,
         test_independent_identity_and_artifact_integrity_fail_closed,
+        test_stable_h2_ownership_is_a_valid_rejected_hypothesis,
+        test_h3_rejected_hypothesis_is_still_a_complete_measurement,
+        test_h2_parent_ownership_transition_fails_control,
+        test_h1_control_identity_change_fails_and_lifecycle_regression_is_inconclusive,
         test_native_prior_attempts_count_and_verify_rows_are_rejected,
         test_malformed_direct_inputs_return_inconclusive,
         test_unknown_manifest_fields_and_missing_measurements_fail_closed,

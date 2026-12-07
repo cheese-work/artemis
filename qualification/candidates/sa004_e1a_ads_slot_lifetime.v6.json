@@ -25,8 +25,8 @@
       "commit_sha": "40e6b6720702e6949e5b07db414a08dfea5d4b00"
     },
     "testcase_source": {
-      "path": "qualification/journeys/sa004_e1a_ads_slot_lifetime.v5.md",
-      "digest_sha256": "fc5e4cfa5391c40444cc1777aa0839b33f09efaa80eba651d5a8a25894e3e74c"
+      "path": "qualification/journeys/sa004_e1a_ads_slot_lifetime.v6.md",
+      "digest_sha256": "2f091a49b0efc5007d8f4448cd90bd5941a5521de21b50efa1b57e9c6ae7c1c8"
     },
     "checker_adapter": {
       "path": "qualification/tools/e1a_ledger_exit_v6.py",
@@ -47,12 +47,13 @@
         "inconclusive": 2
       },
       "evidence_identity": "adapter checks caller-supplied identities, confined files, digests, observation schemas and native row citations; Sol independently authenticates command/session and trace-source provenance",
-      "trace_resolution": "artemis.runtime.trace_store.get_existing_trace_dir(session_id); Sol independently recomputes resolved-source trace provenance",
-      "digest_sha256": "4a6505d3dd7ec481b5b73b255efcfb995b6e1491ddcfea814c805bd229c3d818"
+      "trace_resolution": "artemis.runtime.trace_store.get_existing_trace_dir(session_id); Sol independently verifies and records resolved source trace provenance, original digest and command/session binding",
+      "digest_sha256": "5d47ccf41aa03396a4c28402e6d2e9fc09ce1f98a78b657912410170ffbd830d",
+      "schema": "e1a-observation-v6"
     },
     "regression_test": {
       "path": "tests/unit/config/test_sa004_e1a_candidate_v6.py",
-      "digest_sha256": "08bfffbaa657a97b7b35fe9f31fab46e287492dc6c21337f9de6e77b2061bea2"
+      "digest_sha256": "87aee6c5d39b35c5035ef3e4447e6e63a46fc772a90ab8cd04a34e6f38a5b687"
     }
   },
   "execution_boundary": {
@@ -136,7 +137,7 @@
       "qualification negative control only when exact token-bound control assertion is sole failure": "native failed; exit 1"
     },
     "checker_adapter_tests": "tests/unit/config/test_sa004_e1a_candidate_v6.py",
-    "native_semantics": "Pinned compute_test_summary semantics: assert failure is permanent; counts are per distinct (kind,item_text). Require exactly seven assert IDs, one per required ID; this goal forbids verify and planner-only items, so reject any non-assert or unrelated pair and retired item. Reconcile counters against all rows and require exact artifact path#sha256=digest citations.",
+    "native_semantics": "Pinned assert-only goal: exactly seven distinct (kind,item_text) assertion pairs; fail is permanent; counters reconcile; verify and planner rows forbidden; native Checker compatibility NOT-RUN",
     "negative_control": {
       "token": "E1A_CTL_H1_UNRELATED_UPDATE",
       "purpose": "qualification_deliberate_assertion_failure",
@@ -144,16 +145,17 @@
       "injected_update_count": 11,
       "only_permitted_failure": true,
       "preregistration": "qualification sheet digest passed as --expected-fault-sha256; Sol verifies its source",
-      "h1_isolation": "collect settled H1 checkpoints before injecting the extra control update"
+      "h1_isolation": "collect settled H1 checkpoints before injecting the extra control update",
+      "stimulus_binding": "manifest includes exact UTF-8 stimulus bytes; adapter recomputes SHA-256 and requires matching fault sheet digest, control observation and native trace_receipt token/count/digest; Sol verifies source sheet and execution provenance"
     },
     "observation_schema": {
-      "H1": "settled listener counts and bind/create/attach/detach/release counters at updates 0/10/100/1000; fixed ad/view/observer identity; support if any listener count rises, reject if flat",
-      "H2": "ordered ready/running/complete/rerun events; host, view and parent identity/ownership; both transition hosts, measured transition and overlap durations <=350 ms; monotonic timestamps and finite <=50 ms clock uncertainty",
+      "H1": "settled listener counts and bind/create/attach/detach/release counters at updates 0/10/100/1000; fixed route/ad/view/observer identity; support if any listener count rises, reject if flat",
+      "H2": "ordered ready/running/complete/rerun events, multiple ordered lifecycle events per stage, valid attach/detach/release cycles, host/view/parent ownership, derived overlap/transition windows and paired clock uncertainty",
       "H3": "callback signature/order, filter result, downstream emission, visible state and comparator SHA-256/signature matching externally supplied --expected-comparator-sha256",
-      "H1_control": "exactly 10 unrelated updates; fixed route/ad/view/observer identities",
-      "H2_control": "same ordered host/parent lifecycle evidence as H2",
+      "H1_control": "exactly 10 unrelated updates in measurement mode; route/ad/view/observer identities equal H1, with lifecycle counters checked for monotonicity",
+      "H2_control": "same captured ordered host/parent lifecycle evidence as H2; shared evidence check, not an independent capture; fail if parent owner or parent ID changes",
       "bandwidth_control": "bandwidth-only signature and stimulus SHA-256, filter/downstream/visible-state outcomes",
-      "genuine_change_control": "transport and validation/loss signatures and SHA-256 values plus filter/downstream/visible-state outcomes"
+      "genuine_change_control": "distinct independently captured transport and validation/loss signatures and SHA-256 values plus filter/downstream/visible-state outcomes"
     }
   },
   "limits": {
@@ -221,6 +223,6 @@
       "ending_event": "a supervisor implementation and its deadline/cleanup behavior are reviewed and observed on X99, or its permitted implementation path is recorded as unavailable"
     }
   ],
-  "candidate_version": 5,
+  "candidate_version": 6,
   "candidate_identity": "SHA-256 of this immutable receipt file; compute independently before execution and supply as --expected-candidate-sha256"
 }

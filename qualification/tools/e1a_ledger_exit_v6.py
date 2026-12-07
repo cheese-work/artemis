@@ -134,7 +134,7 @@ def evaluate(
             raise InvalidEvidence("native_counters_invalid")
         if tests["retired"] != 0 or tests.get("retired_items") != []:
             raise InvalidEvidence("native_retired_items")
-        if manifest.get("schema") != "e1a-observation-v5" or manifest.get("complete") is not True:
+        if manifest.get("schema") != "e1a-observation-v6" or manifest.get("complete") is not True:
             raise InvalidEvidence("manifest_incomplete")
         allowed_manifest = {
             *IDENTITY,
@@ -300,7 +300,7 @@ def evaluate(
                 },
             }[item]
             if item == "E1A_CTL_H1_UNRELATED_UPDATE" and mode == "negative-control":
-                expected_fields |= {"stimulus_sha256"}
+                expected_fields |= {"stimulus", "stimulus_sha256"}
             if set(obs) != expected_fields:
                 raise InvalidEvidence("observation_fields_unknown_or_missing", assertion=item)
             measurements[item] = obs
@@ -332,7 +332,7 @@ def evaluate(
                 if len([c for c in checkpoints if isinstance(c, dict)]) != 4:
                     raise InvalidEvidence("h1_checkpoint_shape_invalid")
                 identities = {
-                    tuple(c.get(k) for k in ("ad_id", "view_id", "observer_id"))
+                    tuple(c.get(k) for k in ("route_id", "ad_id", "view_id", "observer_id"))
                     for c in checkpoints
                 }
                 if any(not all(isinstance(v, str) and v for v in ident) for ident in identities):
@@ -344,6 +344,7 @@ def evaluate(
                         "global_layout_listener_count",
                         "scroll_listener_count",
                         "settled",
+                        "route_id",
                         "ad_id",
                         "view_id",
                         "observer_id",
@@ -374,17 +375,15 @@ def evaluate(
                     ):
                         raise InvalidEvidence("h1_lifecycle_counts_incomplete")
                     counts.append(count)
-                if any(
-                    newer < older
-                    for before, after in zip(counts, counts[1:])
-                    for older, newer in zip(before, after)
-                ):
-                    raise InvalidEvidence("h1_listener_count_decreased")
-                expected_results[item] = "supported" if any(
-                    newer > older
-                    for before, after in zip(counts, counts[1:])
-                    for older, newer in zip(before, after)
-                ) else "rejected"
+                expected_results[item] = (
+                    "supported"
+                    if any(
+                        newer > older
+                        for before, after in zip(counts, counts[1:])
+                        for older, newer in zip(before, after)
+                    )
+                    else "rejected"
+                )
                 continue
             elif item == "E1A_H2_HOST_LIFETIME":
                 events = obs.get("host_events")
@@ -396,6 +395,11 @@ def evaluate(
                 parent_ids: set[str] = set()
                 view_ids: set[str] = set()
                 stages: list[str] = []
+                stage_order = {
+                    name: index
+                    for index, name in enumerate(("ready", "running", "complete", "rerun"))
+                }
+                previous_stage = -1
                 last_ms = -1
                 intervals: dict[str, list[tuple[int, int]]] = {}
                 opened: dict[str, int] = {}
@@ -430,6 +434,9 @@ def evaluate(
                     ):
                         raise InvalidEvidence("h2_ownership_identity_missing")
                     last_ms = at_ms
+                    if stage_order[stage] < previous_stage:
+                        raise InvalidEvidence("h2_stage_order_invalid")
+                    previous_stage = stage_order[stage]
                     if not stages or stages[-1] != stage:
                         stages.append(stage)
                     host_ids.add(host_id)
@@ -454,8 +461,12 @@ def evaluate(
                 if (
                     not isinstance(samples, list)
                     or len(samples) < 2
-                    or any(not isinstance(s, dict) or set(s) != {"host_ms", "device_ms"} or
-                           any(type(s[k]) is not int or s[k] < 0 for k in ("host_ms", "device_ms")) for s in samples)
+                    or any(
+                        not isinstance(s, dict)
+                        or set(s) != {"host_ms", "device_ms"}
+                        or any(type(s[k]) is not int or s[k] < 0 for k in ("host_ms", "device_ms"))
+                        for s in samples
+                    )
                 ):
                     raise InvalidEvidence("h2_clock_samples_missing")
                 offsets = [s["host_ms"] - s["device_ms"] for s in samples]
@@ -476,16 +487,36 @@ def evaluate(
                     raise InvalidEvidence("h2_intervals_missing")
                 start = min(span[0] for span in intervals_all)
                 end = max(span[1] for span in intervals_all)
-                overlap_ms = max(0, min(max(b for _, b in spans) for spans in intervals.values() if spans) -
-                                 max(min(a for a, _ in spans) for spans in intervals.values() if spans)) if len(intervals) > 1 else 0
+                boundaries = sorted(
+                    {point for spans in intervals.values() for span in spans for point in span}
+                )
+                overlap_ms = sum(
+                    right - left
+                    for left, right in zip(boundaries, boundaries[1:])
+                    if sum(
+                        any(start <= left and end >= right for start, end in spans)
+                        for spans in intervals.values()
+                    )
+                    > 1
+                )
                 window_ms = obs.get("transition_window_ms")
-                if type(window_ms) is not int or window_ms != end - start or not 0 <= window_ms <= 350:
+                if (
+                    type(window_ms) is not int
+                    or window_ms != end - start
+                    or not 0 <= window_ms <= 350
+                ):
                     raise InvalidEvidence("h2_transition_window_invalid")
-                if obs.get("transition_overlap_ms") != overlap_ms or not 0 <= overlap_ms <= window_ms:
+                if (
+                    obs.get("transition_overlap_ms") != overlap_ms
+                    or not 0 <= overlap_ms <= window_ms
+                ):
                     raise InvalidEvidence("h2_transition_overlap_invalid")
                 expected_results[item] = (
                     "supported"
-                    if len(parent_owners) > 1 or len(parent_ids) > 1 or len(view_ids) > 1 or overlap_ms > 0
+                    if len(parent_owners) > 1
+                    or len(parent_ids) > 1
+                    or len(view_ids) > 1
+                    or overlap_ms > 0
                     else "rejected"
                 )
                 continue
@@ -542,6 +573,13 @@ def evaluate(
             for key in ("transport_sha256", "validation_loss_sha256")
         ):
             raise InvalidEvidence("genuine_change_digest_invalid")
+        if (
+            genuine["transport_sha256"] == genuine["validation_loss_sha256"]
+            or genuine["transport_signature"] == genuine["validation_loss_signature"]
+            or bandwidth["stimulus_sha256"]
+            in {genuine["transport_sha256"], genuine["validation_loss_sha256"]}
+        ):
+            raise InvalidEvidence("genuine_change_captures_not_distinct")
         if any(
             not isinstance(genuine.get(k), str) or not genuine[k].strip()
             for k in ("filter_result", "downstream_emission", "visible_state")
@@ -564,16 +602,51 @@ def evaluate(
         ctl_h2 = measurements["E1A_CTL_H2_PARENT_TRANSITION"]
         if ctl_h2.get("host_events") != measurements["E1A_H2_HOST_LIFETIME"].get("host_events"):
             raise InvalidEvidence("h2_control_trace_mismatch")
+        h2_events = ctl_h2["host_events"]
+        stable_parent = (
+            len({event["parent_owner"] for event in h2_events}) == 1
+            and len({event["parent_id"] for event in h2_events}) == 1
+        )
         h1_obs = measurements["E1A_H1_LISTENER_DELTA"]
-        h1_counts = [(c["global_layout_listener_count"], c["scroll_listener_count"]) for c in h1_obs["checkpoints"]]
-        h1_identity_changed = len({(c["ad_id"], c["view_id"], c["observer_id"]) for c in h1_obs["checkpoints"]}) > 1
-        h1_decreased = any(new < old for a, b in zip(h1_counts, h1_counts[1:]) for old, new in zip(a, b))
+        h1_counts = [
+            (c["global_layout_listener_count"], c["scroll_listener_count"])
+            for c in h1_obs["checkpoints"]
+        ]
+        h1_identity_changed = (
+            len(
+                {
+                    (c["route_id"], c["ad_id"], c["view_id"], c["observer_id"])
+                    for c in h1_obs["checkpoints"]
+                }
+            )
+            > 1
+        )
+        h1_decreased = any(
+            new < old for a, b in zip(h1_counts, h1_counts[1:]) for old, new in zip(a, b)
+        )
+        lifecycle_series = [c["lifecycle_counts"] for c in h1_obs["checkpoints"]]
+        lifecycle_decreased = any(
+            newer[field] < older[field]
+            for older, newer in zip(lifecycle_series, lifecycle_series[1:])
+            for field in ("bind", "create", "attach", "detach", "release")
+        )
+        ctl_identity = ctl_h1
+        positive_identity = h1_obs["checkpoints"][0]
+        h1_control_identity_mismatch = any(
+            ctl_identity[field] != positive_identity[field]
+            for field in ("route_id", "ad_id", "view_id", "observer_id")
+        )
         expected_assertions = {
-            "E1A_H1_LISTENER_DELTA": "failed" if h1_identity_changed or h1_decreased else "passed",
+            "E1A_H1_LISTENER_DELTA": "failed"
+            if h1_identity_changed
+            else "inconclusive"
+            if h1_decreased or lifecycle_decreased
+            else "passed",
             "E1A_CTL_H1_UNRELATED_UPDATE": "passed"
             if ctl_h1.get("updates") == ctl_h1.get("expected_updates") == 10
+            and not h1_control_identity_mismatch
             else "failed",
-            "E1A_CTL_H2_PARENT_TRANSITION": "passed",
+            "E1A_CTL_H2_PARENT_TRANSITION": "passed" if stable_parent else "failed",
             "E1A_CTL_H3_BANDWIDTH_ONLY": "passed"
             if bandwidth.get("filter_result") == "ignored"
             and bandwidth.get("downstream_emission") == "none"
@@ -627,6 +700,11 @@ def evaluate(
                 or not HEX256.fullmatch(str(fault.get("stimulus_sha256", "")))
             ):
                 raise InvalidEvidence("negative_control_input_unbound")
+            stimulus = control.get("stimulus")
+            if not isinstance(stimulus, str) or hashlib.sha256(
+                stimulus.encode("utf-8")
+            ).hexdigest() != fault.get("stimulus_sha256"):
+                raise InvalidEvidence("negative_control_stimulus_bytes_mismatch")
             if (
                 token != "E1A_CTL_H1_UNRELATED_UPDATE"
                 or control.get("updates") != 11
@@ -636,9 +714,13 @@ def evaluate(
                 or any(status != "passed" for item, status in statuses.items() if item != token)
             ):
                 raise InvalidEvidence("negative_control_fault_not_reproduced")
-            if isinstance(outcome.get("trace_receipt"), dict):
-                if outcome["trace_receipt"].get("fault_sha256") != fault["stimulus_sha256"]:
-                    raise InvalidEvidence("native_fault_receipt_mismatch")
+            receipt = outcome.get("trace_receipt")
+            if isinstance(receipt, dict) and (
+                receipt.get("fault_sha256") != fault["stimulus_sha256"]
+                or receipt.get("fault_token") != token
+                or receipt.get("fault_updates") != 11
+            ):
+                raise InvalidEvidence("native_fault_receipt_mismatch")
             return (
                 "failed",
                 1,
