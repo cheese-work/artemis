@@ -1005,6 +1005,7 @@ class Broker:
         """Named owner supplies recovery evidence; leader verification still follows."""
         self._text(recovery_owner, evidence)
         with self.transaction() as (conn, now):
+            self._expire(conn, now)
             group = self._view(conn, lease_id)
             if conn.execute(
                 "SELECT 1 FROM broker_recovery_access WHERE lease_id=? AND ended_at IS NULL LIMIT 1",

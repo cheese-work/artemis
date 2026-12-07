@@ -281,9 +281,7 @@ class RecoveryAccessTests(unittest.TestCase):
     def test_real_managed_resolver_binds_fixture_source_to_requested_identity(self):
         group = self.quarantine()
         binding = self.real_managed_binding()
-        access = self.grant(
-            group, principal="inspector", agent_id="inspector", binding=binding
-        )
+        access = self.grant(group, principal="inspector", agent_id="inspector", binding=binding)
         self.assertEqual(json.loads(access["binding"])["binding_id"], binding["binding_id"])
 
     def test_real_managed_resolver_refuses_each_mismatched_identity_field(self):
