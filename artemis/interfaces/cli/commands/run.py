@@ -116,6 +116,8 @@ async def execute_task(
     chat_identity = os.getenv("ARTEMIS_CHAT_SESSION_ID")
     if timing_report and not assertion_exit:
         raise ValueError("timing-report requires --assertion-exit")
+    if timing_report and not (isinstance(run_id, str) and run_id.strip()):
+        raise ValueError("timing-report requires an explicit run_id")
     if assertion_exit:
         require_native_scope(profile, device_serial, locked_app_package)
     if chat_identity and not _chat_turn:
@@ -329,7 +331,7 @@ async def execute_task(
                         timing_report,
                         serial=device_serial or "",
                         package=locked_app_package or "",
-                        run_id=run_id,
+                        run_id=(run_id or "").strip(),
                     )
                 exit_code = native_assertion_exit_code(result)
                 Console().print(f"ARTEMIS_ASSERTION_EXIT={exit_code}")
@@ -516,7 +518,7 @@ def run_command(
             "--timing-report",
             help=(
                 "Optional path to a persisted cold_start_timing.json artifact to verify and "
-                "fold into native --assertion-exit evaluation."
+                "fold into native --assertion-exit evaluation. Requires --assertion-exit and --run-id."
             ),
         ),
     ] = None,
@@ -533,6 +535,8 @@ def run_command(
     is_standalone = standalone or os.environ.get("ARTEMIS_STANDALONE") == "1"
     if timing_report and not assertion_exit:
         raise typer.BadParameter("--timing-report requires --assertion-exit")
+    if timing_report and not (isinstance(run_id, str) and run_id.strip()):
+        raise typer.BadParameter("--timing-report requires --run-id")
     if assertion_exit and (not is_standalone or is_worker):
         raise typer.BadParameter("--assertion-exit requires --standalone, not a daemon worker")
     if assertion_exit:

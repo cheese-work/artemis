@@ -56,7 +56,7 @@ artemis run "<case goal with - assert: / - verify:>" \
   --timing-report ./artifacts/cold-start-base/cold_start_timing.json
 ```
 
-`artemis run` verifies the report's canonical SHA-256, `serial`, `package`, `run_id`, raw row parsing, and summary stats before folding its native `test_summary` into `native_assertion_exit_code()`.
+`artemis run` requires both `--assertion-exit` and an explicit non-empty `--run-id` whenever `--timing-report` is passed. It verifies the report's canonical SHA-256, `serial`, `package`, required `run_id`, raw row parsing, and summary stats before folding its native `test_summary` into `native_assertion_exit_code()`.
 
 ## Report schema (`artemis.cold_start_timing.v1`)
 
@@ -79,6 +79,7 @@ Written atomically to `<output-dir>/cold_start_timing.json` alongside `<output-d
 ## Authorization, reset, and known limits
 
 - **Authorization & lease:** acquires `DeviceExecutionLock(blocking=False)` scoped to `endpoint.identity`. When `ARTEMIS_DEVICE_LEASE_HANDOFF` is active (or `--require-lease-handoff` is set), missing or stale broker handoffs fail closed before every row. Always releases the lock and runs `device_policy.finish_run` in `finally`.
+- **Stale-artifact protection:** each `artemis cold-start` invocation clears any prior `cold_start_timing.json` and `run_outcome.json` in `--output-dir` before validation, authorization, and execution (and on cleanup failure), so a denied or failed attempt cannot leave a previous passing report in a reused output directory.
 - **Restricted devices:** `device_policy.activate_for_run` runs without widening the restricted allowlist for `-S`. Restricted serials fail closed with `device_policy_denied` and emit `command_receipt.json` before spawning ADB.
 - **No shell fragments:** `serial`, `package`, and `<package>/<fully.qualified.Activity>` are strictly validated (leading-dot activity shorthands and shell metacharacters are rejected) and passed as an argv list to `EndpointTransport.run`.
 - **Known limits:**

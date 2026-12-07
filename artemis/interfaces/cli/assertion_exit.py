@@ -67,14 +67,15 @@ def merge_timing_test_summary(
     *,
     serial: str,
     package: str,
-    component: str | None = None,
     run_id: str | None = None,
+    component: str | None = None,
 ) -> dict:
     """Fold a verified host cold-start timing report into a native ``test_summary``.
 
     Fail closed: a missing, unreadable, tampered, or mismatched timing report
-    produces an inconclusive native summary regardless of any LLM output or
-    caller-supplied ``test_summary``.
+    (including an omitted, blank, or mismatched ``run_id``) produces an
+    inconclusive native summary regardless of any LLM output or caller-supplied
+    ``test_summary``.
     """
     from artemis.runtime.cold_start_timing import verify_cold_start_report
 
@@ -83,8 +84,8 @@ def merge_timing_test_summary(
             timing_report_path,
             serial=serial,
             package=package,
+            run_id=run_id if isinstance(run_id, str) else "",
             component=component,
-            run_id=run_id,
         )
     except (OSError, ValueError, TypeError, KeyError) as exc:
         return {

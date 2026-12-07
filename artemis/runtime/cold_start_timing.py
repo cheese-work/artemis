@@ -220,6 +220,13 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
             tmp.unlink(missing_ok=True)
 
 
+def _clear_stale_artifacts(out_dir: Path) -> None:
+    if not out_dir.is_dir():
+        return
+    for name in ("cold_start_timing.json", "run_outcome.json"):
+        (out_dir / name).unlink(missing_ok=True)
+
+
 def _resolve_runner_sha() -> str | None:
     repo_root = Path(__file__).resolve().parents[2]
     deployed = repo_root / "DEPLOYED_SHA"
@@ -348,6 +355,9 @@ def measure_cold_start(
     lock: Any | None = None,
 ) -> dict[str, Any]:
     """Execute host-side exact-serial cold-start measurements inside the Artemis lifecycle."""
+    out_dir = Path(output_dir)
+    _clear_stale_artifacts(out_dir)
+
     if os.getenv("ARTEMIS_CHAT_SESSION_ID"):
         raise ColdStartConfigError("cold-start timing does not support chat sessions.")
 
@@ -393,7 +403,6 @@ def measure_cold_start(
         )
     )
 
-    out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     restricted: device_policy.RestrictedDevice | None = None
 
@@ -569,6 +578,7 @@ def measure_cold_start(
         finally:
             active_lock.release()
         if cleanup_error is not None:
+            _clear_stale_artifacts(out_dir)
             raise cleanup_error
 
 
@@ -577,10 +587,20 @@ def verify_cold_start_report(
     *,
     serial: str,
     package: str,
+    run_id: str,
     component: str | None = None,
-    run_id: str | None = None,
 ) -> dict[str, Any]:
     """Load and fail-closed verify a persisted ``cold_start_timing.json`` report."""
+    if not isinstance(serial, str) or not serial.strip():
+        raise ValueError("Cold-start report verification requires an explicit non-empty serial.")
+    if not isinstance(package, str) or not package.strip():
+        raise ValueError("Cold-start report verification requires an explicit non-empty package.")
+    if not isinstance(run_id, str) or not run_id.strip():
+        raise ValueError("Cold-start report verification requires an explicit non-empty run_id.")
+    expected_serial = serial.strip()
+    expected_package = package.strip()
+    expected_run_id = run_id.strip()
+
     path = Path(report_path)
     if not path.is_file():
         raise ValueError(f"Cold-start report missing or unreadable: {path}")
@@ -601,21 +621,21 @@ def verify_cold_start_report(
     if not isinstance(recorded_sha, str) or recorded_sha != expected_sha:
         raise ValueError("Cold-start report sha256 integrity mismatch.")
 
-    if report.get("serial") != serial:
+    if report.get("serial") != expected_serial:
         raise ValueError(
-            f"Cold-start report serial mismatch: expected {serial!r}, got {report.get('serial')!r}"
+            f"Cold-start report serial mismatch: expected {expected_serial!r}, got {report.get('serial')!r}"
         )
-    if report.get("package") != package:
+    if report.get("package") != expected_package:
         raise ValueError(
-            f"Cold-start report package mismatch: expected {package!r}, got {report.get('package')!r}"
+            f"Cold-start report package mismatch: expected {expected_package!r}, got {report.get('package')!r}"
         )
     if component is not None and report.get("component") != component:
         raise ValueError(
             f"Cold-start report component mismatch: expected {component!r}, got {report.get('component')!r}"
         )
-    if run_id is not None and report.get("run_id") != run_id:
+    if report.get("run_id") != expected_run_id:
         raise ValueError(
-            f"Cold-start report run_id mismatch: expected {run_id!r}, got {report.get('run_id')!r}"
+            f"Cold-start report run_id mismatch: expected {expected_run_id!r}, got {report.get('run_id')!r}"
         )
 
     params = report.get("parameters")

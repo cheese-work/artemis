@@ -453,22 +453,35 @@ def test_verify_report_fails_closed_on_missing_tampered_or_mismatched(tmp_path):
 
     # Missing file
     with pytest.raises(ValueError, match="unreadable|missing|not found"):
-        verify_cold_start_report(tmp_path / "nope.json", serial=SERIAL, package=PACKAGE)
+        verify_cold_start_report(
+            tmp_path / "nope.json", serial=SERIAL, package=PACKAGE, run_id="run-verify"
+        )
 
-    # Wrong serial / wrong package / wrong run_id
+    # Wrong serial / wrong package / missing or wrong run_id
     with pytest.raises(ValueError, match="serial"):
-        verify_cold_start_report(report_path, serial="other-serial", package=PACKAGE)
+        verify_cold_start_report(
+            report_path, serial="other-serial", package=PACKAGE, run_id="run-verify"
+        )
     with pytest.raises(ValueError, match="package"):
-        verify_cold_start_report(report_path, serial=SERIAL, package="com.other.pkg")
+        verify_cold_start_report(
+            report_path, serial=SERIAL, package="com.other.pkg", run_id="run-verify"
+        )
     with pytest.raises(ValueError, match="run_id"):
         verify_cold_start_report(report_path, serial=SERIAL, package=PACKAGE, run_id="wrong-run-id")
+    with pytest.raises(ValueError, match="run_id"):
+        verify_cold_start_report(report_path, serial=SERIAL, package=PACKAGE, run_id="")
+    with pytest.raises(ValueError, match="run_id"):
+        verify_cold_start_report(report_path, serial=SERIAL, package=PACKAGE, run_id="   ")
+    none_run_id: object = None
+    with pytest.raises(ValueError, match="run_id"):
+        verify_cold_start_report(report_path, serial=SERIAL, package=PACKAGE, run_id=none_run_id)
 
     # Tampered summary breaks SHA-256 integrity
     data = json.loads(report_path.read_text(encoding="utf-8"))
     data["summary"]["median_ms"] = 1.0
     report_path.write_text(json.dumps(data), encoding="utf-8")
     with pytest.raises(ValueError, match="sha256|integrity"):
-        verify_cold_start_report(report_path, serial=SERIAL, package=PACKAGE)
+        verify_cold_start_report(report_path, serial=SERIAL, package=PACKAGE, run_id="run-verify")
 
 
 def test_merge_timing_test_summary_fails_closed_separate_from_llm_prose(tmp_path):
@@ -491,8 +504,149 @@ def test_merge_timing_test_summary_fails_closed_separate_from_llm_prose(tmp_path
         tmp_path / "missing.json",
         serial=SERIAL,
         package=PACKAGE,
+        run_id="run-missing",
     )
     assert native_assertion_exit_code(merged) == EXIT_INCONCLUSIVE
+
+
+def test_merge_timing_test_summary_requires_matching_run_id(tmp_path):
+    outcome = measure_cold_start(
+        serial=SERIAL,
+        package=PACKAGE,
+        component=COMPONENT,
+        runs=1,
+        timeout_seconds=10.0,
+        output_dir=tmp_path,
+        run_id="old-run",
+        session_id="sid-old",
+        transport=_FakeTransport([_completed(_ok_am_stdout(900))]),
+        lock=_fake_lock(),
+    )
+    base = {
+        "test_summary": {
+            "task_status": "completed",
+            "passed": 1,
+            "failed": 0,
+            "inconclusive": 0,
+            "unchecked": 0,
+            "retired": 0,
+            "failed_items": [],
+            "retired_items": [],
+        }
+    }
+    # Omitted, blank, or mismatched run_id must fail closed (never reuse an older passing report).
+    assert (
+        native_assertion_exit_code(
+            merge_timing_test_summary(base, outcome["report_path"], serial=SERIAL, package=PACKAGE)
+        )
+        == EXIT_INCONCLUSIVE
+    )
+    assert (
+        native_assertion_exit_code(
+            merge_timing_test_summary(
+                base, outcome["report_path"], serial=SERIAL, package=PACKAGE, run_id="   "
+            )
+        )
+        == EXIT_INCONCLUSIVE
+    )
+    assert (
+        native_assertion_exit_code(
+            merge_timing_test_summary(
+                base, outcome["report_path"], serial=SERIAL, package=PACKAGE, run_id="new-run"
+            )
+        )
+        == EXIT_INCONCLUSIVE
+    )
+    assert (
+        native_assertion_exit_code(
+            merge_timing_test_summary(
+                base, outcome["report_path"], serial=SERIAL, package=PACKAGE, run_id="old-run"
+            )
+        )
+        == EXIT_PASS
+    )
+
+
+def test_denied_measurement_clears_stale_artifacts_in_reused_output_dir(tmp_path, monkeypatch):
+    monkeypatch.delenv("ARTEMIS_DEVICE_LEASE_HANDOFF", raising=False)
+    outcome = measure_cold_start(
+        serial=SERIAL,
+        package=PACKAGE,
+        component=COMPONENT,
+        runs=1,
+        timeout_seconds=10.0,
+        output_dir=tmp_path,
+        run_id="old-run",
+        session_id="sid-old",
+        transport=_FakeTransport([_completed(_ok_am_stdout(900))]),
+        lock=_fake_lock(),
+    )
+    report_path = Path(outcome["report_path"])
+    run_outcome_path = tmp_path / "run_outcome.json"
+    assert report_path.is_file()
+    assert run_outcome_path.is_file()
+
+    # Reusing output_dir for a denied measurement must clear prior passing artifacts.
+    with pytest.raises(ColdStartAuthorizationError, match="ARTEMIS_DEVICE_LEASE_HANDOFF"):
+        measure_cold_start(
+            serial=SERIAL,
+            package=PACKAGE,
+            component=COMPONENT,
+            runs=1,
+            timeout_seconds=10.0,
+            output_dir=tmp_path,
+            run_id="new-run",
+            session_id="sid-new",
+            require_lease_handoff=True,
+            transport=_FakeTransport([]),
+            lock=_fake_lock(),
+        )
+
+    assert not report_path.exists()
+    assert not run_outcome_path.exists()
+
+    base = {
+        "test_summary": {
+            "task_status": "completed",
+            "passed": 1,
+            "failed": 0,
+            "inconclusive": 0,
+            "unchecked": 0,
+            "retired": 0,
+            "failed_items": [],
+            "retired_items": [],
+        }
+    }
+    assert (
+        native_assertion_exit_code(
+            merge_timing_test_summary(
+                base, report_path, serial=SERIAL, package=PACKAGE, run_id="old-run"
+            )
+        )
+        == EXIT_INCONCLUSIVE
+    )
+
+
+def test_cleanup_failure_clears_new_artifacts(tmp_path, monkeypatch):
+    def _boom(*_args, **_kwargs):
+        raise OSError("receipt write failed")
+
+    monkeypatch.setattr(device_policy, "finish_run", _boom)
+    with pytest.raises(OSError, match="receipt write failed"):
+        measure_cold_start(
+            serial=SERIAL,
+            package=PACKAGE,
+            component=COMPONENT,
+            runs=1,
+            timeout_seconds=10.0,
+            output_dir=tmp_path,
+            run_id="run-cleanup-fail",
+            session_id="sid-cleanup-fail",
+            transport=_FakeTransport([_completed(_ok_am_stdout(900))]),
+            lock=_fake_lock(),
+        )
+    assert not (tmp_path / "cold_start_timing.json").exists()
+    assert not (tmp_path / "run_outcome.json").exists()
 
 
 # ---------------------------------------------------------------------------
@@ -662,6 +816,47 @@ def test_cli_run_with_timing_report_requires_valid_verified_evidence(tmp_path, m
             ],
         )
         assert res_mismatch.exit_code == EXIT_INCONCLUSIVE
+
+        # --timing-report without --run-id is rejected before agent execution
+        agent.run_task.reset_mock()
+        res_no_run_id = CliRunner().invoke(
+            app,
+            [
+                "run",
+                "verify first screen",
+                "--standalone",
+                "--assertion-exit",
+                "-s",
+                SERIAL,
+                "-a",
+                PACKAGE,
+                "--timing-report",
+                str(report_path),
+            ],
+        )
+        assert res_no_run_id.exit_code != 0
+        assert "run-id" in unstyle(res_no_run_id.output)
+        agent.run_task.assert_not_called()
+
+        # Mismatched --run-id against the report fails closed (exit 2)
+        res_wrong_run_id = CliRunner().invoke(
+            app,
+            [
+                "run",
+                "verify first screen",
+                "--standalone",
+                "--assertion-exit",
+                "-s",
+                SERIAL,
+                "-a",
+                PACKAGE,
+                "--run-id",
+                "other-run-id",
+                "--timing-report",
+                str(report_path),
+            ],
+        )
+        assert res_wrong_run_id.exit_code == EXIT_INCONCLUSIVE
 
         # --timing-report without --assertion-exit is rejected before execution
         res_no_assert = CliRunner().invoke(
