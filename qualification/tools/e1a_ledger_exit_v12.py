@@ -542,18 +542,10 @@ def evaluate(
                     host: [
                         (max(start, handover_start), min(end, handover_end))
                         for start, end in spans
-                        if max(start, handover_start) < min(end, handover_end)
+                        if max(start, handover_start) <= min(end, handover_end)
                     ]
                     for host, spans in intervals.items()
                 }
-                boundaries = sorted(
-                    {
-                        point
-                        for spans in scoped_intervals.values()
-                        for span in spans
-                        for point in span
-                    }
-                )
                 # Union touching lifetimes before measuring overlap: lifecycle
                 # bookkeeping at the same instant cannot fragment occupancy.
                 merged: dict[str, list[tuple[int, int]]] = {}
@@ -565,10 +557,9 @@ def evaluate(
                         else:
                             merged[host].append((start, end))
                 in_range_hosts = {
-                    event["host_id"]
-                    for event in events
-                    if event["stage"] in {"running", "complete"}
-                    and handover_start <= event["monotonic_ms"] <= handover_end
+                    host
+                    for host, spans in intervals.items()
+                    if any(start <= handover_end and end >= handover_start for start, end in spans)
                 }
                 if set(transition_hosts) != in_range_hosts:
                     raise InvalidEvidence(
@@ -586,30 +577,21 @@ def evaluate(
                                     overlap_ms,
                                     min(left_end, right_end) - max(left_start, right_start),
                                 )
-                # A detach closes occupancy immediately. A following release
-                # only retires that identity and does not move the gap origin.
-                handover_windows = []
                 if not running_events or not complete_events:
                     raise InvalidEvidence("h2_running_complete_handover_missing")
-                close_by_host = {
-                    host: sorted(
-                        end for start, end in spans if handover_start <= end <= handover_end
-                    )
-                    for host, spans in intervals.items()
-                }
-                for attach in (e for e in events if e["event"] == "attach"):
-                    host = attach["host_id"]
-                    at_ms = attach["monotonic_ms"]
-                    if host not in in_range_hosts or not handover_start <= at_ms <= handover_end:
-                        continue
-                    for prior_host in in_range_hosts - {host}:
-                        for close_ms in close_by_host[prior_host]:
-                            if handover_start <= close_ms <= at_ms:
-                                handover_windows.append(at_ms - close_ms)
-                if not handover_windows and overlap_ms:
+                # Measure gaps between adjacent occupied portions of the union.
+                occupied = sorted(span for spans in merged.values() for span in spans)
+                union: list[tuple[int, int]] = []
+                for start, end in occupied:
+                    if union and start <= union[-1][1]:
+                        union[-1] = (union[-1][0], max(union[-1][1], end))
+                    else:
+                        union.append((start, end))
+                handover_windows = [
+                    start - previous_end for (_, previous_end), (start, _) in zip(union, union[1:])
+                ]
+                if not handover_windows:
                     handover_windows.append(0)
-                if len(in_range_hosts) > 1 and not handover_windows:
-                    raise InvalidEvidence("h2_running_complete_handover_missing")
                 handover_window_ms = max(handover_windows, default=0)
                 window_ms = obs.get("transition_window_ms")
                 if type(window_ms) is not int:

@@ -1040,7 +1040,9 @@ def test_ready_to_rerun_host_spanning_handover_is_not_hidden_by_stage_tags():
             ("rerun", "host-a", "release", 5001),
         ):
             event = base.copy()
-            event.update(stage=stage, host_id=host, view_id=f"view-{host}", event=action, monotonic_ms=at_ms)
+            event.update(
+                stage=stage, host_id=host, view_id=f"view-{host}", event=action, monotonic_ms=at_ms
+            )
             events.append(event)
         observation.update(
             host_events=events,
@@ -1093,7 +1095,9 @@ def test_gap_uses_adjacent_occupied_intervals_not_unrelated_closes():
             ("rerun", "host-c", "release", 303),
         ):
             event = base.copy()
-            event.update(stage=stage, host_id=host, view_id=f"view-{host}", event=action, monotonic_ms=at_ms)
+            event.update(
+                stage=stage, host_id=host, view_id=f"view-{host}", event=action, monotonic_ms=at_ms
+            )
             events.append(event)
         observation.update(
             host_events=events,

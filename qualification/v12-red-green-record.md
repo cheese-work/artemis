@@ -1,6 +1,6 @@
 # E1a v12 red/green record
 
-The test-only revision keeps the v11 adapter logic under the v12 schema name. It reproduces both targeted defects before the fix.
+Test-only revision: `918f094f4bdc0daaabac782e3ee9490f6e1f5436`. It keeps the v11 adapter logic under the v12 schema name and reproduces both targeted defects before the fix.
 
 ## Behavior red
 
@@ -16,7 +16,13 @@ These outputs came from the test-only v12 candidate before the adapter fix. They
 
 ## Fixed green
 
-Pending: record the exact focused and complete regression outputs after the adapter correction, with the fix commit SHA.
+Focused command: the three targeted tests for spanning-host omission, occupied-union gap pairing, and CTL_H2 contradiction completed with exit 0.
+
+Complete regression command: `python3 -I tests/unit/config/test_sa004_e1a_candidate_v12.py`
+
+Observed output: `E1a v12 adapter regression checks passed` (exit 0).
+
+Ruff: `uv run ruff format --check .` reported all 1,102 files formatted; `uv run ruff check qualification/tools/e1a_ledger_exit_v12.py tests/unit/config/test_sa004_e1a_candidate_v12.py` passed. `git diff --check` passed after formatting.
 
 ## Limits
 
