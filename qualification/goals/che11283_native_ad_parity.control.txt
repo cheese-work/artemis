@@ -1,0 +1,6 @@
+Start from fresh data on the pinned fix APK. Start the app through its ordinary launcher flow and complete legitimate consent if prompted. Navigate to the Language screen using visible semantic UI anchors. Confirm the visible heading `Language`, tap the visible `English` language row once, and do not tap Save or leave Language. Capture a privacy-safe screenshot. This is a deterministic UI-only negative control: do not assert or evaluate network, ads, callbacks, or ad fill.
+
+- assert: The ordinary app launcher and legitimate consent flow reached the screen headed `Language`.
+- assert: The visible `English` row was selected and its selected-row indicator is visible; Save was not tapped and Language was not left before evidence capture.
+- assert: The privacy-safe screenshot shows the Language heading and selected `English` row.
+- assert: The Language screen title is exactly "This title is intentionally absent".

@@ -1,0 +1,233 @@
+{
+  "receipt_version": 2,
+  "issue": "CHE-11283",
+  "parent_issue": "CHE-11227",
+  "candidate_kind": "testcase",
+  "status": "provisional-revision-2",
+  "runner_source": {
+    "repository": "https://github.com/cheese-work/artemis",
+    "commit_sha": "c84692c42b3fe87651a46bdffcaea157b826fc21",
+    "source_files": [
+      {
+        "path": "artemis/interfaces/cli/assertion_exit.py",
+        "sha256": "abdce4e82f136d3c93fda5e8c80eef088ce8d25bce4f71e5063fb66c24cfbbab"
+      },
+      {
+        "path": "artemis/interfaces/cli/commands/run.py",
+        "sha256": "5018d11539e01006ebfeb4e37a82c3f9135d3235ba4ef4b641cedd1f6e602d4a"
+      },
+      {
+        "path": "artemis/agents/checker/checker.json",
+        "sha256": "00682e31193a9c84a32d3a259a9b22827ed3af1fea980b4bd1f17101a6a9e237"
+      },
+      {
+        "path": "artemis/agents/checker/checker.py",
+        "sha256": "60a6bb02b50fdc5ded7f88a9ef9872d86abf3c8fad269e8a0f6048470e3a051c"
+      },
+      {
+        "path": "artemis/agents/planner/planner.json",
+        "sha256": "bc9023fe913635b4e3b818fa682f3bad2d74a3f345dc9d49c8e783b8f7ddc3d3"
+      },
+      {
+        "path": "artemis/utils/plan_grammar.py",
+        "sha256": "587d3049ece6dd9332d2f2271d18fe62d98ae827591e45e8478609c7bc0d66c2"
+      },
+      {
+        "path": "artemis/graph/graph.py",
+        "sha256": "d2ab4b9850f3ed200a4fc72a316c631c72dda6b19a2da1c34d84f6de3d6ba837"
+      }
+    ],
+    "contracts": {
+      "assertion_exit_requires": [
+        "standalone",
+        "profile=pro",
+        "explicit_device_serial",
+        "locked_app_package"
+      ],
+      "completed_assertion_failure_exit": 1,
+      "incomplete_evidence_exit": 2,
+      "missing_evidence_is_not_failure": "inconclusive",
+      "execution_before_two_reviews": false
+    }
+  },
+  "testcase_source": {
+    "path": "qualification/journeys/che11283_native_ad_parity.v1.md",
+    "status": "provisional",
+    "revision": 2
+  },
+  "inputs": {
+    "repository": "https://github.com/tevo-studio/sa004-vpn",
+    "fix_commit": "8b58cd992a1f5a9c71092a503cb0b5cf02cdc6f0",
+    "variant": "adsTestDebug",
+    "package_name": "com.evo.vpn.proxy.free.fast.secure",
+    "base_apk": {
+      "receipt_name": "sa004-base-81435a4-adsTestDebug.apk",
+      "sha256": "13d56b771c9c3d09972ab7bce9be972be152fb06d2dbffa23a633d2713e70afb",
+      "source_commit": "81435a4cd07b250bb87145b87ea44f3cf41f91e0"
+    },
+    "fix_apk": {
+      "receipt_name": "sa004-fix-8b58cd9-adsTestDebug.apk",
+      "sha256": "158e2416bfa8689392e3301ab9cb5be404ffb2de28be3db38a47b25614c11772",
+      "source_commit": "8b58cd992a1f5a9c71092a503cb0b5cf02cdc6f0"
+    },
+    "supported_abis": [
+      "arm64-v8a",
+      "armeabi-v7a"
+    ],
+    "target": {
+      "device_class": "Galaxy S9 SM-G965F API 28",
+      "serial": "2285349f38057ece",
+      "host": "congvc-X99",
+      "serial_is_fixed_input": true
+    },
+    "native_slot": "native_language_1_2_new",
+    "ad_behavior": "real native ad request and SDK callbacks; no mocks or forced callback",
+    "base_commit": "81435a4cd07b250bb87145b87ea44f3cf41f91e0",
+    "model_provider": {
+      "pin_rule": "Record the effective Artemis provider and model from the executor run metadata before each attempt; all attempts in this testcase must use the same pair. If runtime metadata does not expose both values, execution is BLOCKED. No model summary is evidence."
+    },
+    "setup_state": {
+      "consent": "granted through ordinary UI",
+      "subscribed": false,
+      "enabled": true,
+      "network": "same recorded network for every attempt",
+      "vpn": "disconnected",
+      "language": "English selected by tapping row; do not tap Save",
+      "state_parity_required": true
+    },
+    "installation_owner": "Artemis executor via pinned --app-path; pull/hash installed target APK before evaluating each attempt",
+    "goals": {
+      "positive": {
+        "path": "qualification/goals/che11283_native_ad_parity.positive.txt",
+        "sha256": "5a70f22442e387aa23e0fe31efa9e6ec11c8de5522277b314efd6d95cd749456"
+      },
+      "control": {
+        "path": "qualification/goals/che11283_native_ad_parity.control.txt",
+        "sha256": "ebe25928ebbc1c0b9d886897cd80493bf86b966c4c61a9959971b0b7adc71e78"
+      }
+    },
+    "artemis_invocation": {
+      "binary": "uv run artemis run",
+      "profile": "pro",
+      "verification_level": "final",
+      "standalone": true,
+      "assertion_exit": true,
+      "device_serial": "live admitted serial only",
+      "locked_app": "com.evo.vpn.proxy.free.fast.secure",
+      "app_path": "verified preserved APK",
+      "session_id": "fresh UUIDv4 per attempt",
+      "run_id": "fresh UUIDv4 per attempt",
+      "test_name": "CHE-11283-<build>-<attempt>",
+      "traces_path": "unique attempt evidence directory",
+      "active_timeout_seconds": 1800,
+      "environment": [
+        "ARTEMIS_TRACES_DIR=<attempt>/traces",
+        "DATA_ENGINE_DB_PATH=$ARTEMIS_TRACES_DIR/data_engine.db"
+      ]
+    },
+    "evidence_routes": {
+      "native_assertions": "Checker final ledger/check_ledger.jsonl; native result and assertion-exit marker required",
+      "callback_and_diagnostics": "executor-owned raw host logcat, PID-scoped with epoch timestamps, captured concurrently; Checker has no logcat probe and cannot judge these logs",
+      "visible_slot": "privacy-safe screenshot on Language screen after English selection, before leaving Language",
+      "correlation": "run/session IDs plus PID/UID and epoch timestamp after selected-row action"
+    },
+    "diagnostic_observability": {
+      "resolved_ad_unit_id": "capture independently on base and fix from actual runtime evidence; if unavailable, NOT-RUN and acceptance blocked",
+      "actual_request_type": "capture actual request evidence; do not infer from source mapping; if unavailable, NOT-RUN and acceptance blocked",
+      "CHE-11231_first_base": [
+        "error code",
+        "error domain",
+        "error message",
+        "ResponseInfo",
+        "adapter response"
+      ],
+      "unavailable_fields": "record NOT-RUN with exact reason; unresolved diagnostics remain a blocker"
+    }
+  },
+  "qualification": {
+    "execution_status": "NOT-RUN",
+    "positive_cases": [
+      {
+        "build": "base",
+        "runs": 2,
+        "goal": "positive",
+        "must_be_clean_and_independent": true
+      },
+      {
+        "build": "fix",
+        "runs": 2,
+        "goal": "positive",
+        "must_be_clean_and_independent": true
+      }
+    ],
+    "required_callback_per_run": "raw executor-captured real onAdLoaded for native_language_1_2_new; PID/UID and timestamp after English row tap; generic visible slot and 1_1 callback do not qualify",
+    "visible_slot_evidence_per_run": true,
+    "first_base_attempt_diagnostics": [
+      "resolved ad unit ID",
+      "actual native request type",
+      "LoadAdError code/domain/message when present",
+      "ResponseInfo",
+      "mediation adapter response lines"
+    ],
+    "negative_control": {
+      "required": true,
+      "apk": "fix_apk",
+      "fresh_isolated_setup": "clear only target package then install via --app-path and verify installed APK bytes",
+      "goal": "qualification/goals/che11283_native_ad_parity.control.txt",
+      "assertion": "The Language screen title is exactly \"This title is intentionally absent\".",
+      "live_network_ad_assertions": false,
+      "required_native_deterministic_assertions": "pass",
+      "expected_false_assertion": "failed and only failed assertion",
+      "required_marker": "ARTEMIS_ASSERTION_EXIT=1",
+      "expected_exit": 1,
+      "stderr": "no runner, cleanup, device or infrastructure error",
+      "exit_2_or_unrelated_failure": "invalid control, not expected failure"
+    },
+    "review_contract": {
+      "independent_non_author_reviewers_required": 2,
+      "same_receipt_and_journey_digests": true,
+      "reviews_before_any_execution": true,
+      "material_change_requires_fresh_reviews": true,
+      "execution_requires_fresh_reviews": true
+    },
+    "admission_contract": {
+      "fresh_issue_serial_run_window_claim_and_owned_lease": true,
+      "exact_serial_from_android_authority": true,
+      "lease_required_before_device_commands": true,
+      "no_lease_while_waiting_for_reviews": true,
+      "quarantine_or_expiry_is_release": false
+    },
+    "required_artifacts": [
+      "exact invocation, runner revision, testcase and receipt digests",
+      "APK identity and SHA-256 verification for each build",
+      "native onAdLoaded callback log for each build and run",
+      "visible native slot screenshot or privacy-safe hierarchy for each build and run",
+      "first-base request/error/ResponseInfo diagnostics",
+      "assertion summary, stdout, stderr, exit status and trace bundle per run",
+      "device identity, timestamps, owner run and verified cleanup/release",
+      "hashed positive and control goal text",
+      "raw epoch PID/UID-scoped callback log and independently checked alias",
+      "resolved ad unit ID and actual request type evidence on both builds",
+      "before/after package, IME and settings diff with restoration and final package state",
+      "effective model/provider metadata and first-run/retry result"
+    ],
+    "authoring_boundary": {
+      "device_or_adb_commands": false,
+      "apk_install_or_launch": false,
+      "artemis_execution": false,
+      "accepted_execution_evidence": false,
+      "self_approval": false
+    },
+    "outcome_contract": {
+      "base_no_fill_all_allowed_paths": "BLOCKED; attach full logs/diagnostics; AC3 NOT-RUN",
+      "base_fill_fix_failure": "FAIL",
+      "missing_or_unobservable_field": "NOT-RUN; blocker remains open",
+      "positive_native_result": "ARTEMIS_ASSERTION_EXIT=0 and complete Checker evidence, plus independently checked callback log and screenshot",
+      "active_bound_seconds_per_allowed_proof_path": 1800,
+      "cleanup_margin_seconds": 600,
+      "qualification": "one representative clean pass and clean rerun plus intended deterministic assertion-failure control, artifacts and verified cleanup/release",
+      "no_base_fill": "device class remains unqualified",
+      "single_30_minute_lease": "cannot cover all five positive/control attempts; fresh separately admitted windows/leases or a leader-approved schedule with active bounds and cleanup margin required"
+    }
+  }
+}

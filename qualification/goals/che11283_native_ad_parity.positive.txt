@@ -1,0 +1,5 @@
+Start the app through its ordinary launcher flow. Complete legitimate consent if prompted. Navigate to the Language screen using visible semantic UI anchors. Confirm the visible heading `Language`, tap the visible `English` language row once, and do not tap Save or leave Language. Confirm the selected-row indicator. Wait for the native ad request to settle. Capture a privacy-safe screenshot showing the Language screen and visible native ad slot. Do not click the ad. Keep the screen open until the executor captures the scoped process log. Do not use a model-written note or summary as callback evidence.
+
+- assert: The ordinary app launcher and legitimate consent flow reached the screen headed `Language`.
+- assert: The visible `English` row was selected and its selected-row indicator is visible; Save was not tapped and Language was not left before evidence capture.
+- assert: A native ad slot is visibly rendered on the Language screen in this run; the screenshot is retained. This assertion alone does not identify the slot alias.
