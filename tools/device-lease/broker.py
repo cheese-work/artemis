@@ -80,6 +80,14 @@ _DDL = (
     "CREATE TABLE IF NOT EXISTS broker_claim_grants (lease_id TEXT NOT NULL, device_id TEXT NOT NULL, "
     "agent_id TEXT NOT NULL, issue_id TEXT NOT NULL, run_id TEXT NOT NULL, reference TEXT NOT NULL, "
     "granted_at REAL NOT NULL, expires_at REAL NOT NULL, PRIMARY KEY(lease_id, device_id))",
+    "CREATE TABLE IF NOT EXISTS broker_recovery_access ("
+    "access_id TEXT PRIMARY KEY, lease_id TEXT NOT NULL, device_id TEXT NOT NULL, "
+    "principal TEXT NOT NULL, agent_id TEXT NOT NULL, issue_id TEXT NOT NULL, run_id TEXT NOT NULL, "
+    "binding TEXT NOT NULL, purpose TEXT NOT NULL CHECK(purpose='inspect'), window_ref TEXT NOT NULL, "
+    "granted_at REAL NOT NULL, expires_at REAL NOT NULL, ended_at REAL, "
+    "end_reason TEXT CHECK(end_reason IS NULL OR end_reason IN ('revoked','expired','run_ended')))",
+    "CREATE UNIQUE INDEX IF NOT EXISTS broker_recovery_access_active_device "
+    "ON broker_recovery_access(device_id) WHERE ended_at IS NULL",
 )
 
 
@@ -291,7 +299,16 @@ class Broker:
                 if device.device_id in occupied:
                     group = self._view(conn, occupied[device.device_id])
                     lease = {
-                        k: group[k] for k in ("lease_id", "state", "holder", "run_id", "expires_at")
+                        k: group[k]
+                        for k in (
+                            "lease_id",
+                            "state",
+                            "holder",
+                            "run_id",
+                            "expires_at",
+                            "recovery_owner",
+                            "ops_issue",
+                        )
                     }
                 devices.append(
                     {
@@ -306,6 +323,13 @@ class Broker:
                         "claimed": device.device_id in self._admission.blocked
                         and not self._admission.unavailable,
                         "lease": lease,
+                        "recovery_access": self._recovery_access_view(
+                            conn.execute(
+                                "SELECT access_id,lease_id,agent_id,issue_id,run_id,purpose,window_ref,granted_at,expires_at "
+                                "FROM broker_recovery_access WHERE device_id=? AND ended_at IS NULL",
+                                (device.device_id,),
+                            ).fetchone(),
+                        ),
                     }
                 )
             return {
@@ -587,6 +611,12 @@ class Broker:
                 binding = json.loads(row["binding"])
                 if binding["mode"] in {"local", "managed"}:
                     observations[row["ticket_id"], row["binding"]] = self._run_alive(binding)
+            self._admission.recovery_observations = {
+                row["access_id"]: self._run_alive(json.loads(row["binding"]))
+                for row in conn.execute(
+                    "SELECT access_id,binding FROM broker_recovery_access WHERE ended_at IS NULL"
+                )
+            }
             from startup import active_faults
 
             startup_faults = active_faults(self, conn, observations)
@@ -778,6 +808,160 @@ class Broker:
             return self._view(conn, lease_id)
 
     @staticmethod
+    def _recovery_access_view(row):
+        return dict(row) if row else None
+
+    def grant_recovery_access(
+        self,
+        *,
+        lease_id,
+        device_id,
+        leader,
+        principal,
+        agent_id,
+        issue_id,
+        run_id,
+        binding,
+        purpose,
+        ttl,
+        window_ref,
+    ):
+        self._text(
+            lease_id, device_id, leader, principal, agent_id, issue_id, run_id, purpose, window_ref
+        )
+        self._ttl(ttl)
+        if not isinstance(binding, dict) or set(binding) != {"mode", "binding_id"}:
+            raise Refused("invalid_request")
+        if binding.get("mode") != "managed":
+            raise Refused("invalid_request")
+        if leader != self.leader_id:
+            raise Refused("leader_required")
+        if agent_id == self.leader_id or purpose != "inspect":
+            raise Refused("invalid_request")
+        resolved = self._binding(binding, run_id, principal, agent_id, issue_id)
+        if resolved["mode"] != "managed" or not self._run_alive(resolved):
+            raise Refused("run_not_live")
+        with self.transaction() as (conn, now):
+            if self._admission.unavailable or not self._admission.audit_ok:
+                raise Refused("admission_unavailable")
+            self._require_authority(conn)
+            self._expire(conn, now)
+            group = self._view(conn, lease_id)
+            canonical = self._canonical(device_id)
+            device = self.registry.resolve(canonical) if canonical else None
+            if group["state"] != "quarantine":
+                raise Refused("state_conflict")
+            if (
+                device is None
+                or device.restricted
+                or canonical != device_id
+                and canonical not in {d["device_id"] for d in group["devices"]}
+            ):
+                raise Refused("device_not_allowed")
+            if canonical not in {d["device_id"] for d in group["devices"]}:
+                raise Refused("device_not_on_lease")
+            if not self._run_alive(resolved):
+                raise Refused("run_not_live")
+            request = (
+                lease_id,
+                canonical,
+                principal,
+                agent_id,
+                issue_id,
+                run_id,
+                json.dumps(resolved, sort_keys=True),
+                purpose,
+                window_ref,
+            )
+            exact = conn.execute(
+                "SELECT * FROM broker_recovery_access WHERE lease_id=? AND device_id=? "
+                "AND principal=? AND agent_id=? AND issue_id=? AND run_id=? AND binding=? "
+                "AND purpose=? AND window_ref=? ORDER BY granted_at LIMIT 1",
+                request,
+            ).fetchone()
+            if exact:
+                return dict(exact)
+            row = conn.execute(
+                "SELECT * FROM broker_recovery_access WHERE device_id=? AND ended_at IS NULL",
+                (canonical,),
+            ).fetchone()
+            if row:
+                raise Refused("recovery_access_busy")
+            access_id = uuid.uuid4().hex
+            expires_at = now + ttl
+            conn.execute(
+                "INSERT INTO broker_recovery_access VALUES (?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL)",
+                (
+                    access_id,
+                    lease_id,
+                    canonical,
+                    principal,
+                    agent_id,
+                    issue_id,
+                    run_id,
+                    request[6],
+                    purpose,
+                    window_ref,
+                    now,
+                    expires_at,
+                ),
+            )
+            audit.enqueue(
+                conn,
+                "recovery_access_grant",
+                now,
+                agent=agent_id,
+                run_id=run_id,
+                issue=issue_id,
+                devices=[canonical],
+                lease_id=lease_id,
+                access_id=access_id,
+                principal=principal,
+                purpose=purpose,
+                window_ref=window_ref,
+                expires_at=expires_at,
+            )
+            return dict(
+                conn.execute(
+                    "SELECT * FROM broker_recovery_access WHERE access_id=?", (access_id,)
+                ).fetchone()
+            )
+
+    def revoke_recovery_access(self, *, access_id, leader, reason):
+        self._text(access_id, leader, reason)
+        if leader != self.leader_id:
+            raise Refused("leader_required")
+        with self.transaction(allow_audit_failure=True) as (conn, now):
+            row = conn.execute(
+                "SELECT * FROM broker_recovery_access WHERE access_id=?", (access_id,)
+            ).fetchone()
+            if row is None:
+                raise Refused("access_unknown")
+            if row["ended_at"] is None:
+                conn.execute(
+                    "UPDATE broker_recovery_access SET ended_at=?,end_reason='revoked' WHERE access_id=?",
+                    (now, access_id),
+                )
+                audit.enqueue(
+                    conn,
+                    "recovery_access_revoke",
+                    now,
+                    agent=row["agent_id"],
+                    run_id=row["run_id"],
+                    issue=row["issue_id"],
+                    devices=[row["device_id"]],
+                    lease_id=row["lease_id"],
+                    access_id=access_id,
+                    principal=row["principal"],
+                    reason=reason,
+                )
+            return dict(
+                conn.execute(
+                    "SELECT * FROM broker_recovery_access WHERE access_id=?", (access_id,)
+                ).fetchone()
+            )
+
+    @staticmethod
     def _remove_work_lock(conn, lease_id):
         """Release cleanup for a physical lease's SDK lock: only the file this lease installed,
         and only once its holder process is gone. A foreign or replaced lock is left alone."""
@@ -822,6 +1006,11 @@ class Broker:
         self._text(recovery_owner, evidence)
         with self.transaction() as (conn, now):
             group = self._view(conn, lease_id)
+            if conn.execute(
+                "SELECT 1 FROM broker_recovery_access WHERE lease_id=? AND ended_at IS NULL LIMIT 1",
+                (lease_id,),
+            ).fetchone():
+                raise Refused("recovery_access_active")
             if group["state"] != "quarantine" or group["recovery_owner"] != recovery_owner:
                 raise Refused("recovery_owner_required")
             self._event(conn, "recovery_evidence", now, group, evidence=evidence)
@@ -844,6 +1033,33 @@ class Broker:
 
     def _expire(self, conn, now):
         # Expiry never frees ownership. Recovery must prove release first.
+        observations = getattr(self._admission, "recovery_observations", {})
+        for row in conn.execute(
+            "SELECT * FROM broker_recovery_access WHERE ended_at IS NULL"
+        ).fetchall():
+            cause = (
+                "expired"
+                if row["expires_at"] <= now
+                else ("run_ended" if observations.get(row["access_id"]) is False else None)
+            )
+            if cause:
+                conn.execute(
+                    "UPDATE broker_recovery_access SET ended_at=?,end_reason=? WHERE access_id=? AND ended_at IS NULL",
+                    (now, cause, row["access_id"]),
+                )
+                audit.enqueue(
+                    conn,
+                    "recovery_access_expire",
+                    now,
+                    agent=row["agent_id"],
+                    run_id=row["run_id"],
+                    issue=row["issue_id"],
+                    devices=[row["device_id"]],
+                    lease_id=row["lease_id"],
+                    access_id=row["access_id"],
+                    principal=row["principal"],
+                    cause=cause,
+                )
         for row in conn.execute(
             "SELECT lease_id FROM broker_groups WHERE state='active' AND expires_at <= ?", (now,)
         ).fetchall():

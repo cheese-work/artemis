@@ -446,14 +446,28 @@ directory, database or socket is created:
    journals complete work manifests and allowed undo intents before execution.
    `recover_pending` passes the remaining two-minute deadline. Unknown work or
    uncertain undo quarantines with `owner` and `ops_issue`.
-5. **Leader control plane.** `record-change`, `verify-release` and
-   `recover-quarantine` use only `leader_control_socket` (0700 directory, 0600
+5. **Leader control plane.** `record-change`, `verify-release`,
+   `recover-quarantine`, `grant-recovery-access` and `revoke-recovery-access` use only `leader_control_socket` (0700 directory, 0600
    socket). The holder socket refuses these operations. Same-UID callers stay
    cooperative: the separate directory is the boundary, not authentication.
+   Recovery access binds one managed executor run to one device on a quarantine
+   lease for an `inspect` purpose and a 300–3600 second TTL. Revocation and
+   expiry are audited; neither changes lease state, owner or expiry. Inventory
+   exposes active access per device and keeps the stored recovery owner and
+   operations issue on the lease. This is cooperative access: raw ADB does not
+   technically enforce read-only commands.
 
 ```sh
 tools/device-lease/device-lease --control-socket /private/leader/control.sock \
   verify-release --lease-id LEASE_ID --verifier LEADER_ID --evidence REFERENCE --passed
+
+tools/device-lease/device-lease --control-socket /private/leader/control.sock \
+  grant-recovery-access --lease-id LEASE_ID --device-id DEVICE_ID --leader LEADER_ID \
+  --principal PRINCIPAL --agent-id AGENT_ID --issue-id ISSUE_ID --run-id RUN_ID \
+  --managed-binding BINDING_ID --purpose inspect --ttl 300 --window-ref WINDOW_REF
+
+tools/device-lease/device-lease --control-socket /private/leader/control.sock \
+  revoke-recovery-access --access-id ACCESS_ID --leader LEADER_ID --reason REASON
 ```
 
 Run the hermetic composition and inventory tests:
