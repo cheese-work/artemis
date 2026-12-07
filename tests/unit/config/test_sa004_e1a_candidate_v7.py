@@ -1,0 +1,722 @@
+"""Regression checks for the E1a v7 evidence adapter."""
+
+import hashlib
+import json
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[3]
+ADAPTER = ROOT / "qualification/tools/e1a_ledger_exit_v7.py"
+IDS = (
+    "E1A_H1_LISTENER_DELTA",
+    "E1A_H2_HOST_LIFETIME",
+    "E1A_H3_CALLBACK_BOUNDARY",
+    "E1A_CTL_H1_UNRELATED_UPDATE",
+    "E1A_CTL_H2_PARENT_TRANSITION",
+    "E1A_CTL_H3_BANDWIDTH_ONLY",
+    "E1A_CTL_H3_GENUINE_CHANGE",
+)
+POSITIVE = IDS[:3]
+EXPECTED = {
+    "session_id": "session-1",
+    "run_id": "run-1",
+    "candidate_sha256": "c" * 64,
+    "apk_sha256": "a" * 64,
+}
+
+
+def fixture(root):
+    obs, artifacts = {}, {}
+    for item in IDS:
+        value = {"status": "observed", "artifact": f"{item}.json"}
+        if item == POSITIVE[0]:
+            value["checkpoints"] = [
+                {
+                    "updates": n,
+                    "global_layout_listener_count": 0 if n < 1000 else 2,
+                    "scroll_listener_count": 0 if n < 1000 else 2,
+                    "settled": True,
+                    "route_id": "route-1",
+                    "ad_id": "ad-1",
+                    "view_id": "view-1",
+                    "observer_id": "observer-1",
+                    "lifecycle_counts": {
+                        "bind": n,
+                        "create": n,
+                        "attach": n,
+                        "detach": n,
+                        "release": n,
+                    },
+                }
+                for n in (0, 10, 100, 1000)
+            ]
+        elif item == POSITIVE[1]:
+            value.update(
+                host_events=[
+                    {
+                        "stage": "ready",
+                        "host_id": "host-a",
+                        "parent_owner": "parent-a",
+                        "parent_id": "parent-1",
+                        "view_id": "view-a",
+                        "event": "attach",
+                        "monotonic_ms": 0,
+                    },
+                    {
+                        "stage": "running",
+                        "host_id": "host-b",
+                        "parent_owner": "parent-a",
+                        "parent_id": "parent-1",
+                        "view_id": "view-b",
+                        "event": "attach",
+                        "monotonic_ms": 50,
+                    },
+                    {
+                        "stage": "running",
+                        "host_id": "host-a",
+                        "parent_owner": "parent-a",
+                        "parent_id": "parent-1",
+                        "view_id": "view-a",
+                        "event": "detach",
+                        "monotonic_ms": 100,
+                    },
+                    {
+                        "stage": "complete",
+                        "host_id": "host-b",
+                        "parent_owner": "parent-a",
+                        "parent_id": "parent-1",
+                        "view_id": "view-b",
+                        "event": "release",
+                        "monotonic_ms": 200,
+                    },
+                    {
+                        "stage": "rerun",
+                        "host_id": "host-b",
+                        "parent_owner": "parent-a",
+                        "parent_id": "parent-1",
+                        "view_id": "view-b",
+                        "event": "attach",
+                        "monotonic_ms": 220,
+                    },
+                    {
+                        "stage": "rerun",
+                        "host_id": "host-b",
+                        "parent_owner": "parent-a",
+                        "parent_id": "parent-1",
+                        "view_id": "view-b",
+                        "event": "release",
+                        "monotonic_ms": 250,
+                    },
+                ]
+            )
+            value.update(
+                clock_samples=[
+                    {"host_ms": 0, "device_ms": 0},
+                    {"host_ms": 1000, "device_ms": 1002},
+                ],
+                transition_hosts=["host-a", "host-b"],
+                transition_window_ms=50,
+                transition_overlap_ms=50,
+                clock_uncertainty_ms=2,
+            )
+        elif item == POSITIVE[2]:
+            value.update(
+                callback_before_render=True,
+                render_after_callback=True,
+                callback_signature="callback-1",
+                filter_result="accepted",
+                downstream_emission="emitted",
+                visible_state="updated",
+                comparator_sha256="b" * 64,
+                comparator_callback_signature="callback-1",
+            )
+        elif item == "E1A_CTL_H1_UNRELATED_UPDATE":
+            value.update(
+                control_complete=True,
+                updates=10,
+                expected_updates=10,
+                route_id="route-1",
+                ad_id="ad-1",
+                view_id="view-1",
+                observer_id="observer-1",
+            )
+        elif item == "E1A_CTL_H2_PARENT_TRANSITION":
+            value.update(control_complete=True, host_events=obs[POSITIVE[1]]["host_events"])
+        elif item == "E1A_CTL_H3_BANDWIDTH_ONLY":
+            value.update(
+                changed_fields=["bandwidth"],
+                input_signature="net:bandwidth-only:fixture",
+                stimulus_sha256="d" * 64,
+                filter_result="ignored",
+                downstream_emission="none",
+                visible_state="unchanged",
+            )
+        elif item == "E1A_CTL_H3_GENUINE_CHANGE":
+            value.update(
+                transport_signature="transport:changed",
+                validation_loss_signature="validation-loss:changed",
+                transport_sha256="f" * 64,
+                validation_loss_sha256="e" * 64,
+                filter_result="accepted",
+                downstream_emission="emitted",
+                visible_state="updated",
+            )
+        payload = {**EXPECTED, "assertion_id": item, "observation": value}
+        path = root / value["artifact"]
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        artifacts[item] = {
+            "path": path.name,
+            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        }
+        obs[item] = value
+    rows = [
+        {
+            "attempt_id": "final#1",
+            "kind": "assert",
+            "item_text": item,
+            "status": "passed",
+            "evidence": f"{artifacts[item]['path']}#sha256={artifacts[item]['sha256']}",
+        }
+        for item in IDS
+    ]
+    ledger = root / "check_ledger.jsonl"
+    ledger.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    outcome = {
+        **EXPECTED,
+        "task_status": "completed",
+        "checker_items": rows,
+        "tests": {
+            "passed": 7,
+            "failed": 0,
+            "inconclusive": 0,
+            "unchecked": 0,
+            "retired": 0,
+            "retired_items": [],
+        },
+    }
+    outcome_path = root / "run_outcome.json"
+    outcome_path.write_text(json.dumps(outcome), encoding="utf-8")
+    artifacts["ledger"] = {
+        "path": ledger.name,
+        "sha256": hashlib.sha256(ledger.read_bytes()).hexdigest(),
+    }
+    artifacts["run_outcome"] = {
+        "path": outcome_path.name,
+        "sha256": hashlib.sha256(outcome_path.read_bytes()).hexdigest(),
+    }
+    manifest = {
+        **EXPECTED,
+        "schema": "e1a-observation-v7",
+        "complete": True,
+        "mode": "measurement",
+        "fault": None,
+        "ledger_sha256": artifacts["ledger"]["sha256"],
+        "run_outcome_sha256": artifacts["run_outcome"]["sha256"],
+        "artifacts": artifacts,
+        "observations": obs,
+        "hypothesis_results": {
+            POSITIVE[0]: "supported",
+            POSITIVE[1]: "supported",
+            POSITIVE[2]: "supported",
+        },
+    }
+    manifest_path = root / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    return ledger, outcome_path, manifest_path, rows, outcome, manifest
+
+
+def invoke(root, files, *args, expected=EXPECTED):
+    ledger, outcome_path, manifest_path = files[:3]
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(ADAPTER),
+            "--ledger",
+            str(ledger),
+            "--run-outcome",
+            str(outcome_path),
+            "--observation-manifest",
+            str(manifest_path),
+            "--evidence-root",
+            str(root),
+            "--expected-session-id",
+            expected["session_id"],
+            "--expected-run-id",
+            expected["run_id"],
+            "--expected-candidate-sha256",
+            expected["candidate_sha256"],
+            "--expected-apk-sha256",
+            expected["apk_sha256"],
+            "--expected-comparator-sha256",
+            "b" * 64,
+            *args,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return proc
+
+
+def rewrite(root, files, rows=None, outcome=None, manifest=None):
+    ledger, outcome_path, manifest_path, old_rows, old_outcome, old_manifest = files
+    rows, outcome, manifest = rows or old_rows, outcome or old_outcome, manifest or old_manifest
+    for item in IDS:
+        artifact = manifest["artifacts"][item]
+        payload_path = root / artifact["path"]
+        payload = {**EXPECTED, "assertion_id": item, "observation": manifest["observations"][item]}
+        payload_path.write_text(json.dumps(payload), encoding="utf-8")
+        artifact["sha256"] = hashlib.sha256(payload_path.read_bytes()).hexdigest()
+        for row in rows:
+            if row.get("item_text") == item:
+                row["evidence"] = f"{artifact['path']}#sha256={artifact['sha256']}"
+    ledger.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    outcome["checker_items"] = rows
+    pairs = {}
+    for row in rows:
+        pairs.setdefault((row["kind"], row["item_text"]), []).append(row)
+    statuses = {}
+    for pair, records in pairs.items():
+        vals = [row["status"] for row in records]
+        statuses[pair] = (
+            "failed"
+            if pair[0] == "assert" and "failed" in vals
+            else next(
+                (
+                    value
+                    for value in reversed(vals)
+                    if value in {"passed", "failed", "inconclusive"}
+                ),
+                "unchecked",
+            )
+        )
+    counts = {
+        key: sum(value == key for value in statuses.values())
+        for key in ("passed", "failed", "inconclusive", "unchecked")
+    }
+    outcome["tests"] = {**counts, "retired": 0, "retired_items": []}
+    outcome_path.write_text(json.dumps(outcome), encoding="utf-8")
+    manifest["ledger_sha256"] = hashlib.sha256(ledger.read_bytes()).hexdigest()
+    manifest["run_outcome_sha256"] = hashlib.sha256(outcome_path.read_bytes()).hexdigest()
+    manifest["artifacts"]["ledger"]["sha256"] = manifest["ledger_sha256"]
+    manifest["artifacts"]["run_outcome"]["sha256"] = manifest["run_outcome_sha256"]
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    return ledger, outcome_path, manifest_path, rows, outcome, manifest
+
+
+def test_complete_assertion_failure_is_native_failed():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        files = fixture(root)
+        files[5]["observations"][POSITIVE[0]]["checkpoints"][1]["ad_id"] = "changed-ad"
+        files[3][0]["status"] = "failed"
+        files = rewrite(root, files)
+        result = invoke(root, files)
+        assert result.returncode == 1, result.stdout
+
+
+def test_flat_listener_hypothesis_is_valid_diagnostic_pass():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        files = fixture(root)
+        obs = files[5]["observations"][POSITIVE[0]]
+        for checkpoint in obs["checkpoints"]:
+            checkpoint["global_layout_listener_count"] = 0
+            checkpoint["scroll_listener_count"] = 0
+        files[5]["hypothesis_results"][POSITIVE[0]] = "rejected"
+        files = rewrite(root, files)
+        result = invoke(root, files)
+        assert result.returncode == 0, result.stdout
+
+
+def test_stable_h2_ownership_is_a_valid_rejected_hypothesis():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        files = fixture(root)
+        observation = files[5]["observations"][POSITIVE[1]]
+        events = observation["host_events"]
+        # Keep two transition hosts, but detach host-a before host-b attaches.
+        events[2]["monotonic_ms"] = 40
+        observation["host_events"] = [events[0], events[2], events[1], *events[3:]]
+        files[5]["observations"]["E1A_CTL_H2_PARENT_TRANSITION"]["host_events"] = observation[
+            "host_events"
+        ]
+        for event in events:
+            event.update(parent_owner="parent-a", parent_id="parent-1", view_id="view-a")
+        observation["transition_window_ms"] = 10
+        observation["transition_overlap_ms"] = 0
+        files[5]["hypothesis_results"][POSITIVE[1]] = "rejected"
+        files = rewrite(root, files)
+        result = invoke(root, files)
+        assert result.returncode == 0, result.stdout
+        assert json.loads(result.stdout)["hypothesis_results"][POSITIVE[1]] == "rejected"
+
+
+def test_h3_rejected_hypothesis_is_still_a_complete_measurement():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        files = fixture(root)
+        observation = files[5]["observations"][POSITIVE[2]]
+        observation.update(
+            callback_before_render=False,
+            render_after_callback=True,
+            callback_signature="other-callback",
+        )
+        files[5]["hypothesis_results"][POSITIVE[2]] = "rejected"
+        files = rewrite(root, files)
+        result = invoke(root, files)
+        assert result.returncode == 0, result.stdout
+        assert json.loads(result.stdout)["hypothesis_results"][POSITIVE[2]] == "rejected"
+
+
+def test_h2_parent_ownership_transition_is_a_supported_measurement():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        files = fixture(root)
+        events = files[5]["observations"][POSITIVE[1]]["host_events"]
+        events[2]["parent_owner"] = "different-parent"
+        files = rewrite(root, files)
+        result = invoke(root, files)
+        assert result.returncode == 0, result.stdout
+        assert json.loads(result.stdout)["hypothesis_results"][POSITIVE[1]] == "supported"
+
+
+def test_h1_control_identity_change_fails_and_lifecycle_regression_is_inconclusive():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        files = fixture(root)
+        files[5]["observations"]["E1A_CTL_H1_UNRELATED_UPDATE"]["view_id"] = "other-view"
+        files[3][3]["status"] = "failed"
+        files = rewrite(root, files)
+        assert invoke(root, files).returncode == 1
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        files = fixture(root)
+        files[5]["observations"][POSITIVE[0]]["checkpoints"][2]["lifecycle_counts"]["attach"] = 0
+        files[3][0]["status"] = "inconclusive"
+        files = rewrite(root, files)
+        assert invoke(root, files).returncode == 2
+
+
+def test_independent_identity_and_artifact_integrity_fail_closed():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        files = fixture(root)
+        assert invoke(root, files, expected={**EXPECTED, "run_id": "foreign"}).returncode == 2
+        assert invoke(root, files, "--expected-comparator-sha256", "c" * 64).returncode == 2
+        artifact = root / files[5]["artifacts"][IDS[0]]["path"]
+        artifact.write_text("{}", encoding="utf-8")
+        assert invoke(root, files).returncode == 2
+
+
+def test_native_prior_attempts_count_and_verify_rows_are_rejected():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        files = fixture(root)
+        rows = files[3] + [
+            {
+                "attempt_id": "cp-1#1",
+                "kind": "assert",
+                "item_text": IDS[0],
+                "status": "failed",
+                "evidence": "superseded attempt",
+            },
+            {
+                "attempt_id": "cp-1#2",
+                "kind": "verify",
+                "item_text": IDS[0],
+                "status": "failed",
+                "evidence": "verify failure",
+            },
+            {
+                "attempt_id": "cp-1#2",
+                "kind": "verify",
+                "item_text": IDS[0],
+                "status": "passed",
+                "evidence": "verify repaired",
+            },
+        ]
+        outcome = files[4]
+        outcome["checker_items"] = rows
+        outcome["tests"].update(passed=6, failed=1)
+        files = rewrite(root, files, rows=rows, outcome=outcome)
+        result = invoke(root, files)
+        assert result.returncode == 2, result.stdout
+
+
+def test_malformed_direct_inputs_return_inconclusive():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        files = fixture(root)
+        from importlib.util import module_from_spec, spec_from_file_location
+
+        spec = spec_from_file_location("e1a_v7", ADAPTER)
+        module = module_from_spec(spec)
+        spec.loader.exec_module(module)
+        for value in (None, [], {"invalid": object()}):
+            result = module.evaluate(
+                value,
+                files[1],
+                files[2],
+                evidence_root=root,
+                expected=EXPECTED,
+                expected_comparator_sha256="b" * 64,
+            )
+            assert result[1] == 2
+
+
+def test_unknown_manifest_fields_and_missing_measurements_fail_closed():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        files = fixture(root)
+        manifest = files[5]
+        manifest["unreviewed_claim"] = True
+        files = rewrite(root, files, manifest=manifest)
+        assert invoke(root, files).returncode == 2
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        files = fixture(root)
+        del files[5]["observations"][POSITIVE[0]]["checkpoints"]
+        files = rewrite(root, files)
+        assert invoke(root, files).returncode == 2
+
+
+def test_qualification_fields_are_rejected_in_measurement_mode():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        files = fixture(root)
+        assert invoke(root, files, "--token", "E1A_CTL_H1_UNRELATED_UPDATE").returncode == 2
+        files[5]["fault"] = {"purpose": "qualification_deliberate_assertion_failure"}
+        files = rewrite(root, files)
+        assert invoke(root, files).returncode == 2
+
+
+def test_native_incomplete_unknown_unchecked_and_counter_mismatch_fail_closed():
+    mutations = (
+        (lambda rows, outcome, manifest: rows.pop(), 2),
+        (lambda rows, outcome, manifest: rows[0].update(status="unchecked"), 2),
+        (lambda rows, outcome, manifest: rows[0].update(item_text="planner-only"), 2),
+        (lambda rows, outcome, manifest: outcome.update(task_status="partial"), 2),
+        (lambda rows, outcome, manifest: manifest.update(hypothesis_results={}), 2),
+    )
+    for mutate, expected_code in mutations:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            files = fixture(root)
+            rows, outcome, manifest = files[3], files[4], files[5]
+            mutate(rows, outcome, manifest)
+            files = rewrite(root, files, rows=rows, outcome=outcome, manifest=manifest)
+            assert invoke(root, files).returncode == expected_code
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        files = fixture(root)
+        files[4]["tests"]["passed"] = 6
+        files[1].write_text(json.dumps(files[4]), encoding="utf-8")
+        files[5]["run_outcome_sha256"] = hashlib.sha256(files[1].read_bytes()).hexdigest()
+        files[5]["artifacts"]["run_outcome"]["sha256"] = files[5]["run_outcome_sha256"]
+        files[2].write_text(json.dumps(files[5]), encoding="utf-8")
+        assert invoke(root, files).returncode == 2
+
+
+def test_bad_negative_control_fault_does_not_qualify():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        files = fixture(root)
+        token = "E1A_CTL_H1_UNRELATED_UPDATE"
+        files[5]["observations"][token].update(
+            updates=10, expected_updates=10, stimulus_sha256="d" * 64
+        )
+        files[5].update(
+            mode="negative-control",
+            fault={
+                "token": token,
+                "purpose": "qualification_deliberate_assertion_failure",
+                "stimulus_sha256": "d" * 64,
+                "expected_updates": 10,
+                "actual_updates": 11,
+            },
+        )
+        rows = files[3]
+        rows[3]["status"] = "failed"
+        outcome = files[4]
+        files = rewrite(root, files, rows=rows, outcome=outcome, manifest=files[5])
+        result = invoke(
+            root,
+            files,
+            "--expect",
+            "negative-control",
+            "--token",
+            token,
+            "--expected-fault-sha256",
+            "d" * 64,
+        )
+        assert result.returncode == 2, result.stdout
+        assert json.loads(result.stdout)["reason"] == "observation_fields_unknown_or_missing"
+
+
+def test_negative_control_requires_purpose_bound_control_token():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        files = fixture(root)
+        token = "E1A_CTL_H1_UNRELATED_UPDATE"
+        stimulus = json.dumps(
+            {
+                "purpose": "qualification_deliberate_assertion_failure",
+                "token": token,
+                "updates": list(range(11)),
+            }
+        )
+        stimulus_sha = hashlib.sha256(stimulus.encode()).hexdigest()
+        files[5]["observations"][token].update(
+            updates=11, expected_updates=10, stimulus=stimulus, stimulus_sha256=stimulus_sha
+        )
+        files[5].update(
+            mode="negative-control",
+            fault={
+                "token": token,
+                "purpose": "qualification_deliberate_assertion_failure",
+                "stimulus_sha256": stimulus_sha,
+                "expected_updates": 10,
+                "actual_updates": 11,
+            },
+        )
+        rows = files[3]
+        rows[3]["status"] = "failed"
+        outcome = files[4]
+        outcome["checker_items"] = rows
+        files = rewrite(root, files, rows=rows, outcome=outcome, manifest=files[5])
+        result = invoke(
+            root,
+            files,
+            "--expect",
+            "negative-control",
+            "--token",
+            token,
+            "--expected-fault-sha256",
+            stimulus_sha,
+        )
+        assert result.returncode == 1, result.stdout
+        wrong_digest = invoke(
+            root,
+            files,
+            "--expect",
+            "negative-control",
+            "--token",
+            token,
+            "--expected-fault-sha256",
+            "e" * 64,
+        )
+        assert wrong_digest.returncode == 2
+        assert json.loads(wrong_digest.stdout)["reason"] == "intended_negative_control"
+        assert (
+            json.loads(wrong_digest.stdout)["qualification_error"]
+            == "external_fault_digest_missing_or_mismatch"
+        )
+
+
+def test_h2_handover_window_ignores_ready_and_rerun_dwell():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        files = fixture(root)
+        observation = files[5]["observations"][POSITIVE[1]]
+        events = observation["host_events"]
+        events[0]["monotonic_ms"] = 0
+        events[1]["monotonic_ms"] = 100_000
+        events[2]["monotonic_ms"] = 100_100
+        events[3]["monotonic_ms"] = 900_000
+        events[4]["monotonic_ms"] = 2_000_000
+        events[5]["monotonic_ms"] = 2_000_030
+        observation["transition_window_ms"] = 100
+        observation["transition_overlap_ms"] = 100
+        files[5]["observations"]["E1A_CTL_H2_PARENT_TRANSITION"]["host_events"] = events
+        files = rewrite(root, files)
+        assert invoke(root, files).returncode == 0
+
+
+def test_complete_h1_control_count_mismatch_is_failed_not_inconclusive():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        files = fixture(root)
+        files[5]["observations"]["E1A_CTL_H1_UNRELATED_UPDATE"]["updates"] = 9
+        files[3][3]["status"] = "failed"
+        files = rewrite(root, files)
+        result = invoke(root, files)
+        assert result.returncode == 1, result.stdout
+
+
+def test_h3_positive_ledger_must_match_adverse_callback_measurement():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        files = fixture(root)
+        files[5]["observations"][POSITIVE[2]].update(filter_result="ignored")
+        files[3][2]["status"] = "passed"
+        files = rewrite(root, files)
+        assert invoke(root, files).returncode == 2
+
+
+def test_control_outcomes_are_recomputed_from_observations():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        files = fixture(root)
+        observation = files[5]["observations"]["E1A_CTL_H3_BANDWIDTH_ONLY"]
+        observation.update(
+            filter_result="accepted", downstream_emission="emitted", visible_state="updated"
+        )
+        files = rewrite(root, files)
+        assert invoke(root, files).returncode == 2
+
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        files = fixture(root)
+        observation = files[5]["observations"]["E1A_CTL_H3_BANDWIDTH_ONLY"]
+        observation.update(
+            filter_result="accepted", downstream_emission="emitted", visible_state="updated"
+        )
+        files[3][5]["status"] = "failed"
+        files = rewrite(root, files)
+        assert invoke(root, files).returncode == 1
+
+
+def test_receipt_pins_and_contract():
+    receipt_path = ROOT / "qualification/candidates/sa004_e1a_ads_slot_lifetime.v7.json"
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    source = receipt["source_candidate"]
+    for field in ("testcase_source", "checker_adapter"):
+        pinned = ROOT / source[field]["path"]
+        assert hashlib.sha256(pinned.read_bytes()).hexdigest() == source[field]["digest_sha256"]
+    assert source["runner_source"]["commit_sha"] == "c84692c42b3fe87651a46bdffcaea157b826fc21"
+    assert source["app_input_source"]["commit_sha"] == "81435a4cd07b250bb87145b87ea44f3cf41f91e0"
+    assert (
+        source["plan_source"]["sha256"]
+        == "d7e732ba1507a23fb27db7e43d833e8929428e5b55db462f1649d7e580ace855"
+    )
+    assert len(receipt["assertion_ledger"]["assertions"]) == 7
+    assert sum(row["kind"] == "control" for row in receipt["assertion_ledger"]["assertions"]) == 4
+
+
+if __name__ == "__main__":
+    for check in (
+        test_complete_assertion_failure_is_native_failed,
+        test_flat_listener_hypothesis_is_valid_diagnostic_pass,
+        test_independent_identity_and_artifact_integrity_fail_closed,
+        test_stable_h2_ownership_is_a_valid_rejected_hypothesis,
+        test_h3_rejected_hypothesis_is_still_a_complete_measurement,
+        test_h2_parent_ownership_transition_is_a_supported_measurement,
+        test_h1_control_identity_change_fails_and_lifecycle_regression_is_inconclusive,
+        test_native_prior_attempts_count_and_verify_rows_are_rejected,
+        test_malformed_direct_inputs_return_inconclusive,
+        test_unknown_manifest_fields_and_missing_measurements_fail_closed,
+        test_qualification_fields_are_rejected_in_measurement_mode,
+        test_native_incomplete_unknown_unchecked_and_counter_mismatch_fail_closed,
+        test_negative_control_requires_purpose_bound_control_token,
+        test_control_outcomes_are_recomputed_from_observations,
+        test_h2_handover_window_ignores_ready_and_rerun_dwell,
+        test_complete_h1_control_count_mismatch_is_failed_not_inconclusive,
+        test_h3_positive_ledger_must_match_adverse_callback_measurement,
+        test_bad_negative_control_fault_does_not_qualify,
+        test_receipt_pins_and_contract,
+    ):
+        check()
+    print("E1a v7 adapter regression checks passed")

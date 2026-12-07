@@ -30,7 +30,7 @@
     },
     "checker_adapter": {
       "path": "qualification/tools/e1a_ledger_exit.py",
-      "digest_sha256": "1a14561337977f721d3604b5e4a3d3bf2165dc744e2d806854d9e80a4af32b08",
+      "digest_sha256": "2f483e822968e14d9ca9d8aaa350ec91abaaef8dc831a3a3861b0861941ffc17",
       "input": "native Checker check_ledger.jsonl, latest final#N attempt",
       "exit_contract": {
         "passed": 0,
