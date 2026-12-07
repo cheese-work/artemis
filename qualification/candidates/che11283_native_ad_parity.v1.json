@@ -8,9 +8,18 @@
     "repository": "https://github.com/cheese-work/artemis",
     "commit_sha": "c84692c42b3fe87651a46bdffcaea157b826fc21",
     "source_files": [
-      "artemis/interfaces/cli/assertion_exit.py",
-      "artemis/interfaces/cli/commands/run.py",
-      "artemis/agents/checker/checker.json"
+      {
+        "path": "artemis/interfaces/cli/assertion_exit.py",
+        "sha256": "abdce4e82f136d3c93fda5e8c80eef088ce8d25bce4f71e5063fb66c24cfbbab"
+      },
+      {
+        "path": "artemis/interfaces/cli/commands/run.py",
+        "sha256": "5018d11539e01006ebfeb4e37a82c3f9135d3235ba4ef4b641cedd1f6e602d4a"
+      },
+      {
+        "path": "artemis/agents/checker/checker.json",
+        "sha256": "00682e31193a9c84a32d3a259a9b22827ed3af1fea980b4bd1f17101a6a9e237"
+      }
     ],
     "contracts": {
       "assertion_exit_requires": ["standalone", "profile=pro", "explicit_device_serial", "locked_app_package"],
