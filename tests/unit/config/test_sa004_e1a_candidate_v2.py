@@ -30,16 +30,31 @@ def test_candidate_pins_sources_and_hashes_executable_contract():
     source = receipt["source_candidate"]
     assert source["runner_source"]["commit_sha"] == "c84692c42b3fe87651a46bdffcaea157b826fc21"
     assert source["app_input_source"]["commit_sha"] == "81435a4cd07b250bb87145b87ea44f3cf41f91e0"
-    assert source["plan_source"]["sha256"] == "d7e732ba1507a23fb27db7e43d833e8929428e5b55db462f1649d7e580ace855"
+    assert (
+        source["plan_source"]["sha256"]
+        == "d7e732ba1507a23fb27db7e43d833e8929428e5b55db462f1649d7e580ace855"
+    )
     for key in ("testcase_source", "checker_adapter"):
         item = source[key]
-        assert hashlib.sha256((ROOT / item["path"]).read_bytes()).hexdigest() == item["digest_sha256"]
+        assert (
+            hashlib.sha256((ROOT / item["path"]).read_bytes()).hexdigest() == item["digest_sha256"]
+        )
     ledger = receipt["assertion_ledger"]
     assert sum(row["kind"] == "positive" for row in ledger["assertions"]) == 3
     assert sum(row["kind"] == "control" for row in ledger["assertions"]) == 4
     assert {row["id"] for row in ledger["assertions"]} == EXPECTED
     journey = JOURNEY.read_text(encoding="utf-8")
-    for required in ("--assertion-exit", "NetworkChangeFilter", "1.1.0", "40-minute", "BLOCKED", "NOT-RUN", "cleanup", "API", "ABI"):
+    for required in (
+        "--assertion-exit",
+        "NetworkChangeFilter",
+        "1.1.0",
+        "40-minute",
+        "BLOCKED",
+        "NOT-RUN",
+        "cleanup",
+        "API",
+        "ABI",
+    ):
         assert required.lower() in journey.lower()
 
 
@@ -51,15 +66,31 @@ def invoke(tmp_path, rows, retired=None, complete=True):
     observation = tmp_path / "e1a_observation_manifest.json"
     observation.write_text(json.dumps({"complete": complete}), encoding="utf-8")
     return subprocess.run(
-        [sys.executable, str(ADAPTER), "--ledger", str(path), "--run-outcome", str(outcome), "--observation-manifest", str(observation)],
-        capture_output=True, text=True, check=False,
+        [
+            sys.executable,
+            str(ADAPTER),
+            "--ledger",
+            str(path),
+            "--run-outcome",
+            str(outcome),
+            "--observation-manifest",
+            str(observation),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
     )
 
 
 def ledger(status="passed"):
     return [
-        {"attempt_id": "final#1", "kind": "assert", "item_text": item,
-         "status": status, "checked": True}
+        {
+            "attempt_id": "final#1",
+            "kind": "assert",
+            "item_text": item,
+            "status": status,
+            "checked": True,
+        }
         for item in sorted(EXPECTED)
     ]
 
@@ -95,10 +126,17 @@ def test_blocked_or_not_run_maps_to_inconclusive_not_pass(tmp_path):
 
 def test_rejects_missing_duplicate_unknown_unchecked_and_retired(tmp_path):
     invalid_ledgers = []
-    rows = ledger(); invalid_ledgers.append(rows[:-1])
-    rows = ledger(); rows.append(rows[0].copy()); invalid_ledgers.append(rows)
-    rows = ledger(); rows[0]["item_text"] = "E1A_UNKNOWN"; invalid_ledgers.append(rows)
-    rows = ledger(); rows[0]["status"] = "unchecked"; invalid_ledgers.append(rows)
+    rows = ledger()
+    invalid_ledgers.append(rows[:-1])
+    rows = ledger()
+    rows.append(rows[0].copy())
+    invalid_ledgers.append(rows)
+    rows = ledger()
+    rows[0]["item_text"] = "E1A_UNKNOWN"
+    invalid_ledgers.append(rows)
+    rows = ledger()
+    rows[0]["status"] = "unchecked"
+    invalid_ledgers.append(rows)
     rows = ledger()
     invalid_ledgers.append((rows, [{"item_text": "E1A_RETIRED_OLD_CHECK"}]))
     for invalid in invalid_ledgers:
@@ -110,6 +148,7 @@ def test_rejects_missing_duplicate_unknown_unchecked_and_retired(tmp_path):
 
 if __name__ == "__main__":
     import tempfile
+
     with tempfile.TemporaryDirectory() as folder:
         test_candidate_pins_sources_and_hashes_executable_contract()
         test_complete_ledger_passes_and_maps_to_native_pass(Path(folder))
