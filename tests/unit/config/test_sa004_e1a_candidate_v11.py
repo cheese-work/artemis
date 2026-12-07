@@ -1013,6 +1013,21 @@ def test_h2_undeclared_in_range_host_is_inconclusive():
         assert diagnostic["reason"] == "h2_transition_hosts_incomplete", diagnostic
 
 
+def test_h1_direct_release_does_not_require_detach():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        files = fixture(root)
+        checkpoints = files[5]["observations"][POSITIVE[0]]["checkpoints"]
+        for checkpoint in checkpoints:
+            checkpoint["lifecycle_counts"]["detach"] = 0
+            checkpoint["lifecycle_counts"]["release"] = 1
+        files = rewrite(root, files)
+        result = invoke(root, files)
+        diagnostic = json.loads(result.stdout)
+        assert result.returncode == 0, diagnostic
+        assert diagnostic["reason"] == "complete_measurement"
+
+
 if __name__ == "__main__":
     for check in (
         test_complete_assertion_failure_is_native_failed,
@@ -1047,6 +1062,7 @@ if __name__ == "__main__":
         test_journey_inspects_cli_source_without_help_invocation,
         test_h2_contiguous_pair_overlap_survives_unrelated_boundaries,
         test_h2_undeclared_in_range_host_is_inconclusive,
+        test_h1_direct_release_does_not_require_detach,
     ):
         check()
     print("E1a v11 adapter regression checks passed")
