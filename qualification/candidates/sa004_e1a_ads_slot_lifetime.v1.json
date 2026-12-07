@@ -1,0 +1,124 @@
+{
+  "receipt_version": 1,
+  "issue": "CHE-11263",
+  "parent_issue": "CHE-11255",
+  "candidate_kind": "testcase",
+  "source_candidate": {
+    "runner_source": {
+      "repository": "https://github.com/cheese-work/artemis",
+      "commit_sha": "c84692c42b3fe87651a46bdffcaea157b826fc21"
+    },
+    "app_input_source": {
+      "repository": "https://github.com/tevo-studio/sa004-vpn",
+      "branch": "release/1.1.2",
+      "commit_sha": "81435a4cd07b250bb87145b87ea44f3cf41f91e0"
+    },
+    "plan_source": {
+      "issue": "CHE-11255",
+      "revision": "r2",
+      "comment_id": "01a24a77-b641-78d2-9baa-c4fc8ffea0d6",
+      "sha256": "d7e732ba1507a23fb27db7e43d833e8929428e5b55db462f1649d7e580ace855"
+    },
+    "read_only_dependency": {
+      "repository": "mMonetize",
+      "revision": "0.0.27-rc45",
+      "commit_sha": "40e6b6720702e6949e5b07db414a08dfea5d4b00"
+    },
+    "testcase_source": {
+      "path": "qualification/journeys/sa004_e1a_ads_slot_lifetime.v1.md",
+      "digest_sha256": "cf36b7ef9f229f398f6b4e9d640d17efbc7896eb2d737fe237689249b63afcd4"
+    }
+  },
+  "execution_boundary": {
+    "authoring_only": true,
+    "device_access_granted": false,
+    "device_class": "registered unrestricted X99 rig phone",
+    "execution_allowed_after": [
+      "two independent non-author reviewers PASS this exact immutable candidate",
+      "Sol records the complete live admission on CHE-11263",
+      "the applicable live class qualification route is recorded"
+    ],
+    "max_slice_minutes": 40,
+    "host": "X99"
+  },
+  "assertion_ledger": {
+    "exact_cardinality": {
+      "positive": 3,
+      "control": 4
+    },
+    "statuses_required": [
+      "passed",
+      "failed",
+      "blocked",
+      "not_run"
+    ],
+    "reject_missing_duplicate_unknown_unchecked_or_retired": true,
+    "assertions": [
+      {
+        "id": "E1A_H1_LISTENER_DELTA",
+        "kind": "positive",
+        "default_status": "blocked",
+        "owner": "x99-codex-luna-2"
+      },
+      {
+        "id": "E1A_H2_HOST_LIFETIME",
+        "kind": "positive",
+        "default_status": "not_run"
+      },
+      {
+        "id": "E1A_H3_CALLBACK_BOUNDARY",
+        "kind": "positive",
+        "default_status": "not_run"
+      },
+      {
+        "id": "E1A_CTL_H1_UNRELATED_UPDATE",
+        "kind": "control",
+        "default_status": "not_run"
+      },
+      {
+        "id": "E1A_CTL_H2_PARENT_TRANSITION",
+        "kind": "control",
+        "default_status": "not_run"
+      },
+      {
+        "id": "E1A_CTL_H3_BANDWIDTH_ONLY",
+        "kind": "control",
+        "default_status": "not_run"
+      },
+      {
+        "id": "E1A_CTL_H3_GENUINE_CHANGE",
+        "kind": "control",
+        "default_status": "not_run"
+      }
+    ]
+  },
+  "limits": {
+    "no_root": true,
+    "no_hidden_api_bypass": true,
+    "no_new_production_telemetry": true,
+    "no_production_edits_before_h1_h3_measurement": true,
+    "google_demo_native_unit_local_debug_only": true,
+    "mmonetize_pin_read_only": true,
+    "no_evidence_waiver": true
+  },
+  "blocking_prerequisites": [
+    {
+      "field": "ordinary local-debug emitter for global-layout and scroll-listener counts",
+      "status": "BLOCKED_NOT_RUN",
+      "owner": "x99-codex-luna-2",
+      "ending_event": "permitted emitter is documented, or source preflight records no permitted emitter and H1 listener counts remain NOT-RUN"
+    },
+    {
+      "field": "two independent non-author reviews of this exact revision",
+      "status": "BLOCKED_NOT_RUN",
+      "owner": "x99-codex-sol",
+      "ending_event": "both review PASSes are recorded on CHE-11263"
+    },
+    {
+      "field": "complete live X99 phone admission and bindings",
+      "status": "BLOCKED_NOT_RUN",
+      "owner": "x99-codex-sol",
+      "ending_event": "Sol records serial, executor run, purpose, evidence destination, operator window, exclusive DLP-1 claim, owned lease, cleanup/release owner, and policy reconciliation"
+    }
+  ]
+}
