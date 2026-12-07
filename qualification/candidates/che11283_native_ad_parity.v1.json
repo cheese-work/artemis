@@ -3,7 +3,7 @@
   "issue": "CHE-11283",
   "parent_issue": "CHE-11227",
   "candidate_kind": "testcase",
-  "status": "provisional-revision-2",
+  "status": "provisional-revision-3-not-execution-ready",
   "runner_source": {
     "repository": "https://github.com/cheese-work/artemis",
     "commit_sha": "c84692c42b3fe87651a46bdffcaea157b826fc21",
@@ -35,6 +35,22 @@
       {
         "path": "artemis/graph/graph.py",
         "sha256": "d2ab4b9850f3ed200a4fc72a316c631c72dda6b19a2da1c34d84f6de3d6ba837"
+      },
+      {
+        "path": "artemis/graph/checkpoints.py",
+        "sha256": "d5e8ab16c58166d9e9de3b6362d0d683a1cab3c5d4efe8faadd8b2ba41a52da3"
+      },
+      {
+        "path": "artemis/config/paths.py",
+        "sha256": "4c0946a548fe08fcd2df3e5a8afce242c5b6a4cc7b7946ce90022f57027c130b"
+      },
+      {
+        "path": "artemis/config/settings.py",
+        "sha256": "014b9279edefbb46943e5f18c600c444a2bd6ed84402201ad81b636b0a5bfe42"
+      },
+      {
+        "path": "artemis/config/constants.py",
+        "sha256": "ae5bfa6ee80a2adffa94f0171e2f5e947d2df5ad2e5d62d76a26f7cab5e816aa"
       }
     ],
     "contracts": {
@@ -53,7 +69,7 @@
   "testcase_source": {
     "path": "qualification/journeys/che11283_native_ad_parity.v1.md",
     "status": "provisional",
-    "revision": 2
+    "revision": 3
   },
   "inputs": {
     "repository": "https://github.com/tevo-studio/sa004-vpn",
@@ -84,7 +100,7 @@
     "ad_behavior": "real native ad request and SDK callbacks; no mocks or forced callback",
     "base_commit": "81435a4cd07b250bb87145b87ea44f3cf41f91e0",
     "model_provider": {
-      "pin_rule": "Record the effective Artemis provider and model from the executor run metadata before each attempt; all attempts in this testcase must use the same pair. If runtime metadata does not expose both values, execution is BLOCKED. No model summary is evidence."
+      "pin_rule": "Record the effective Artemis provider and model from executor run metadata before each attempt; all attempts must use the same pair. If runtime metadata does not expose both values, execution is BLOCKED. No model summary is evidence."
     },
     "setup_state": {
       "consent": "granted through ordinary UI",
@@ -95,7 +111,7 @@
       "language": "English selected by tapping row; do not tap Save",
       "state_parity_required": true
     },
-    "installation_owner": "Artemis executor via pinned --app-path; pull/hash installed target APK before evaluating each attempt",
+    "installation_owner": "Artemis executor owns install/replacement via pinned --app-path. Before each attempt: capture target-package before-state, clear only target package, install/replace, verify package version/path/enabled/signing identity and pull/hash installed base APK bytes; only then start scoped capture and Artemis. A local APK hash alone is insufficient. Preserve install and signature compatibility as BLOCKED until verified on the actual target.",
     "goals": {
       "positive": {
         "path": "qualification/goals/che11283_native_ad_parity.positive.txt",
@@ -120,20 +136,18 @@
       "test_name": "CHE-11283-<build>-<attempt>",
       "traces_path": "unique attempt evidence directory",
       "active_timeout_seconds": 1800,
-      "environment": [
-        "ARTEMIS_TRACES_DIR=<attempt>/traces",
-        "DATA_ENGINE_DB_PATH=$ARTEMIS_TRACES_DIR/data_engine.db"
-      ]
+      "environment": ["ARTEMIS_TRACES_DIR=<attempt>/traces", "DATA_ENGINE_DB_PATH=<attempt>/traces/data_engine.db"],
+      "trace_database": "Supported by pinned artemis/config/paths.py:get_default_traces_path/get_data_engine_db_path, settings.py DATA_ENGINE_DB_PATH and constants.py ENV_DATA_ENGINE_DB_PATH; runner propagates the DB path. The database is located in this attempt's traces directory. Verify both paths at run start and retain the DB with the trace artifact."
     },
     "evidence_routes": {
       "native_assertions": "Checker final ledger/check_ledger.jsonl; native result and assertion-exit marker required",
       "callback_and_diagnostics": "executor-owned raw host logcat, PID-scoped with epoch timestamps, captured concurrently; Checker has no logcat probe and cannot judge these logs",
       "visible_slot": "privacy-safe screenshot on Language screen after English selection, before leaving Language",
-      "correlation": "run/session IDs plus PID/UID and epoch timestamp after selected-row action"
+      "correlation": "Use device logcat epoch timestamps and host monotonic timestamps with a recorded paired synchronization sample; record tap interval and screenshot interval, package UID, PID observed at capture start and every PID transition. Callback may precede the tap because 1_2 is prefetched; require alias native_language_1_2_new from the matching package UID/process during the attempt, and prove selection plus visible screenshot after the tap before leaving Language. Never clear the shared log buffer."
     },
     "diagnostic_observability": {
-      "resolved_ad_unit_id": "capture independently on base and fix from actual runtime evidence; if unavailable, NOT-RUN and acceptance blocked",
-      "actual_request_type": "capture actual request evidence; do not infer from source mapping; if unavailable, NOT-RUN and acceptance blocked",
+      "resolved_ad_unit_id": "NO VERIFIED EMITTER FOUND in inspected app source: UIApplication.kt logs alias-only onAdLoaded and error.toString() on failure; AppsFlyerRevenue.kt consumes adSourceName but does not emit it. NOT-RUN; execution blocked until reviewed debug-only observability exposes the resolved runtime ID.",
+      "actual_request_type": "NO VERIFIED APP LOG EMITTER FOUND; source configuration is not runtime evidence. NOT-RUN; execution blocked until reviewed debug-only observability emits the actual request type.",
       "CHE-11231_first_base": [
         "error code",
         "error domain",
@@ -141,7 +155,7 @@
         "ResponseInfo",
         "adapter response"
       ],
-      "unavailable_fields": "record NOT-RUN with exact reason; unresolved diagnostics remain a blocker"
+      "unavailable_fields": "No acceptance by NOT-RUN. Base/fix resolved unit ID, actual request type, and first-base error/ResponseInfo/adapter fields must be observable before execution. App source inspected: UIApplication.kt logs alias only on load success and error.toString() on failure; AppsFlyerRevenue.kt reads response.adSourceName only for revenue attribution. mMonetize ads-core 0.0.27-rc45 and Google ads-mobile-sdk 1.3.0 cached AAR bytecode string inspection did not establish an app-visible emitter/runtime logging contract. Minimum proposal for separate scope review: debug-only structured instrumentation at actual request construction and native callbacks for resolved unit ID, request type, LoadAdError code/domain/message, ResponseInfo and adapter responses. No production build or personal data."
     }
   },
   "qualification": {
@@ -160,7 +174,7 @@
         "must_be_clean_and_independent": true
       }
     ],
-    "required_callback_per_run": "raw executor-captured real onAdLoaded for native_language_1_2_new; PID/UID and timestamp after English row tap; generic visible slot and 1_1 callback do not qualify",
+    "required_callback_per_run": "raw executor-captured real onAdLoaded for native_language_1_2_new from matching package UID/process during the run; do not require it after the English tap because the app prefetches 1_2 before selection. Correlate tap and post-selection screenshot with paired host/device clock sample and PID transitions. Generic visible slot and 1_1 callback do not qualify.",
     "visible_slot_evidence_per_run": true,
     "first_base_attempt_diagnostics": [
       "resolved ad unit ID",
@@ -178,6 +192,7 @@
       "live_network_ad_assertions": false,
       "required_native_deterministic_assertions": "pass",
       "expected_false_assertion": "failed and only failed assertion",
+      "assertion_ledger_integrity": "Before interpreting exit status, independently compare final Checker ledger against every literal assertion in the exact control goal, preserving one distinct record and terminal status per assertion. Require exact cardinality and unique assertion identity; the intentionally false title assertion must remain present and failed, and all other control assertions must remain present and passed. Exit 0 with any dropped, merged, duplicate, or status-less assertion is invalid. Apply complete-ledger/cardinality validation to positive goals too.",
       "required_marker": "ARTEMIS_ASSERTION_EXIT=1",
       "expected_exit": 1,
       "stderr": "no runner, cleanup, device or infrastructure error",
