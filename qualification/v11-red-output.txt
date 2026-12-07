@@ -1,0 +1,2 @@
+test_h2_contiguous_pair_overlap_survives_unrelated_boundaries: RED: {'attempts': ['final#1'], 'failed_assertions': [], 'hypothesis_results': {'E1A_H1_LISTENER_DELTA': 'supported', 'E1A_H2_HOST_LIFETIME': 'supported', 'E1A_H3_CALLBACK_BOUNDARY': 'supported'}, 'native_status': 'passed', 'reason': 'complete_measurement'}
+test_h2_undeclared_in_range_host_is_inconclusive: RED: 
