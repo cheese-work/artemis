@@ -1,0 +1,100 @@
+{
+  "receipt_version": 1,
+  "issue": "CHE-11283",
+  "parent_issue": "CHE-11227",
+  "candidate_kind": "testcase",
+  "status": "provisional",
+  "runner_source": {
+    "repository": "https://github.com/cheese-work/artemis",
+    "commit_sha": "c84692c42b3fe87651a46bdffcaea157b826fc21",
+    "source_files": [
+      "artemis/interfaces/cli/assertion_exit.py",
+      "artemis/interfaces/cli/commands/run.py",
+      "artemis/agents/checker/checker.json"
+    ],
+    "contracts": {
+      "assertion_exit_requires": ["standalone", "profile=pro", "explicit_device_serial", "locked_app_package"],
+      "completed_assertion_failure_exit": 1,
+      "incomplete_evidence_exit": 2,
+      "missing_evidence_is_not_failure": "inconclusive",
+      "execution_before_two_reviews": false
+    }
+  },
+  "testcase_source": {
+    "path": "qualification/journeys/che11283_native_ad_parity.v1.md",
+    "status": "provisional"
+  },
+  "inputs": {
+    "repository": "https://github.com/tevo-studio/sa004-vpn",
+    "fix_commit": "8b58cd992a1f5a9c71092a503cb0b5cf02cdc6f0",
+    "variant": "adsTestDebug",
+    "package_name": "com.evo.vpn.proxy.free.fast.secure",
+    "base_apk": {
+      "receipt_name": "sa004-base-81435a4-adsTestDebug.apk",
+      "sha256": "13d56b771c9c3d09972ab7bce9be972be152fb06d2dbffa23a633d2713e70afb"
+    },
+    "fix_apk": {
+      "receipt_name": "sa004-fix-8b58cd9-adsTestDebug.apk",
+      "sha256": "158e2416bfa8689392e3301ab9cb5be404ffb2de28be3db38a47b25614c11772"
+    },
+    "supported_abis": ["arm64-v8a", "armeabi-v7a"],
+    "target": {
+      "device_class": "Galaxy S9 SM-G965F API 28",
+      "serial": "2285349f38057ece",
+      "host": "congvc-X99",
+      "serial_is_fixed_input": true
+    },
+    "native_slot": "native_language_1_2_new",
+    "ad_behavior": "real native ad request and SDK callbacks; no mocks or forced callback"
+  },
+  "qualification": {
+    "execution_status": "NOT-RUN",
+    "positive_cases": [
+      {"build": "base", "runs": 2, "must_be_clean_and_independent": true},
+      {"build": "fix", "runs": 2, "must_be_clean_and_independent": true}
+    ],
+    "required_callback_per_run": "real onAdLoaded for native_language_1_2_new",
+    "visible_slot_evidence_per_run": true,
+    "first_base_attempt_diagnostics": [
+      "native request type actually sent",
+      "error code",
+      "error domain",
+      "error message",
+      "ResponseInfo and mediation adapter lines"
+    ],
+    "negative_control": {
+      "required": true,
+      "must_fail_a_deliberately_false_native_assertion": true,
+      "expected_exit": 1,
+      "incomplete_or_infrastructure_exit_is_not_pass": true
+    },
+    "review_contract": {
+      "independent_non_author_reviewers_required": 2,
+      "same_receipt_and_journey_digests": true,
+      "reviews_before_any_execution": true,
+      "material_change_requires_fresh_reviews": true
+    },
+    "admission_contract": {
+      "fresh_issue_serial_run_window_claim_and_owned_lease": true,
+      "exact_serial_from_android_authority": true,
+      "lease_required_before_device_commands": true,
+      "no_lease_while_waiting_for_reviews": true
+    },
+    "required_artifacts": [
+      "exact invocation, runner revision, testcase and receipt digests",
+      "APK identity and SHA-256 verification for each build",
+      "native onAdLoaded callback log for each build and run",
+      "visible native slot screenshot or privacy-safe hierarchy for each build and run",
+      "first-base request/error/ResponseInfo diagnostics",
+      "assertion summary, stdout, stderr, exit status and trace bundle per run",
+      "device identity, timestamps, owner run and verified cleanup/release"
+    ],
+    "authoring_boundary": {
+      "device_or_adb_commands": false,
+      "apk_install_or_launch": false,
+      "artemis_execution": false,
+      "accepted_execution_evidence": false,
+      "author_self_approval": false
+    }
+  }
+}
