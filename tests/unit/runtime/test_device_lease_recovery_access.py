@@ -19,6 +19,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools/device-lease"))
 import test_device_lease_broker as fixtures
 import daemon
+from broker import Refused
 from daemon import BrokerServer, ControlServer, process_identity
 from managed_runs import ManagedRuns as ActualManagedRuns
 
@@ -130,6 +131,9 @@ class RecoveryAccessTests(unittest.TestCase):
         with ThreadPoolExecutor(2) as pool:
             results = list(pool.map(attempt, ("a", "usb-a")))
         self.assertEqual(sum(isinstance(result, dict) for result in results), 1)
+        loser = next(result for result in results if not isinstance(result, dict))
+        self.assertIsInstance(loser, Refused)
+        self.assertEqual(loser.code, "recovery_access_busy")
         with sqlite3.connect(self.path) as conn:
             index = conn.execute(
                 "SELECT sql FROM sqlite_master WHERE type='index' AND name=?",
@@ -137,6 +141,47 @@ class RecoveryAccessTests(unittest.TestCase):
             ).fetchone()[0]
         self.assertIn("UNIQUE", index.upper())
         self.assertIn("WHERE ended_at IS NULL", index)
+
+    def test_conflicting_duplicate_requests_are_busy_and_leave_one_record(self):
+        group = self.quarantine()
+        first = self.grant(group)
+        for changes in (
+            {"run_id": "inspect-run-2"},
+            {"issue_id": "CHE-other"},
+            {"window_ref": "window-2"},
+            {"device_id": "usb-a", "run_id": "inspect-run-3"},
+        ):
+            with self.subTest(changes=changes):
+                self.refused("recovery_access_busy", lambda: self.grant(group, **changes))
+        with sqlite3.connect(self.path) as conn:
+            rows = conn.execute("SELECT access_id FROM broker_recovery_access").fetchall()
+        self.assertEqual(rows, [(first["access_id"],)])
+
+    def assert_ended_access_does_not_block_recovery(self, access, group, reason):
+        self.refused(
+            "recovery_owner_required",
+            lambda: self.broker.recover_quarantine(
+                group["lease_id"], recovery_owner="ops-fixture", evidence="receipt"
+            ),
+        )
+        with sqlite3.connect(self.path) as conn:
+            ended = conn.execute(
+                "SELECT end_reason FROM broker_recovery_access WHERE access_id=?",
+                (access["access_id"],),
+            ).fetchone()[0]
+        self.assertEqual(ended, reason)
+
+    def test_ttl_expired_access_does_not_block_quarantine_recovery_before_maintenance(self):
+        group = self.quarantine()
+        access = self.grant(group)
+        self.now = access["expires_at"] + 10
+        self.assert_ended_access_does_not_block_recovery(access, group, "expired")
+
+    def test_dead_run_access_does_not_block_quarantine_recovery_before_maintenance(self):
+        group = self.quarantine()
+        access = self.grant(group)
+        self.broker.managed_runs.alive = lambda binding: False
+        self.assert_ended_access_does_not_block_recovery(access, group, "run_ended")
 
     def test_validation_and_quarantine_are_fail_closed(self):
         group = self.quarantine()
@@ -207,8 +252,7 @@ class RecoveryAccessTests(unittest.TestCase):
             )
         self.assertIsNotNone(restarted.inventory())
 
-    def test_real_managed_resolver_binds_fixture_source_to_requested_identity(self):
-        group = self.quarantine()
+    def real_managed_binding(self):
         directory = Path(self.temp.name) / "managed-runs"
         directory.mkdir(mode=0o700)
         child = subprocess.Popen(
@@ -232,13 +276,39 @@ class RecoveryAccessTests(unittest.TestCase):
         path.write_text(json.dumps(record))
         path.chmod(0o600)
         self.broker.managed_runs = ActualManagedRuns(directory)
+        return {"mode": "managed", "binding_id": binding_id}
+
+    def test_real_managed_resolver_binds_fixture_source_to_requested_identity(self):
+        group = self.quarantine()
+        binding = self.real_managed_binding()
         access = self.grant(
-            group,
-            principal="inspector",
-            agent_id="inspector",
-            binding={"mode": "managed", "binding_id": binding_id},
+            group, principal="inspector", agent_id="inspector", binding=binding
         )
-        self.assertEqual(json.loads(access["binding"])["binding_id"], binding_id)
+        self.assertEqual(json.loads(access["binding"])["binding_id"], binding["binding_id"])
+
+    def test_real_managed_resolver_refuses_each_mismatched_identity_field(self):
+        group = self.quarantine()
+        binding = self.real_managed_binding()
+        good = {"principal": "inspector", "agent_id": "inspector", "issue_id": "CHE-inspection"}
+        for field, value in (
+            ("principal", "other"),
+            ("agent_id", "other"),
+            ("issue_id", "CHE-other"),
+            ("run_id", "other-run"),
+        ):
+            changes = {**good, "run_id": "inspect-run", field: value}
+            with self.subTest(field=field):
+                self.refused("run_not_live", lambda: self.grant(group, binding=binding, **changes))
+        with sqlite3.connect(self.path) as conn:
+            self.assertEqual(
+                conn.execute("SELECT count(*) FROM broker_recovery_access").fetchone()[0], 0
+            )
+            self.assertEqual(
+                conn.execute(
+                    "SELECT count(*) FROM broker_audit WHERE payload LIKE '%recovery_access_grant%'"
+                ).fetchone()[0],
+                0,
+            )
 
     def test_audit_flush_failure_commits_no_access(self):
         group = self.quarantine()
