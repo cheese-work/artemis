@@ -1,0 +1,682 @@
+"""Host-only unit tests for Artemis cold-start timing integration (CHE-11641).
+
+Uses injected EndpointTransport / DeviceExecutionLock test doubles only.
+Every physical phone measurement remains NOT-RUN here.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+from click import unstyle
+from typer.testing import CliRunner
+
+from artemis.interfaces.cli.assertion_exit import (
+    EXIT_ASSERTION_FAIL,
+    EXIT_INCONCLUSIVE,
+    EXIT_PASS,
+    merge_timing_test_summary,
+    native_assertion_exit_code,
+)
+from artemis.interfaces.cli.commands import run as run_module
+from artemis.interfaces.cli.main import app
+from artemis.runtime import device_policy
+from artemis.runtime.adb_endpoint import AdbEndpoint
+from artemis.runtime.cold_start_timing import (
+    MEDIAN_METHOD,
+    P90_METHOD,
+    SCHEMA_VERSION,
+    ColdStartAuthorizationError,
+    ColdStartConfigError,
+    compute_timing_stats,
+    measure_cold_start,
+    parse_total_time_ms,
+    verify_cold_start_report,
+)
+from artemis.runtime.device_lock import DeviceBusyError
+from artemis.runtime.endpoint_transport import EndpointTransport
+
+from tests.unit.cli.test_run_command_gate1 import _fake_llm_config
+
+SERIAL = "2285349f38057ece"
+PACKAGE = "com.aster.browser.private.vpn.adblock"
+COMPONENT = (
+    "com.aster.browser.private.vpn.adblock/"
+    "com.fast.secure.superbrowser.adblock.videodownloader.onboarding.AsterSplashActivity"
+)
+
+
+def _ok_am_stdout(total_ms: int, *, launch_state: str = "COLD") -> str:
+    return (
+        f"Stopping: {PACKAGE}\n"
+        f"Starting: Intent {{ cmp={COMPONENT} }}\n"
+        "Status: ok\n"
+        f"LaunchState: {launch_state}\n"
+        f"Activity: {COMPONENT}\n"
+        f"TotalTime: {total_ms}\n"
+        f"WaitTime: {total_ms + 15}\n"
+        "Complete\n"
+    )
+
+
+class _FakeTransport:
+    """In-memory EndpointTransport double that enforces device_policy.authorize."""
+
+    def __init__(self, responses: list[subprocess.CompletedProcess | Exception]) -> None:
+        self.endpoint = AdbEndpoint.local()
+        self._responses = list(responses)
+        self.calls: list[tuple[list[str], dict]] = []
+
+    def run(self, arguments, **kwargs) -> subprocess.CompletedProcess:
+        device_policy.authorize(arguments)
+        self.calls.append((list(arguments), dict(kwargs)))
+        if not self._responses:
+            raise AssertionError("Unexpected extra transport.run call")
+        item = self._responses.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+
+def _completed(
+    stdout: str = "", stderr: str = "", returncode: int = 0
+) -> subprocess.CompletedProcess:
+    return subprocess.CompletedProcess(
+        args=["adb"], returncode=returncode, stdout=stdout, stderr=stderr
+    )
+
+
+def _fake_lock(
+    *, acquire_error: Exception | None = None, handoff_results: list[bool] | None = None
+):
+    lock = MagicMock()
+    lock.acquire = MagicMock(side_effect=acquire_error)
+    lock.release = MagicMock()
+    if handoff_results is None:
+        lock.validate_handoff = MagicMock(return_value=True)
+    else:
+        lock.validate_handoff = MagicMock(side_effect=list(handoff_results))
+    return lock
+
+
+# ---------------------------------------------------------------------------
+# Parser & statistics contract
+# ---------------------------------------------------------------------------
+
+
+def test_parse_total_time_valid_single_row():
+    ms, err = parse_total_time_ms(_ok_am_stdout(1234), "", 0)
+    assert ms == 1234
+    assert err is None
+
+
+@pytest.mark.parametrize(
+    ("stdout", "stderr", "returncode", "expected_prefix"),
+    [
+        (_ok_am_stdout(500), "", 1, "nonzero_exit:1"),
+        (
+            f"Starting: Intent {{ cmp={COMPONENT} }}\n"
+            "Error type 3\nError: Activity class does not exist.\nTotalTime: 100\n",
+            "",
+            0,
+            "launch_error",
+        ),
+        (
+            f"Starting: Intent {{ cmp={COMPONENT} }}\n"
+            "Warning: Activity not started, intent has been delivered to currently running top-most instance.\n"
+            "TotalTime: 120\n",
+            "",
+            0,
+            "activity_not_started",
+        ),
+        ("Status: ok\nComplete\n", "", 0, "missing_total_time"),
+        ("Status: ok\nTotalTime: 100\nTotalTime: 200\nComplete\n", "", 0, "duplicate_total_time"),
+        ("Status: ok\nTotalTime: abc\nComplete\n", "", 0, "malformed_total_time"),
+        ("Status: ok\nTotalTime: -5\nComplete\n", "", 0, "malformed_total_time"),
+        ("Status: ok\nTotalTime: 0\nComplete\n", "", 0, "malformed_total_time"),
+        ("Status: ok\nTotalTime: 12.5\nComplete\n", "", 0, "malformed_total_time"),
+        (_ok_am_stdout(400, launch_state="WARM"), "", 0, "non_cold_launch_state"),
+        ("Status: timeout\nTotalTime: 400\nComplete\n", "", 0, "non_ok_status"),
+    ],
+)
+def test_parse_total_time_rejects_invalid_outputs(stdout, stderr, returncode, expected_prefix):
+    ms, err = parse_total_time_ms(stdout, stderr, returncode)
+    assert ms is None
+    assert err is not None
+    assert err.startswith(expected_prefix)
+
+
+def test_compute_timing_stats_declared_methods():
+    values = [1000, 1100, 1200, 1300, 1400, 1500, 1600, 1700, 1800, 2500]
+    stats = compute_timing_stats(values)
+    assert MEDIAN_METHOD == "standard_midpoint"
+    assert P90_METHOD == "nearest_rank"
+    assert stats["min_ms"] == 1000
+    assert stats["max_ms"] == 2500
+    assert stats["median_ms"] == 1450.0
+    assert stats["p90_ms"] == 1800
+
+
+# ---------------------------------------------------------------------------
+# Argument & shell-injection rejection
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("field", "bad_value"),
+    [
+        ("serial", ""),
+        ("serial", "  "),
+        ("serial", "-s evil"),
+        ("serial", "abc; rm -rf /"),
+        ("package", "notapackage"),
+        ("package", "com.example;id"),
+        ("component", f"{PACKAGE}/.onboarding.AsterSplashActivity"),  # leading dot forbidden
+        ("component", "com.other.app/com.other.app.MainActivity"),  # package mismatch
+        ("component", f"{COMPONENT} && id"),  # shell injection
+        ("component", f"{COMPONENT}\nid"),  # newline injection
+        ("runs", 0),
+        ("runs", True),
+        ("timeout_seconds", 0),
+        ("timeout_seconds", -1.0),
+    ],
+)
+def test_measure_rejects_malformed_or_shell_fragment_arguments(tmp_path, field, bad_value):
+    kwargs = {
+        "serial": SERIAL,
+        "package": PACKAGE,
+        "component": COMPONENT,
+        "runs": 10,
+        "timeout_seconds": 15.0,
+        "output_dir": tmp_path,
+        "run_id": "run-bad-arg",
+        "session_id": "sid-bad-arg",
+        "transport": _FakeTransport([]),
+        "lock": _fake_lock(),
+    }
+    kwargs[field] = bad_value
+    with pytest.raises(ColdStartConfigError):
+        measure_cold_start(**kwargs)
+
+
+# ---------------------------------------------------------------------------
+# Ten valid starts, report integrity, and native assertion PASS / FAIL
+# ---------------------------------------------------------------------------
+
+
+def test_ten_valid_starts_emit_verified_report_and_pass(tmp_path):
+    samples = [920, 880, 910, 950, 900, 930, 890, 940, 960, 1100]
+    transport = _FakeTransport([_completed(_ok_am_stdout(v)) for v in samples])
+    lock = _fake_lock()
+
+    outcome = measure_cold_start(
+        serial=SERIAL,
+        package=PACKAGE,
+        component=COMPONENT,
+        runs=10,
+        timeout_seconds=20.0,
+        output_dir=tmp_path,
+        run_id="run-pass-1",
+        session_id="sid-pass-1",
+        case_pin="case-r2:deadbeef",
+        app_pin="2fe72130d0682e821624c8ea2f2348f278b0281cba3486f1c8e86876a70f32fa",
+        transport=transport,
+        lock=lock,
+    )
+
+    assert len(transport.calls) == 10
+    for argv, call_kwargs in transport.calls:
+        assert argv == ["-s", SERIAL, "shell", "am", "start", "-W", "-S", "-n", COMPONENT]
+        assert call_kwargs["timeout"] == 20.0
+
+    lock.acquire.assert_called_once()
+    lock.release.assert_called_once()
+
+    report_path = Path(outcome["report_path"])
+    assert report_path.is_file()
+    assert (tmp_path / "run_outcome.json").is_file()
+
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["schema_version"] == SCHEMA_VERSION
+    assert report["operation"] == "am_start_cold_timing"
+    assert report["serial"] == SERIAL
+    assert report["package"] == PACKAGE
+    assert report["component"] == COMPONENT
+    assert report["units"] == "ms"
+    assert report["median_method"] == "standard_midpoint"
+    assert report["p90_method"] == "nearest_rank"
+    assert len(report["rows"]) == 10
+    assert report["summary"]["status"] == "passed"
+    assert report["summary"]["valid_rows"] == 10
+    assert report["summary"]["failed_rows"] == 0
+    assert report["summary"]["median_ms"] == 925.0
+    assert report["summary"]["p90_ms"] == 960
+    assert report["pins"]["case_pin"] == "case-r2:deadbeef"
+    assert (
+        report["pins"]["app_pin"]
+        == "2fe72130d0682e821624c8ea2f2348f278b0281cba3486f1c8e86876a70f32fa"
+    )
+    assert native_assertion_exit_code(outcome) == EXIT_PASS
+
+    verified = verify_cold_start_report(
+        report_path, serial=SERIAL, package=PACKAGE, component=COMPONENT, run_id="run-pass-1"
+    )
+    assert native_assertion_exit_code({"test_summary": verified["test_summary"]}) == EXIT_PASS
+
+
+def test_negative_control_threshold_failure_exits_assertion_fail(tmp_path):
+    samples = [900 + i * 10 for i in range(10)]
+    transport = _FakeTransport([_completed(_ok_am_stdout(v)) for v in samples])
+    lock = _fake_lock()
+
+    outcome = measure_cold_start(
+        serial=SERIAL,
+        package=PACKAGE,
+        component=COMPONENT,
+        runs=10,
+        timeout_seconds=20.0,
+        output_dir=tmp_path,
+        run_id="run-neg-1",
+        session_id="sid-neg-1",
+        max_median_ms=100.0,
+        transport=transport,
+        lock=lock,
+    )
+
+    assert outcome["report"]["summary"]["valid_rows"] == 10
+    assert outcome["report"]["summary"]["status"] == "failed"
+    assert native_assertion_exit_code(outcome) == EXIT_ASSERTION_FAIL
+
+
+def test_timeout_or_malformed_row_never_invents_value_and_fails(tmp_path):
+    responses: list[subprocess.CompletedProcess | Exception] = [
+        _completed(_ok_am_stdout(900)),
+        subprocess.TimeoutExpired(cmd=["adb"], timeout=5.0, output="partial", stderr="timed out"),
+        _completed("Status: ok\nTotalTime: 910\nTotalTime: 920\nComplete\n"),
+        *[_completed(_ok_am_stdout(905)) for _ in range(7)],
+    ]
+    transport = _FakeTransport(responses)
+    lock = _fake_lock()
+
+    outcome = measure_cold_start(
+        serial=SERIAL,
+        package=PACKAGE,
+        component=COMPONENT,
+        runs=10,
+        timeout_seconds=5.0,
+        output_dir=tmp_path,
+        run_id="run-fail-rows",
+        session_id="sid-fail-rows",
+        transport=transport,
+        lock=lock,
+    )
+
+    report = outcome["report"]
+    assert report["summary"]["valid_rows"] == 8
+    assert report["summary"]["failed_rows"] == 2
+    assert report["summary"]["median_ms"] is None
+    assert report["summary"]["p90_ms"] is None
+    assert report["rows"][1]["timed_out"] is True
+    assert report["rows"][1]["total_time_ms"] is None
+    assert report["rows"][1]["failure_reason"] == "timeout"
+    assert report["rows"][2]["total_time_ms"] is None
+    assert report["rows"][2]["failure_reason"] == "duplicate_total_time"
+    assert native_assertion_exit_code(outcome) == EXIT_ASSERTION_FAIL
+
+
+# ---------------------------------------------------------------------------
+# Authorization, broker lease handoff & restricted-device policy
+# ---------------------------------------------------------------------------
+
+
+def test_missing_or_denied_lease_refuses_before_adb(tmp_path):
+    transport = _FakeTransport([_completed(_ok_am_stdout(900))])
+    lock = _fake_lock(acquire_error=DeviceBusyError("Device busy or missing grant"))
+
+    with pytest.raises(ColdStartAuthorizationError, match="Device busy"):
+        measure_cold_start(
+            serial=SERIAL,
+            package=PACKAGE,
+            component=COMPONENT,
+            runs=1,
+            timeout_seconds=10.0,
+            output_dir=tmp_path,
+            run_id="run-denied",
+            session_id="sid-denied",
+            transport=transport,
+            lock=lock,
+        )
+
+    assert transport.calls == []
+    lock.release.assert_called_once()
+
+
+def test_require_lease_handoff_refuses_missing_env(tmp_path, monkeypatch):
+    monkeypatch.delenv("ARTEMIS_DEVICE_LEASE_HANDOFF", raising=False)
+    transport = _FakeTransport([])
+    lock = _fake_lock()
+
+    with pytest.raises(ColdStartAuthorizationError, match="ARTEMIS_DEVICE_LEASE_HANDOFF"):
+        measure_cold_start(
+            serial=SERIAL,
+            package=PACKAGE,
+            component=COMPONENT,
+            runs=1,
+            timeout_seconds=10.0,
+            output_dir=tmp_path,
+            run_id="run-no-handoff",
+            session_id="sid-no-handoff",
+            require_lease_handoff=True,
+            transport=transport,
+            lock=lock,
+        )
+    assert transport.calls == []
+
+
+def test_stale_lease_handoff_mid_run_fails_closed(tmp_path, monkeypatch):
+    monkeypatch.setenv("ARTEMIS_DEVICE_LEASE_HANDOFF", json.dumps({"lease_id": "l-1"}))
+    transport = _FakeTransport([_completed(_ok_am_stdout(900)), _completed(_ok_am_stdout(910))])
+    lock = _fake_lock(handoff_results=[True, False])
+
+    with pytest.raises(ColdStartAuthorizationError, match="no longer admitted"):
+        measure_cold_start(
+            serial=SERIAL,
+            package=PACKAGE,
+            component=COMPONENT,
+            runs=2,
+            timeout_seconds=10.0,
+            output_dir=tmp_path,
+            run_id="run-stale-handoff",
+            session_id="sid-stale-handoff",
+            require_lease_handoff=True,
+            transport=transport,
+            lock=lock,
+        )
+
+    assert len(transport.calls) == 1
+    lock.release.assert_called_once()
+
+
+def test_restricted_device_refuses_stop_flag_without_widening_allowlist(tmp_path, monkeypatch):
+    monkeypatch.setenv(device_policy.ENV_DEVICE_POLICY, "1")
+    monkeypatch.setenv(device_policy.ENV_RESTRICTED_SERIALS, "500c592")
+    transport = _FakeTransport([_completed(_ok_am_stdout(900))])
+    lock = _fake_lock()
+
+    try:
+        with pytest.raises(ColdStartAuthorizationError, match="device_policy_denied"):
+            measure_cold_start(
+                serial="500c592",
+                package=PACKAGE,
+                component=COMPONENT,
+                runs=1,
+                timeout_seconds=10.0,
+                output_dir=tmp_path,
+                run_id="run-restricted",
+                session_id="sid-restricted",
+                transport=transport,
+                lock=lock,
+            )
+    finally:
+        device_policy.reset()
+
+    assert transport.calls == []
+    assert (tmp_path / "command_receipt.json").is_file()
+    lock.release.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# Report verification fail-closed (missing, tampered, mismatched)
+# ---------------------------------------------------------------------------
+
+
+def test_verify_report_fails_closed_on_missing_tampered_or_mismatched(tmp_path):
+    samples = [900 + i for i in range(10)]
+    transport = _FakeTransport([_completed(_ok_am_stdout(v)) for v in samples])
+    outcome = measure_cold_start(
+        serial=SERIAL,
+        package=PACKAGE,
+        component=COMPONENT,
+        runs=10,
+        timeout_seconds=10.0,
+        output_dir=tmp_path,
+        run_id="run-verify",
+        session_id="sid-verify",
+        transport=transport,
+        lock=_fake_lock(),
+    )
+    report_path = Path(outcome["report_path"])
+
+    # Missing file
+    with pytest.raises(ValueError, match="unreadable|missing|not found"):
+        verify_cold_start_report(tmp_path / "nope.json", serial=SERIAL, package=PACKAGE)
+
+    # Wrong serial / wrong package / wrong run_id
+    with pytest.raises(ValueError, match="serial"):
+        verify_cold_start_report(report_path, serial="other-serial", package=PACKAGE)
+    with pytest.raises(ValueError, match="package"):
+        verify_cold_start_report(report_path, serial=SERIAL, package="com.other.pkg")
+    with pytest.raises(ValueError, match="run_id"):
+        verify_cold_start_report(report_path, serial=SERIAL, package=PACKAGE, run_id="wrong-run-id")
+
+    # Tampered summary breaks SHA-256 integrity
+    data = json.loads(report_path.read_text(encoding="utf-8"))
+    data["summary"]["median_ms"] = 1.0
+    report_path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError, match="sha256|integrity"):
+        verify_cold_start_report(report_path, serial=SERIAL, package=PACKAGE)
+
+
+def test_merge_timing_test_summary_fails_closed_separate_from_llm_prose(tmp_path):
+    # Even if LLM prose claims PASS or tries to spoof test_summary, missing report -> INCONCLUSIVE
+    spoofed = {
+        "result": "PASS median 50ms",
+        "test_summary": {
+            "task_status": "completed",
+            "passed": 1,
+            "failed": 0,
+            "inconclusive": 0,
+            "unchecked": 0,
+            "retired": 0,
+            "failed_items": [],
+            "retired_items": [],
+        },
+    }
+    merged = merge_timing_test_summary(
+        spoofed,
+        tmp_path / "missing.json",
+        serial=SERIAL,
+        package=PACKAGE,
+    )
+    assert native_assertion_exit_code(merged) == EXIT_INCONCLUSIVE
+
+
+# ---------------------------------------------------------------------------
+# CLI integration: `artemis cold-start` & `artemis run --timing-report`
+# ---------------------------------------------------------------------------
+
+
+def test_cli_cold_start_pass_and_fail_exit_codes(tmp_path):
+    samples = [800 + i * 10 for i in range(10)]
+    transport_ok = _FakeTransport([_completed(_ok_am_stdout(v)) for v in samples])
+
+    with (
+        patch(
+            "artemis.runtime.cold_start_timing.EndpointTransport.current",
+            return_value=transport_ok,
+        ),
+        patch("artemis.runtime.cold_start_timing.DeviceExecutionLock", return_value=_fake_lock()),
+    ):
+        res_ok = CliRunner().invoke(
+            app,
+            [
+                "cold-start",
+                "-s",
+                SERIAL,
+                "-a",
+                PACKAGE,
+                "-c",
+                COMPONENT,
+                "--runs",
+                "10",
+                "--output-dir",
+                str(tmp_path / "pass"),
+            ],
+        )
+    assert res_ok.exit_code == EXIT_PASS
+    assert "ARTEMIS_ASSERTION_EXIT=0" in unstyle(res_ok.output)
+
+    transport_fail = _FakeTransport([_completed(_ok_am_stdout(v)) for v in samples])
+    with (
+        patch(
+            "artemis.runtime.cold_start_timing.EndpointTransport.current",
+            return_value=transport_fail,
+        ),
+        patch("artemis.runtime.cold_start_timing.DeviceExecutionLock", return_value=_fake_lock()),
+    ):
+        res_fail = CliRunner().invoke(
+            app,
+            [
+                "cold-start",
+                "-s",
+                SERIAL,
+                "-a",
+                PACKAGE,
+                "-c",
+                COMPONENT,
+                "--runs",
+                "10",
+                "--max-median-ms",
+                "50",
+                "--output-dir",
+                str(tmp_path / "fail"),
+            ],
+        )
+    assert res_fail.exit_code == EXIT_ASSERTION_FAIL
+    assert "ARTEMIS_ASSERTION_EXIT=1" in unstyle(res_fail.output)
+
+
+def test_cli_cold_start_rejects_chat_session_before_device_access(tmp_path):
+    with patch.object(EndpointTransport, "current") as current_transport:
+        res = CliRunner().invoke(
+            app,
+            [
+                "cold-start",
+                "-s",
+                SERIAL,
+                "-a",
+                PACKAGE,
+                "-c",
+                COMPONENT,
+                "--output-dir",
+                str(tmp_path),
+            ],
+            env={"ARTEMIS_CHAT_SESSION_ID": "chat-1"},
+        )
+    assert res.exit_code != 0
+    current_transport.assert_not_called()
+
+
+def test_cli_run_with_timing_report_requires_valid_verified_evidence(tmp_path, monkeypatch):
+    monkeypatch.setattr(run_module.settings, "GOOGLE_API_KEY", "fake-test-key")
+    # Create a real verified timing report first
+    samples = [900 + i * 5 for i in range(10)]
+    outcome = measure_cold_start(
+        serial=SERIAL,
+        package=PACKAGE,
+        component=COMPONENT,
+        runs=10,
+        timeout_seconds=10.0,
+        output_dir=tmp_path,
+        run_id="run-cli-1",
+        session_id="sid-cli-1",
+        transport=_FakeTransport([_completed(_ok_am_stdout(v)) for v in samples]),
+        lock=_fake_lock(),
+    )
+    report_path = outcome["report_path"]
+
+    agent = MagicMock()
+    agent.init = AsyncMock()
+    agent.run_task = AsyncMock(
+        return_value={
+            "test_summary": {
+                "task_status": "completed",
+                "passed": 1,
+                "failed": 0,
+                "inconclusive": 0,
+                "unchecked": 0,
+                "retired": 0,
+                "failed_items": [],
+                "retired_items": [],
+            }
+        }
+    )
+    agent.clean = AsyncMock()
+
+    with (
+        patch.object(run_module, "initialize_llm_config", return_value=_fake_llm_config()),
+        patch.object(run_module, "Agent", return_value=agent),
+        patch.object(run_module, "record_attempt_manifest"),
+        patch.object(run_module, "reconcile_and_store_verdict"),
+        patch.object(run_module, "display_device_status"),
+    ):
+        res_ok = CliRunner().invoke(
+            app,
+            [
+                "run",
+                "verify first screen",
+                "--standalone",
+                "--assertion-exit",
+                "-s",
+                SERIAL,
+                "-a",
+                PACKAGE,
+                "--run-id",
+                "run-cli-1",
+                "--timing-report",
+                str(report_path),
+            ],
+        )
+        assert res_ok.exit_code == EXIT_PASS
+
+        # Wrong serial in run invocation against the report fails closed (exit 2)
+        res_mismatch = CliRunner().invoke(
+            app,
+            [
+                "run",
+                "verify first screen",
+                "--standalone",
+                "--assertion-exit",
+                "-s",
+                "different-serial",
+                "-a",
+                PACKAGE,
+                "--run-id",
+                "run-cli-1",
+                "--timing-report",
+                str(report_path),
+            ],
+        )
+        assert res_mismatch.exit_code == EXIT_INCONCLUSIVE
+
+        # --timing-report without --assertion-exit is rejected before execution
+        res_no_assert = CliRunner().invoke(
+            app,
+            [
+                "run",
+                "verify first screen",
+                "--standalone",
+                "-s",
+                SERIAL,
+                "-a",
+                PACKAGE,
+                "--timing-report",
+                str(report_path),
+            ],
+        )
+        assert res_no_assert.exit_code != 0
+        assert "assertion-exit" in unstyle(res_no_assert.output)

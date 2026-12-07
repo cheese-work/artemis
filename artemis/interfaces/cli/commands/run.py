@@ -31,7 +31,11 @@ from artemis.config.attempt_lifecycle_hooks import (
     record_attempt_manifest,
     reconcile_and_store_verdict,
 )
-from artemis.interfaces.cli.assertion_exit import native_assertion_exit_code, require_native_scope
+from artemis.interfaces.cli.assertion_exit import (
+    merge_timing_test_summary,
+    native_assertion_exit_code,
+    require_native_scope,
+)
 from artemis.runtime.lifecycle import finish_trace
 from artemis.utils.startup_progress import publish_startup_progress
 from third_party.mobile_use.main import (
@@ -78,6 +82,7 @@ async def execute_task(
     verification_level: str | None = None,
     run_id: str | None = None,
     assertion_exit: bool = False,
+    timing_report: str | None = None,
     _chat_turn: bool = False,
 ) -> None:
     """Executes a single mobile automation task end-to-end.
@@ -109,6 +114,8 @@ async def execute_task(
             ``locked_app_package``; chat sessions are unsupported.
     """
     chat_identity = os.getenv("ARTEMIS_CHAT_SESSION_ID")
+    if timing_report and not assertion_exit:
+        raise ValueError("timing-report requires --assertion-exit")
     if assertion_exit:
         require_native_scope(profile, device_serial, locked_app_package)
     if chat_identity and not _chat_turn:
@@ -316,6 +323,14 @@ async def execute_task(
 
             result = await agent.run_task(request=task.build())
             if assertion_exit:
+                if timing_report:
+                    result = merge_timing_test_summary(
+                        result,
+                        timing_report,
+                        serial=device_serial or "",
+                        package=locked_app_package or "",
+                        run_id=run_id,
+                    )
                 exit_code = native_assertion_exit_code(result)
                 Console().print(f"ARTEMIS_ASSERTION_EXIT={exit_code}")
                 if exit_code:
@@ -495,6 +510,16 @@ def run_command(
             ),
         ),
     ] = False,
+    timing_report: Annotated[
+        str | None,
+        typer.Option(
+            "--timing-report",
+            help=(
+                "Optional path to a persisted cold_start_timing.json artifact to verify and "
+                "fold into native --assertion-exit evaluation."
+            ),
+        ),
+    ] = None,
 ) -> None:
     """Run an autonomous UI automation task on the connected Android device."""
     ensure_video_recording_available(with_video_recording_tools)
@@ -506,6 +531,8 @@ def run_command(
         or os.environ.get("ARTEMIS_DEVICE_QUEUE_TICKET") is not None
     )
     is_standalone = standalone or os.environ.get("ARTEMIS_STANDALONE") == "1"
+    if timing_report and not assertion_exit:
+        raise typer.BadParameter("--timing-report requires --assertion-exit")
     if assertion_exit and (not is_standalone or is_worker):
         raise typer.BadParameter("--assertion-exit requires --standalone, not a daemon worker")
     if assertion_exit:
@@ -647,6 +674,7 @@ def run_command(
                 verification_level=verification_level,
                 run_id=run_id,
                 assertion_exit=assertion_exit,
+                timing_report=timing_report,
             )
         )
     except (KeyboardInterrupt, asyncio.CancelledError):
