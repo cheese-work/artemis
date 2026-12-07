@@ -1,0 +1,212 @@
+{
+  "receipt_version": 1,
+  "issue": "CHE-11263",
+  "parent_issue": "CHE-11255",
+  "candidate_kind": "testcase",
+  "source_candidate": {
+    "runner_source": {
+      "repository": "https://github.com/cheese-work/artemis",
+      "commit_sha": "c84692c42b3fe87651a46bdffcaea157b826fc21"
+    },
+    "app_input_source": {
+      "repository": "https://github.com/tevo-studio/sa004-vpn",
+      "branch": "release/1.1.2",
+      "commit_sha": "81435a4cd07b250bb87145b87ea44f3cf41f91e0"
+    },
+    "plan_source": {
+      "issue": "CHE-11255",
+      "revision": "r2",
+      "comment_id": "01a24a77-b641-78d2-9baa-c4fc8ffea0d6",
+      "sha256": "d7e732ba1507a23fb27db7e43d833e8929428e5b55db462f1649d7e580ace855"
+    },
+    "read_only_dependency": {
+      "repository": "mMonetize",
+      "revision": "0.0.27-rc45",
+      "commit_sha": "40e6b6720702e6949e5b07db414a08dfea5d4b00"
+    },
+    "testcase_source": {
+      "path": "qualification/journeys/sa004_e1a_ads_slot_lifetime.v4.md",
+      "digest_sha256": "a0dd9925827b4a97b8fa2c05a7f89d16104911caee4addbcb8377f8b1c3e7a77"
+    },
+    "checker_adapter": {
+      "path": "qualification/tools/e1a_ledger_exit_v4.py",
+      "digest_sha256": "d9353762672d539e29023ee6de5feee92142891c10ae1b96a163afa05f14fc31",
+      "input": "native check_ledger.jsonl and run_outcome.json under one resolved trace",
+      "identity_inputs": [
+        "--expected-session-id",
+        "--expected-run-id",
+        "--expected-candidate-sha256",
+        "--expected-apk-sha256"
+      ],
+      "exit_contract": {
+        "passed": 0,
+        "failed": 1,
+        "inconclusive": 2
+      },
+      "evidence_identity": "four independently supplied expected identity values; each observation file is confined, present, digest-checked, and bound to run/session/candidate/APK",
+      "trace_resolution": "artemis.runtime.trace_store.get_existing_trace_dir(session_id)"
+    },
+    "regression_test": {
+      "path": "tests/unit/config/test_sa004_e1a_candidate_v4.py",
+      "digest_sha256": "b7273464054a47c61d84b0d75399d23d46216c5273158e04f34afcfac3205a58"
+    }
+  },
+  "execution_boundary": {
+    "authoring_only": true,
+    "device_access_granted": false,
+    "device_class": "registered unrestricted X99 rig phone",
+    "execution_allowed_after": [
+      "two independent non-author reviewers PASS this exact immutable candidate",
+      "Sol records the complete live admission on CHE-11263",
+      "the applicable live class qualification route is recorded"
+    ],
+    "max_slice_minutes": 40,
+    "host": "X99",
+    "slice_deadline_starts": "before preflight and includes setup, measurement, report, restore, cleanup and release evidence; hard stop at 40 minutes"
+  },
+  "assertion_ledger": {
+    "exact_cardinality": {
+      "positive": 3,
+      "control": 4
+    },
+    "native_terminal_statuses": [
+      "passed",
+      "failed",
+      "inconclusive",
+      "unchecked"
+    ],
+    "observation_statuses": [
+      "observed",
+      "blocked",
+      "not_run"
+    ],
+    "reject_missing_duplicate_unknown_unchecked_or_retired": true,
+    "assertions": [
+      {
+        "id": "E1A_H1_LISTENER_DELTA",
+        "kind": "positive",
+        "default_observation_status": "blocked",
+        "owner": "x99-codex-luna-2"
+      },
+      {
+        "id": "E1A_H2_HOST_LIFETIME",
+        "kind": "positive",
+        "default_observation_status": "not_run",
+        "owner": "x99-codex-luna-2"
+      },
+      {
+        "id": "E1A_H3_CALLBACK_BOUNDARY",
+        "kind": "positive",
+        "default_observation_status": "not_run",
+        "owner": "x99-codex-luna-2"
+      },
+      {
+        "id": "E1A_CTL_H1_UNRELATED_UPDATE",
+        "kind": "control",
+        "default_observation_status": "not_run",
+        "owner": "x99-codex-luna-2"
+      },
+      {
+        "id": "E1A_CTL_H2_PARENT_TRANSITION",
+        "kind": "control",
+        "default_observation_status": "not_run",
+        "owner": "x99-codex-luna-2"
+      },
+      {
+        "id": "E1A_CTL_H3_BANDWIDTH_ONLY",
+        "kind": "control",
+        "default_observation_status": "not_run",
+        "owner": "x99-codex-luna-2"
+      },
+      {
+        "id": "E1A_CTL_H3_GENUINE_CHANGE",
+        "kind": "control",
+        "default_observation_status": "not_run",
+        "owner": "x99-codex-luna-2"
+      }
+    ],
+    "native_status_mapping": {
+      "complete observations plus assertion pass, supported or rejected hypotheses": "native passed; exit 0",
+      "complete observed assertion failure": "native failed; exit 1",
+      "blocked, not-run, unchecked, inconclusive, malformed, identity/digest/path/counter mismatch": "native inconclusive; exit 2",
+      "qualification negative control only when exact token-bound control assertion is sole failure": "native failed; exit 1"
+    },
+    "checker_adapter_tests": "tests/unit/config/test_sa004_e1a_candidate_v4.py",
+    "native_semantics": "all records across attempts grouped by exact (kind,item_text); any assert failure is permanent; verify resolves to its latest substantive status; native counters count distinct planned/recorded pairs, including unchecked planner items; any planner-only or non-E1a pair makes evidence inconclusive; exactly seven assert IDs are required",
+    "negative_control": {
+      "token": "E1A_CTL_H1_UNRELATED_UPDATE",
+      "purpose": "deliberate_assertion_failure",
+      "expected_update_count": 10,
+      "injected_update_count": 11,
+      "only_permitted_failure": true
+    },
+    "observation_schema": {
+      "H1": "nonnegative integer before_listener_count and after_listener_count; decrease is invalid; increase supports and equality rejects H1",
+      "H2": "ordered host_events at Ready, Running, Complete and rerun; each records host_id, parent_owner, attach/detach/release, and monotonic_ms; multiple IDs/owners or overlapping attached hosts supports H2; stable identity and ownership rejects H2",
+      "H3": "boolean callback_before_render and render_after_callback; complete ordering derives H3 result",
+      "bandwidth_control": "changed_fields exactly [bandwidth] plus nonempty input_signature",
+      "genuine_change_control": "nonempty transport_signature and validation_loss_signature"
+    }
+  },
+  "limits": {
+    "no_root": true,
+    "no_hidden_api_bypass": true,
+    "no_new_production_telemetry": true,
+    "no_production_edits_before_h1_h3_measurement": true,
+    "google_demo_native_unit_local_debug_only": true,
+    "mmonetize_pin_read_only": true,
+    "no_evidence_waiver": true
+  },
+  "blocking_prerequisites": [
+    {
+      "field": "pinned-APK stable visible selectors and hierarchy signatures for ConnectedResult and SpeedResult route entry",
+      "status": "BLOCKED_NOT_RUN",
+      "owner": "x99-codex-luna-2",
+      "ending_event": "device-free source preflight identifies unique stable selectors supported by the pinned APK, or records none exist; guessed labels/coordinates are prohibited"
+    },
+    {
+      "field": "H1 global-layout and scroll-listener count emitter and loaded-ad fixture",
+      "status": "BLOCKED_NOT_RUN",
+      "owner": "x99-codex-luna-2",
+      "ending_event": "source preflight documents an ordinary permitted local-debug emitter and a deterministic successful native-ad fixture, or records neither exists; until then H1 remains NOT-RUN"
+    },
+    {
+      "field": "H2 host identity, attach/detach/release and parent-owner emitter",
+      "status": "BLOCKED_NOT_RUN",
+      "owner": "x99-codex-luna-2",
+      "ending_event": "source preflight identifies a permitted observable emitter for every required lifecycle field; otherwise H2 remains NOT-RUN"
+    },
+    {
+      "field": "H3 callback signature, filter result, downstream emission and visible-state emitter; isolated 1.1.0 raw-callback comparator",
+      "status": "BLOCKED_NOT_RUN",
+      "owner": "x99-codex-luna-2",
+      "ending_event": "source preflight identifies permitted emitters and isolated 1.1.0 comparison input without production edits; otherwise H3 remains NOT-RUN"
+    },
+    {
+      "field": "two fresh independent non-author reviews of exact v4 receipt, journey, adapter and regression test hashes",
+      "status": "BLOCKED_NOT_RUN",
+      "owner": "x99-codex-sol",
+      "ending_event": "both signed review PASSes are recorded against all exact v4 hashes"
+    },
+    {
+      "field": "complete live X99 phone admission and fresh executor bindings",
+      "status": "BLOCKED_NOT_RUN",
+      "owner": "x99-codex-sol",
+      "ending_event": "Sol records eligible serial, fresh dedicated run, CHE-9610 window ID and ICT start/expiry, exclusive DLP-1 claim, owned lease, H1-H3 purpose, CHE-11263 evidence destination, cleanup/release owner and policy reconciliation"
+    },
+    {
+      "field": "approved deterministic successful native-ad fixture",
+      "status": "BLOCKED_NOT_RUN",
+      "owner": "x99-codex-luna-2",
+      "ending_event": "device-free source preflight records the approved fixture identity and deterministic setup, or records none exists"
+    },
+    {
+      "field": "isolated pinned 1.1.0 raw-callback comparator and reviewed local-debug probe build",
+      "status": "BLOCKED_NOT_RUN",
+      "owner": "x99-codex-luna-2",
+      "ending_event": "source and APK hashes are identified and the permitted probe build has required reviews, or records that no permitted comparator/build exists"
+    }
+  ],
+  "candidate_version": 4,
+  "candidate_identity": "SHA-256 of this immutable receipt file; compute independently before execution and supply as --expected-candidate-sha256"
+}

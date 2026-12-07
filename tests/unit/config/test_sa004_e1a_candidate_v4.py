@@ -1,0 +1,397 @@
+"""Regression checks for the E1a v4 evidence adapter."""
+
+import hashlib
+import json
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[3]
+ADAPTER = ROOT / "qualification/tools/e1a_ledger_exit_v4.py"
+IDS = (
+    "E1A_H1_LISTENER_DELTA",
+    "E1A_H2_HOST_LIFETIME",
+    "E1A_H3_CALLBACK_BOUNDARY",
+    "E1A_CTL_H1_UNRELATED_UPDATE",
+    "E1A_CTL_H2_PARENT_TRANSITION",
+    "E1A_CTL_H3_BANDWIDTH_ONLY",
+    "E1A_CTL_H3_GENUINE_CHANGE",
+)
+POSITIVE = IDS[:3]
+EXPECTED = {
+    "session_id": "session-1",
+    "run_id": "run-1",
+    "candidate_sha256": "c" * 64,
+    "apk_sha256": "a" * 64,
+}
+
+
+def fixture(root):
+    rows = [
+        {
+            "attempt_id": "final#2",
+            "kind": "assert",
+            "item_text": item,
+            "status": "passed",
+            "evidence": f"artifact:{item}",
+        }
+        for item in IDS
+    ]
+    obs, artifacts = {}, {}
+    for item in IDS:
+        value = {"status": "observed", "artifact": f"{item}.json"}
+        if item == POSITIVE[0]:
+            value.update(before_listener_count=0, after_listener_count=2)
+        elif item == POSITIVE[1]:
+            value.update(
+                host_events=[
+                    {
+                        "stage": stage,
+                        "host_id": "host-a",
+                        "parent_owner": "parent-a",
+                        "event": "attach",
+                        "monotonic_ms": index * 100,
+                    }
+                    for index, stage in enumerate(("ready", "running", "complete", "rerun"))
+                ]
+            )
+        elif item == POSITIVE[2]:
+            value.update(callback_before_render=True, render_after_callback=True)
+        elif item == "E1A_CTL_H3_BANDWIDTH_ONLY":
+            value.update(changed_fields=["bandwidth"], input_signature="net:bandwidth-only:fixture")
+        elif item == "E1A_CTL_H3_GENUINE_CHANGE":
+            value.update(
+                transport_signature="transport:changed",
+                validation_loss_signature="validation-loss:changed",
+            )
+        payload = {**EXPECTED, "assertion_id": item, "observation": value}
+        path = root / value["artifact"]
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        artifacts[item] = {
+            "path": path.name,
+            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        }
+        obs[item] = value
+    ledger = root / "check_ledger.jsonl"
+    ledger.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    outcome = {
+        **EXPECTED,
+        "task_status": "completed",
+        "checker_items": rows,
+        "tests": {
+            "passed": 7,
+            "failed": 0,
+            "inconclusive": 0,
+            "unchecked": 0,
+            "retired": 0,
+            "retired_items": [],
+        },
+    }
+    outcome_path = root / "run_outcome.json"
+    outcome_path.write_text(json.dumps(outcome), encoding="utf-8")
+    artifacts["ledger"] = {
+        "path": ledger.name,
+        "sha256": hashlib.sha256(ledger.read_bytes()).hexdigest(),
+    }
+    artifacts["run_outcome"] = {
+        "path": outcome_path.name,
+        "sha256": hashlib.sha256(outcome_path.read_bytes()).hexdigest(),
+    }
+    manifest = {
+        **EXPECTED,
+        "schema": "e1a-observation-v4",
+        "complete": True,
+        "ledger_sha256": artifacts["ledger"]["sha256"],
+        "run_outcome_sha256": artifacts["run_outcome"]["sha256"],
+        "artifacts": artifacts,
+        "observations": obs,
+        "hypothesis_results": {
+            POSITIVE[0]: "supported",
+            POSITIVE[1]: "rejected",
+            POSITIVE[2]: "supported",
+        },
+    }
+    manifest_path = root / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    return ledger, outcome_path, manifest_path, rows, outcome, manifest
+
+
+def invoke(root, files, *args, expected=EXPECTED):
+    ledger, outcome_path, manifest_path = files[:3]
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(ADAPTER),
+            "--ledger",
+            str(ledger),
+            "--run-outcome",
+            str(outcome_path),
+            "--observation-manifest",
+            str(manifest_path),
+            "--evidence-root",
+            str(root),
+            "--expected-session-id",
+            expected["session_id"],
+            "--expected-run-id",
+            expected["run_id"],
+            "--expected-candidate-sha256",
+            expected["candidate_sha256"],
+            "--expected-apk-sha256",
+            expected["apk_sha256"],
+            *args,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return proc
+
+
+def rewrite(root, files, rows=None, outcome=None, manifest=None):
+    ledger, outcome_path, manifest_path, old_rows, old_outcome, old_manifest = files
+    rows, outcome, manifest = rows or old_rows, outcome or old_outcome, manifest or old_manifest
+    ledger.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    outcome["checker_items"] = rows
+    pairs = {}
+    for row in rows:
+        pairs.setdefault((row["kind"], row["item_text"]), []).append(row)
+    statuses = {}
+    for pair, records in pairs.items():
+        vals = [row["status"] for row in records]
+        statuses[pair] = (
+            "failed"
+            if pair[0] == "assert" and "failed" in vals
+            else next(
+                (
+                    value
+                    for value in reversed(vals)
+                    if value in {"passed", "failed", "inconclusive"}
+                ),
+                "unchecked",
+            )
+        )
+    counts = {
+        key: sum(value == key for value in statuses.values())
+        for key in ("passed", "failed", "inconclusive", "unchecked")
+    }
+    outcome["tests"] = {**counts, "retired": 0, "retired_items": []}
+    outcome_path.write_text(json.dumps(outcome), encoding="utf-8")
+    manifest["ledger_sha256"] = hashlib.sha256(ledger.read_bytes()).hexdigest()
+    manifest["run_outcome_sha256"] = hashlib.sha256(outcome_path.read_bytes()).hexdigest()
+    manifest["artifacts"]["ledger"]["sha256"] = manifest["ledger_sha256"]
+    manifest["artifacts"]["run_outcome"]["sha256"] = manifest["run_outcome_sha256"]
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    return ledger, outcome_path, manifest_path, rows, outcome, manifest
+
+
+def test_complete_assertion_failure_is_native_failed():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        files = fixture(root)
+        files[4]["tests"].update(passed=6, failed=1)
+        files[3][0]["status"] = "failed"
+        files[1].write_text(json.dumps(files[4]), encoding="utf-8")
+        files[0].write_text("".join(json.dumps(row) + "\n" for row in files[3]), encoding="utf-8")
+        files[5]["ledger_sha256"] = hashlib.sha256(files[0].read_bytes()).hexdigest()
+        files[5]["run_outcome_sha256"] = hashlib.sha256(files[1].read_bytes()).hexdigest()
+        files[5]["artifacts"]["ledger"]["sha256"] = files[5]["ledger_sha256"]
+        files[5]["artifacts"]["run_outcome"]["sha256"] = files[5]["run_outcome_sha256"]
+        files[2].write_text(json.dumps(files[5]), encoding="utf-8")
+        result = invoke(root, files)
+        assert result.returncode == 1, result.stdout
+
+
+def test_flat_listener_hypothesis_is_valid_diagnostic_pass():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        files = fixture(root)
+        obs = files[5]["observations"][POSITIVE[0]]
+        obs["after_listener_count"] = 0
+        payload_path = root / files[5]["artifacts"][POSITIVE[0]]["path"]
+        payload = json.loads(payload_path.read_text(encoding="utf-8"))
+        payload["observation"] = obs
+        payload_path.write_text(json.dumps(payload), encoding="utf-8")
+        files[5]["artifacts"][POSITIVE[0]]["sha256"] = hashlib.sha256(
+            payload_path.read_bytes()
+        ).hexdigest()
+        files[5]["hypothesis_results"][POSITIVE[0]] = "rejected"
+        files[2].write_text(json.dumps(files[5]), encoding="utf-8")
+        result = invoke(root, files)
+        assert result.returncode == 0, result.stdout
+        assert json.loads(result.stdout)["hypothesis_results"][POSITIVE[0]] == "rejected"
+
+
+def test_independent_identity_and_artifact_integrity_fail_closed():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        files = fixture(root)
+        assert invoke(root, files, expected={**EXPECTED, "run_id": "foreign"}).returncode == 2
+        artifact = root / files[5]["artifacts"][IDS[0]]["path"]
+        artifact.write_text("{}", encoding="utf-8")
+        assert invoke(root, files).returncode == 2
+
+
+def test_native_attempt_and_verify_semantics_match_runner():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        files = fixture(root)
+        rows = files[3] + [
+            {
+                "attempt_id": "cp-1#1",
+                "kind": "assert",
+                "item_text": IDS[0],
+                "status": "failed",
+                "evidence": "superseded attempt",
+            },
+            {
+                "attempt_id": "cp-1#2",
+                "kind": "verify",
+                "item_text": IDS[0],
+                "status": "failed",
+                "evidence": "verify failure",
+            },
+            {
+                "attempt_id": "cp-1#2",
+                "kind": "verify",
+                "item_text": IDS[0],
+                "status": "passed",
+                "evidence": "verify repaired",
+            },
+        ]
+        outcome = files[4]
+        outcome["checker_items"] = rows
+        outcome["tests"].update(passed=6, failed=1)
+        files = rewrite(root, files, rows=rows, outcome=outcome)
+        result = invoke(root, files)
+        assert result.returncode == 1, result.stdout
+
+
+def test_malformed_direct_inputs_return_inconclusive():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        files = fixture(root)
+        from importlib.util import module_from_spec, spec_from_file_location
+
+        spec = spec_from_file_location("e1a_v4", ADAPTER)
+        module = module_from_spec(spec)
+        spec.loader.exec_module(module)
+        for value in (None, [], {"invalid": object()}):
+            result = module.evaluate(
+                value, files[1], files[2], evidence_root=root, expected=EXPECTED
+            )
+            assert result[1] == 2
+
+
+def test_native_incomplete_unknown_unchecked_and_counter_mismatch_fail_closed():
+    mutations = (
+        (lambda rows, outcome, manifest: rows.pop(), 2),
+        (lambda rows, outcome, manifest: rows[0].update(status="unchecked"), 2),
+        (lambda rows, outcome, manifest: rows[0].update(item_text="planner-only"), 2),
+        (lambda rows, outcome, manifest: outcome.update(task_status="partial"), 2),
+        (lambda rows, outcome, manifest: manifest.update(hypothesis_results={}), 2),
+    )
+    for mutate, expected_code in mutations:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            files = fixture(root)
+            rows, outcome, manifest = files[3], files[4], files[5]
+            mutate(rows, outcome, manifest)
+            files = rewrite(root, files, rows=rows, outcome=outcome, manifest=manifest)
+            assert invoke(root, files).returncode == expected_code
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        files = fixture(root)
+        files[4]["tests"]["passed"] = 6
+        files[1].write_text(json.dumps(files[4]), encoding="utf-8")
+        files[5]["run_outcome_sha256"] = hashlib.sha256(files[1].read_bytes()).hexdigest()
+        files[5]["artifacts"]["run_outcome"]["sha256"] = files[5]["run_outcome_sha256"]
+        files[2].write_text(json.dumps(files[5]), encoding="utf-8")
+        assert invoke(root, files).returncode == 2
+
+
+def test_bad_negative_control_fault_does_not_qualify():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        files = fixture(root)
+        token = "E1A_CTL_H1_UNRELATED_UPDATE"
+        obs = files[5]["observations"][token]
+        obs.update(
+            qualification_token=token,
+            qualification_purpose="deliberate_assertion_failure",
+            qualification_expected_update_count=10,
+            qualification_actual_update_count=10,
+        )
+        payload_path = root / files[5]["artifacts"][token]["path"]
+        payload = json.loads(payload_path.read_text(encoding="utf-8"))
+        payload["observation"] = obs
+        payload_path.write_text(json.dumps(payload), encoding="utf-8")
+        files[5]["artifacts"][token]["sha256"] = hashlib.sha256(
+            payload_path.read_bytes()
+        ).hexdigest()
+        rows = files[3]
+        rows[3]["status"] = "failed"
+        outcome = files[4]
+        files = rewrite(root, files, rows=rows, outcome=outcome)
+        result = invoke(root, files, "--expect", "negative-control", "--token", token)
+        assert result.returncode == 2, result.stdout
+
+
+def test_negative_control_requires_purpose_bound_control_token():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        files = fixture(root)
+        token = "E1A_CTL_H1_UNRELATED_UPDATE"
+        files[5]["observations"][token].update(
+            qualification_token=token,
+            qualification_purpose="deliberate_assertion_failure",
+            qualification_expected_update_count=10,
+            qualification_actual_update_count=11,
+        )
+        payload_path = root / files[5]["artifacts"][token]["path"]
+        payload = json.loads(payload_path.read_text(encoding="utf-8"))
+        payload["observation"] = files[5]["observations"][token]
+        payload_path.write_text(json.dumps(payload), encoding="utf-8")
+        files[5]["artifacts"][token]["sha256"] = hashlib.sha256(
+            payload_path.read_bytes()
+        ).hexdigest()
+        rows = files[3]
+        rows[3]["status"] = "failed"
+        outcome = files[4]
+        outcome["checker_items"] = rows
+        files = rewrite(root, files, rows=rows, outcome=outcome)
+        result = invoke(root, files, "--expect", "negative-control", "--token", token)
+        assert result.returncode == 1, result.stdout
+
+
+def test_receipt_pins_and_contract():
+    receipt_path = ROOT / "qualification/candidates/sa004_e1a_ads_slot_lifetime.v4.json"
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    source = receipt["source_candidate"]
+    for field in ("testcase_source", "checker_adapter"):
+        pinned = ROOT / source[field]["path"]
+        assert hashlib.sha256(pinned.read_bytes()).hexdigest() == source[field]["digest_sha256"]
+    assert source["runner_source"]["commit_sha"] == "c84692c42b3fe87651a46bdffcaea157b826fc21"
+    assert source["app_input_source"]["commit_sha"] == "81435a4cd07b250bb87145b87ea44f3cf41f91e0"
+    assert (
+        source["plan_source"]["sha256"]
+        == "d7e732ba1507a23fb27db7e43d833e8929428e5b55db462f1649d7e580ace855"
+    )
+    assert sum(row["kind"] == "positive" for row in receipt["assertion_ledger"]["assertions"]) == 3
+    assert sum(row["kind"] == "control" for row in receipt["assertion_ledger"]["assertions"]) == 4
+
+
+if __name__ == "__main__":
+    for check in (
+        test_complete_assertion_failure_is_native_failed,
+        test_flat_listener_hypothesis_is_valid_diagnostic_pass,
+        test_independent_identity_and_artifact_integrity_fail_closed,
+        test_native_attempt_and_verify_semantics_match_runner,
+        test_malformed_direct_inputs_return_inconclusive,
+        test_native_incomplete_unknown_unchecked_and_counter_mismatch_fail_closed,
+        test_negative_control_requires_purpose_bound_control_token,
+        test_bad_negative_control_fault_does_not_qualify,
+        test_receipt_pins_and_contract,
+    ):
+        check()
+    print("E1a v4 adapter regression checks passed")
