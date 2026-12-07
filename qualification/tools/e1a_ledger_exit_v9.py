@@ -525,12 +525,18 @@ def evaluate(
                 boundaries = sorted(
                     {point for spans in intervals.values() for span in spans for point in span}
                 )
-                overlap_ms = max((right - left
-                    for left, right in zip(boundaries, boundaries[1:])
-                    if sum(
-                        any(start <= left and end >= right for start, end in spans)
-                        for spans in intervals.values()
-                    ) > 1), default=0)
+                overlap_ms = max(
+                    (
+                        right - left
+                        for left, right in zip(boundaries, boundaries[1:])
+                        if sum(
+                            any(start <= left and end >= right for start, end in spans)
+                            for spans in intervals.values()
+                        )
+                        > 1
+                    ),
+                    default=0,
+                )
                 # Measure only neighboring cross-host lifetimes. Gaps and
                 # overlap are separate quantities; long stage dwell is excluded.
                 ordered_intervals = sorted(
@@ -542,10 +548,15 @@ def evaluate(
                     if left[2] != right[2]
                 ]
                 running_to_complete = any(
-                    event["stage"] == "running" and event["event"] == "attach"
-                    and any(close["stage"] == "complete" and close["host_id"] == event["host_id"]
-                            and close["event"] in {"detach", "release"}
-                            and close["monotonic_ms"] > event["monotonic_ms"] for close in events)
+                    event["stage"] == "running"
+                    and event["event"] == "attach"
+                    and any(
+                        close["stage"] == "complete"
+                        and close["host_id"] == event["host_id"]
+                        and close["event"] in {"detach", "release"}
+                        and close["monotonic_ms"] > event["monotonic_ms"]
+                        for close in events
+                    )
                     for event in events
                 )
                 if not handover_windows or not running_to_complete:

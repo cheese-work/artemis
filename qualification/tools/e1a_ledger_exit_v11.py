@@ -379,7 +379,10 @@ def evaluate(
                         raise InvalidEvidence("h1_lifecycle_counts_incomplete")
                     if any(lifecycle[key] == 0 for key in ("bind", "create", "attach")):
                         raise InvalidEvidence("h1_lifecycle_checkpoint_empty")
-                    if lifecycle["detach"] > lifecycle["attach"] or lifecycle["release"] > lifecycle["attach"]:
+                    if (
+                        lifecycle["detach"] > lifecycle["attach"]
+                        or lifecycle["release"] > lifecycle["attach"]
+                    ):
                         raise InvalidEvidence("h1_lifecycle_checkpoint_impossible")
                     counts.append(count)
                 expected_results[item] = (
@@ -589,7 +592,9 @@ def evaluate(
                 if not running_events or not complete_events:
                     raise InvalidEvidence("h2_running_complete_handover_missing")
                 close_by_host = {
-                    host: sorted(end for start, end in spans if handover_start <= end <= handover_end)
+                    host: sorted(
+                        end for start, end in spans if handover_start <= end <= handover_end
+                    )
                     for host, spans in intervals.items()
                 }
                 for attach in (e for e in events if e["event"] == "attach"):

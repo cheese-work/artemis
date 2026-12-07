@@ -48,12 +48,12 @@
       },
       "evidence_identity": "adapter checks caller-supplied identities, confined files, digests, observation schemas and native row citations; Sol independently authenticates command/session and trace-source provenance",
       "trace_resolution": "artemis.runtime.trace_store.get_existing_trace_dir(session_id); Sol independently verifies and records resolved source trace provenance, original digest and command/session binding",
-      "digest_sha256": "836d5146e52062b3dab4e342ba4d055d6f0f9fb9d5062ca8c6693676afd4a27b",
+      "digest_sha256": "30709d01af1a55cc5d0e3bfb2d7ba502e305da8eb1e613adff69d8dba85dfb64",
       "schema": "e1a-observation-v11"
     },
     "regression_test": {
       "path": "tests/unit/config/test_sa004_e1a_candidate_v11.py",
-      "digest_sha256": "c0d4f698e76b7afed554f26b89e600cbfd1da3b5cd398551643b86460fe8b9d6"
+      "digest_sha256": "65e2013c1cfa77250f5f31008baa6fbc953b997192ebd726c5f6f6a34b0b4060"
     }
   },
   "execution_boundary": {

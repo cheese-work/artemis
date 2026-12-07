@@ -356,9 +356,7 @@ def test_stable_h2_ownership_is_a_valid_rejected_hypothesis():
             events.append(event)
         observation["host_events"] = events
         observation["transition_hosts"] = ["host-a"]
-        files[5]["observations"]["E1A_CTL_H2_PARENT_TRANSITION"][
-            "expected_parent_change"
-        ] = False
+        files[5]["observations"]["E1A_CTL_H2_PARENT_TRANSITION"]["expected_parent_change"] = False
         files[5]["observations"]["E1A_CTL_H2_PARENT_TRANSITION"]["host_events"] = observation[
             "host_events"
         ]
@@ -397,9 +395,7 @@ def test_h2_parent_ownership_transition_is_a_supported_measurement():
         events = files[5]["observations"][POSITIVE[1]]["host_events"]
         events[1]["parent_owner"] = "different-parent"
         events[3]["parent_owner"] = "different-parent"
-        files[5]["observations"]["E1A_CTL_H2_PARENT_TRANSITION"][
-            "expected_parent_change"
-        ] = True
+        files[5]["observations"]["E1A_CTL_H2_PARENT_TRANSITION"]["expected_parent_change"] = True
         files = rewrite(root, files)
         result = invoke(root, files)
         assert result.returncode == 0, result.stdout

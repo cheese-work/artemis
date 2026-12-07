@@ -633,7 +633,9 @@ def test_h2_handover_window_ignores_ready_and_rerun_dwell():
         events[5]["monotonic_ms"] = 2_000_030
         observation["transition_window_ms"] = 0
         observation["transition_overlap_ms"] = 100
-        observation["clock_samples"] = [{"host_ms": e["monotonic_ms"] + 2, "device_ms": e["monotonic_ms"]} for e in events]
+        observation["clock_samples"] = [
+            {"host_ms": e["monotonic_ms"] + 2, "device_ms": e["monotonic_ms"]} for e in events
+        ]
         observation["clock_uncertainty_ms"] = 0
         files[5]["observations"]["E1A_CTL_H2_PARENT_TRANSITION"]["host_events"] = events
         files = rewrite(root, files)
@@ -768,7 +770,9 @@ def test_h2_duplicate_release_is_inconclusive():
         root = Path(directory)
         files = fixture(root)
         observation = files[5]["observations"][POSITIVE[1]]
-        release = next(event.copy() for event in observation["host_events"] if event["event"] == "release")
+        release = next(
+            event.copy() for event in observation["host_events"] if event["event"] == "release"
+        )
         release["monotonic_ms"] += 1
         observation["host_events"].append(release)
         observation["host_events"].sort(key=lambda event: event["monotonic_ms"])
@@ -796,7 +800,9 @@ def test_h1_all_zero_lifecycle_checkpoint_is_inconclusive():
         root = Path(directory)
         files = fixture(root)
         cp = files[5]["observations"][POSITIVE[0]]["checkpoints"][0]
-        cp["lifecycle_counts"] = {key: 0 for key in ("bind", "create", "attach", "detach", "release")}
+        cp["lifecycle_counts"] = {
+            key: 0 for key in ("bind", "create", "attach", "detach", "release")
+        }
         files = rewrite(root, files)
         assert invoke(root, files).returncode == 2
 
@@ -852,5 +858,3 @@ if __name__ == "__main__":
     ):
         check()
     print("E1a v9 adapter regression checks passed")
-
-
