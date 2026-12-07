@@ -3,7 +3,7 @@
   "issue": "CHE-11283",
   "parent_issue": "CHE-11227",
   "candidate_kind": "testcase",
-  "status": "provisional-revision-3-not-execution-ready",
+  "status": "provisional-revision-4-not-execution-ready",
   "runner_source": {
     "repository": "https://github.com/cheese-work/artemis",
     "commit_sha": "c84692c42b3fe87651a46bdffcaea157b826fc21",
@@ -69,7 +69,7 @@
   "testcase_source": {
     "path": "qualification/journeys/che11283_native_ad_parity.v1.md",
     "status": "provisional",
-    "revision": 3
+    "revision": 4
   },
   "inputs": {
     "repository": "https://github.com/tevo-studio/sa004-vpn",
@@ -97,7 +97,7 @@
       "serial_is_fixed_input": true
     },
     "native_slot": "native_language_1_2_new",
-    "ad_behavior": "real native ad request and SDK callbacks; no mocks or forced callback",
+    "ad_behavior": "real native ad request and SDK callbacks; existing adsTestDebug mapping uses Google's sample native unit per CHE-11283 AC3; no new override, mocks or forced callback",
     "base_commit": "81435a4cd07b250bb87145b87ea44f3cf41f91e0",
     "model_provider": {
       "pin_rule": "Record the effective Artemis provider and model from executor run metadata before each attempt; all attempts must use the same pair. If runtime metadata does not expose both values, execution is BLOCKED. No model summary is evidence."
@@ -111,15 +111,15 @@
       "language": "English selected by tapping row; do not tap Save",
       "state_parity_required": true
     },
-    "installation_owner": "Artemis executor owns install/replacement via pinned --app-path. Before each attempt: capture target-package before-state, clear only target package, install/replace, verify package version/path/enabled/signing identity and pull/hash installed base APK bytes; only then start scoped capture and Artemis. A local APK hash alone is insufficient. Preserve install and signature compatibility as BLOCKED until verified on the actual target.",
+    "installation_owner": "Artemis owns install/replacement via pinned --app-path. Record target-package before-state; use the pinned invocation as the sole install route. Because installation occurs inside Artemis, pull/hash installed target APK bytes and verify package/path/version/enabled/signing identity post-run against the receipt. Label identity evidence post-hoc; a mismatch blocks acceptance. Do not use a separate manual install or local-hash-only route.",
     "goals": {
       "positive": {
         "path": "qualification/goals/che11283_native_ad_parity.positive.txt",
-        "sha256": "5a70f22442e387aa23e0fe31efa9e6ec11c8de5522277b314efd6d95cd749456"
+        "sha256": "b5a6773344bf71eef33701493e0c30478f75f2c8600812500e9fff7b40d86ba5"
       },
       "control": {
         "path": "qualification/goals/che11283_native_ad_parity.control.txt",
-        "sha256": "ebe25928ebbc1c0b9d886897cd80493bf86b966c4c61a9959971b0b7adc71e78"
+        "sha256": "664cf20f9f32c7aa6caf4d649d12a912bed10e3a194311391a492aa0cc803538"
       }
     },
     "artemis_invocation": {
@@ -135,15 +135,17 @@
       "run_id": "fresh UUIDv4 per attempt",
       "test_name": "CHE-11283-<build>-<attempt>",
       "traces_path": "unique attempt evidence directory",
-      "active_timeout_seconds": 1800,
-      "environment": ["ARTEMIS_TRACES_DIR=<attempt>/traces", "DATA_ENGINE_DB_PATH=<attempt>/traces/data_engine.db"],
-      "trace_database": "Supported by pinned artemis/config/paths.py:get_default_traces_path/get_data_engine_db_path, settings.py DATA_ENGINE_DB_PATH and constants.py ENV_DATA_ENGINE_DB_PATH; runner propagates the DB path. The database is located in this attempt's traces directory. Verify both paths at run start and retain the DB with the trace artifact."
+      "active_timeout_seconds": 1200,
+      "environment": ["ARTEMIS_TRACES_DIR=<attempt>/traces"],
+      "trace_database": "Use only ARTEMIS_TRACES_DIR. The pinned paths.py default locates data_engine.db under the resolved traces directory; after each run record the resolved traces path and verify the actual database file is there. Do not set DATA_ENGINE_DB_PATH. Retain database with trace artifact.",
+      "cleanup_margin_seconds": 600,
+      "lease_schedule": "Five serial attempt windows, one per attempt, each up to 1200 seconds active plus 600 seconds cleanup/release; no single 30-minute lease spans multiple attempts."
     },
     "evidence_routes": {
-      "native_assertions": "Checker final ledger/check_ledger.jsonl; native result and assertion-exit marker required",
+      "native_assertions": "Planner parses the goal and generates assertions from expectations; compare its planned assertion set and final ledger/check_ledger.jsonl against every intended goal assertion, preserving exact identities, cardinality and one terminal status per item. Native result and assertion-exit marker required.",
       "callback_and_diagnostics": "executor-owned raw host logcat, PID-scoped with epoch timestamps, captured concurrently; Checker has no logcat probe and cannot judge these logs",
       "visible_slot": "privacy-safe screenshot on Language screen after English selection, before leaving Language",
-      "correlation": "Use device logcat epoch timestamps and host monotonic timestamps with a recorded paired synchronization sample; record tap interval and screenshot interval, package UID, PID observed at capture start and every PID transition. Callback may precede the tap because 1_2 is prefetched; require alias native_language_1_2_new from the matching package UID/process during the attempt, and prove selection plus visible screenshot after the tap before leaving Language. Never clear the shared log buffer."
+      "correlation": "Use device logcat epoch timestamps and host monotonic timestamps with a recorded paired synchronization sample; record tap interval and screenshot interval, package UID, PID observed at capture start and every PID transition. Callback may precede the tap because 1_2 is prefetched; require alias native_language_1_2_new from matching package UID/process during the attempt before the post-selection screenshot; prove selection and visible slot after tap before leaving Language. Never clear the shared log buffer."
     },
     "diagnostic_observability": {
       "resolved_ad_unit_id": "NO VERIFIED EMITTER FOUND in inspected app source: UIApplication.kt logs alias-only onAdLoaded and error.toString() on failure; AppsFlyerRevenue.kt consumes adSourceName but does not emit it. NOT-RUN; execution blocked until reviewed debug-only observability exposes the resolved runtime ID.",
@@ -155,7 +157,7 @@
         "ResponseInfo",
         "adapter response"
       ],
-      "unavailable_fields": "No acceptance by NOT-RUN. Base/fix resolved unit ID, actual request type, and first-base error/ResponseInfo/adapter fields must be observable before execution. App source inspected: UIApplication.kt logs alias only on load success and error.toString() on failure; AppsFlyerRevenue.kt reads response.adSourceName only for revenue attribution. mMonetize ads-core 0.0.27-rc45 and Google ads-mobile-sdk 1.3.0 cached AAR bytecode string inspection did not establish an app-visible emitter/runtime logging contract. Minimum proposal for separate scope review: debug-only structured instrumentation at actual request construction and native callbacks for resolved unit ID, request type, LoadAdError code/domain/message, ResponseInfo and adapter responses. No production build or personal data."
+      "unavailable_fields": "No acceptance by NOT-RUN. Base/fix resolved unit ID, actual request type, and first-base error/ResponseInfo/adapter fields must be observable before execution. App source inspected: UIApplication.kt logs alias only on load success and error.toString() on failure; AppsFlyerRevenue.kt reads response.adSourceName only for revenue attribution. mMonetize ads-core 0.0.27-rc45 and Google ads-mobile-sdk 1.3.0 cached AAR bytecode findings lack exact artifact/source provenance and did not establish an app-visible emitter/runtime logging contract. Minimum proposal for separate scope review: debug-only structured instrumentation at actual request construction and native callbacks for resolved unit ID, request type, LoadAdError code/domain/message, ResponseInfo and adapter responses. No production build or personal data."
     }
   },
   "qualification": {
@@ -238,7 +240,7 @@
       "base_fill_fix_failure": "FAIL",
       "missing_or_unobservable_field": "NOT-RUN; blocker remains open",
       "positive_native_result": "ARTEMIS_ASSERTION_EXIT=0 and complete Checker evidence, plus independently checked callback log and screenshot",
-      "active_bound_seconds_per_allowed_proof_path": 1800,
+      "active_bound_seconds_per_allowed_proof_path": 1200,
       "cleanup_margin_seconds": 600,
       "qualification": "one representative clean pass and clean rerun plus intended deterministic assertion-failure control, artifacts and verified cleanup/release",
       "no_base_fill": "device class remains unqualified",
