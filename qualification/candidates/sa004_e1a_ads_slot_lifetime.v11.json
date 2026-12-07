@@ -26,7 +26,7 @@
     },
     "testcase_source": {
       "path": "qualification/journeys/sa004_e1a_ads_slot_lifetime.v11.md",
-      "digest_sha256": "6c1079d6bd0022beae0ba0e7c34978d46e42bcd18e92edb5c502d4f46ae58f3e"
+      "digest_sha256": "66bb7c3b780446592965eb25bc66a3844609f168f4c0fd02f5b802e6f25e4d79"
     },
     "checker_adapter": {
       "path": "qualification/tools/e1a_ledger_exit_v11.py",
@@ -48,12 +48,12 @@
       },
       "evidence_identity": "adapter checks caller-supplied identities, confined files, digests, observation schemas and native row citations; Sol independently authenticates command/session and trace-source provenance",
       "trace_resolution": "artemis.runtime.trace_store.get_existing_trace_dir(session_id); Sol independently verifies and records resolved source trace provenance, original digest and command/session binding",
-      "digest_sha256": "9f7e3e4c756ae0c7c62369342aedefbd58cafafe3ba909b1a422c76374cb2430",
+      "digest_sha256": "836d5146e52062b3dab4e342ba4d055d6f0f9fb9d5062ca8c6693676afd4a27b",
       "schema": "e1a-observation-v11"
     },
     "regression_test": {
       "path": "tests/unit/config/test_sa004_e1a_candidate_v11.py",
-      "digest_sha256": "becdc0a5e30af600c4324b7d5f6b823e93d37eccf414e5b73666cdf99a5d1d1d"
+      "digest_sha256": "c0d4f698e76b7afed554f26b89e600cbfd1da3b5cd398551643b86460fe8b9d6"
     }
   },
   "execution_boundary": {

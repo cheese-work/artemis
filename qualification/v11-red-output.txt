@@ -1,2 +1,3 @@
 test_h2_contiguous_pair_overlap_survives_unrelated_boundaries: RED: {'attempts': ['final#1'], 'failed_assertions': [], 'hypothesis_results': {'E1A_H1_LISTENER_DELTA': 'supported', 'E1A_H2_HOST_LIFETIME': 'supported', 'E1A_H3_CALLBACK_BOUNDARY': 'supported'}, 'native_status': 'passed', 'reason': 'complete_measurement'}
 test_h2_undeclared_in_range_host_is_inconclusive: RED: 
+test_h1_direct_release_does_not_require_detach at test-only revision 39bb8a8f: RED: {'assertion': 'E1A_H1_LISTENER_DELTA', 'native_status': 'inconclusive', 'reason': 'control_verdict_disagrees_with_measurement'}; expected complete_measurement / exit 0, observed test harness failure / adapter inconclusive.

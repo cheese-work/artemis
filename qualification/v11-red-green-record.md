@@ -1,0 +1,7 @@
+## v11 red and green record
+
+**Red revision:** test-only commit `39bb8a8f` (`test(sa004-anr): allow direct release in H1 lifecycle evidence`), before the H1 implementation change. `test_h1_direct_release_does_not_require_detach` set every settled checkpoint to attach=1, detach=0, release=1. The behavior-specific probe failed with exit 1 in the test harness because the adapter returned `native_status=inconclusive`, reason `control_verdict_disagrees_with_measurement`, assertion `E1A_H1_LISTENER_DELTA`. This is a direct-release behavior red. The earlier v10 overlap false-pass outputs remain in `v11-red-output.txt`; those probes were reproduced against the v10 adapter with v11 schema adaptation.
+
+**Green revision:** v11 adds the intended invariant: detach <= attach and release <= attach, allowing release without detach. The focused test passed after the change. The standalone v11 entry passed all 33 checks, including the receipt pin check, after refreshing the candidate's journey and adapter digests.
+
+**Evidence limits:** Historical pre-v8 behavior red is unavailable. The prior v10 mutant campaigns are separate: Sonnet killed 11/45 and Sonnet-200k killed 12/49 after excluding the digest-pin test. No full v11 mutant campaign or complete mutation-disposition matrix is available; the v10 figures do not establish v11 guard coverage. No schema-migration failure is claimed as behavior evidence. The red probes cover the listed overlap fragmentation, undeclared-host and direct-release cases only; they do not establish red/green evidence for every other guard.

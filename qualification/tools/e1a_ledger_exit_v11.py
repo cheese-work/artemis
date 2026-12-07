@@ -789,7 +789,7 @@ def evaluate(
             max(series[field] for series in lifecycle_series) == 0
             for field in ("bind", "create", "attach")
         ) or any(
-            series["detach"] > series["attach"] or series["release"] > series["detach"]
+            series["detach"] > series["attach"] or series["release"] > series["attach"]
             for series in lifecycle_series
         )
         ctl_identity = ctl_h1
