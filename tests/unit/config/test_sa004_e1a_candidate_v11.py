@@ -143,7 +143,11 @@ def fixture(root):
                 observer_id="observer-1",
             )
         elif item == "E1A_CTL_H2_PARENT_TRANSITION":
-            value.update(control_complete=True, host_events=obs[POSITIVE[1]]["host_events"])
+            value.update(
+                control_complete=True,
+                expected_parent_change=False,
+                host_events=obs[POSITIVE[1]]["host_events"],
+            )
         elif item == "E1A_CTL_H3_BANDWIDTH_ONLY":
             value.update(
                 changed_fields=["bandwidth"],
@@ -352,6 +356,9 @@ def test_stable_h2_ownership_is_a_valid_rejected_hypothesis():
             events.append(event)
         observation["host_events"] = events
         observation["transition_hosts"] = ["host-a"]
+        files[5]["observations"]["E1A_CTL_H2_PARENT_TRANSITION"][
+            "expected_parent_change"
+        ] = False
         files[5]["observations"]["E1A_CTL_H2_PARENT_TRANSITION"]["host_events"] = observation[
             "host_events"
         ]
@@ -390,6 +397,9 @@ def test_h2_parent_ownership_transition_is_a_supported_measurement():
         events = files[5]["observations"][POSITIVE[1]]["host_events"]
         events[1]["parent_owner"] = "different-parent"
         events[3]["parent_owner"] = "different-parent"
+        files[5]["observations"]["E1A_CTL_H2_PARENT_TRANSITION"][
+            "expected_parent_change"
+        ] = True
         files = rewrite(root, files)
         result = invoke(root, files)
         assert result.returncode == 0, result.stdout
@@ -749,7 +759,7 @@ def test_h2_unrelated_host_pair_cannot_mask_required_handover():
         files = rewrite(root, files)
         result = invoke(root, files)
         assert result.returncode == 2
-        assert json.loads(result.stdout)["reason"] == "h2_transition_window_invalid"
+        assert json.loads(result.stdout)["reason"] == "h2_transition_hosts_incomplete"
 
 
 def test_h2_overrun_preserves_measured_gap_and_uncertainty():
@@ -757,28 +767,40 @@ def test_h2_overrun_preserves_measured_gap_and_uncertainty():
         root = Path(directory)
         files = fixture(root)
         observation = files[5]["observations"][POSITIVE[1]]
-        events = observation["host_events"]
-        events[1]["monotonic_ms"] = 500
-        events[3]["monotonic_ms"] = 600
-        events[4]["monotonic_ms"] = 620
-        events[5]["monotonic_ms"] = 650
-        release_a = events[2].copy()
-        release_a.update(event="release", monotonic_ms=101)
-        events.append(release_a)
-        events.sort(key=lambda event: event["monotonic_ms"])
+        base = observation["host_events"][0]
+        events = []
+        for stage, host, action, at_ms in (
+            ("ready", "host-a", "attach", 0),
+            ("running", "host-a", "detach", 100),
+            ("running", "host-a", "release", 400),
+            ("running", "host-b", "attach", 500),
+            ("complete", "host-b", "release", 600),
+            ("rerun", "host-b", "attach", 620),
+            ("rerun", "host-b", "release", 650),
+        ):
+            event = base.copy()
+            event.update(
+                stage=stage,
+                host_id=host,
+                view_id=f"view-{host}",
+                event=action,
+                monotonic_ms=at_ms,
+            )
+            events.append(event)
+        observation["host_events"] = events
         observation["clock_samples"] = [
             {"host_ms": 0, "device_ms": 0},
             {"host_ms": 650, "device_ms": 650},
         ]
         observation["clock_uncertainty_ms"] = 0
-        observation["transition_window_ms"] = 399
+        observation["transition_window_ms"] = 400
         observation["transition_overlap_ms"] = 0
         files = rewrite(root, files)
         result = invoke(root, files)
         diagnostic = json.loads(result.stdout)
         assert result.returncode == 2, result.stdout
-        assert diagnostic["reason"] == "h2_transition_window_invalid"
-        assert diagnostic["measured_ms"] == 399, diagnostic
+        assert diagnostic["reason"] == "h2_transition_window_overrun", diagnostic
+        assert diagnostic["measured_ms"] == 400, diagnostic
         assert diagnostic["maximum_ms"] == 350
         assert diagnostic["clock_uncertainty_ms"] == 0
 
@@ -907,7 +929,7 @@ def test_boolean_and_float_h2_overlap_are_rejected_by_type():
             files = rewrite(root, files)
             result = invoke(root, files)
             assert result.returncode == 2, result.stdout
-            assert json.loads(result.stdout)["reason"] == "h2_transition_overlap_invalid"
+            assert json.loads(result.stdout)["reason"] == "h2_transition_overlap_type_invalid"
 
 
 def test_journey_inspects_cli_source_without_help_invocation():
@@ -971,7 +993,7 @@ def test_h2_undeclared_in_range_host_is_inconclusive():
         files = fixture(root)
         observation = files[5]["observations"][POSITIVE[1]]
         base = observation["host_events"][0]
-        for action, at_ms in (("attach", 300), ("release", 400)):
+        for action, at_ms in (("attach", 75), ("release", 80)):
             event = base.copy()
             event.update(
                 stage="running",
@@ -983,11 +1005,12 @@ def test_h2_undeclared_in_range_host_is_inconclusive():
             observation["host_events"].append(event)
         observation["host_events"].sort(key=lambda event: event["monotonic_ms"])
         observation["transition_hosts"] = ["host-a", "host-b"]
+        observation["transition_overlap_ms"] = 25
         files = rewrite(root, files)
         result = invoke(root, files)
         diagnostic = json.loads(result.stdout)
         assert result.returncode == 2, diagnostic
-        assert diagnostic["reason"] == "h2_transition_hosts_incomplete"
+        assert diagnostic["reason"] == "h2_transition_hosts_incomplete", diagnostic
 
 
 if __name__ == "__main__":
