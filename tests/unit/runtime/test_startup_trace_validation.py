@@ -1614,6 +1614,7 @@ def test_sol_addendum_che11395_device_admission_v1_live_collector_5s_freshness_a
         operator_window_json_path=op_window_path,
         multica_cli_path="/usr/bin/true",
         device_lease_bin_path="/usr/bin/true",
+        mode="fixture-self-test",
         runner_fn=runner_ok2,
         clock_fn=clock_ok2,
     )
@@ -1645,6 +1646,7 @@ def test_sol_addendum_che11395_device_admission_v1_live_collector_5s_freshness_a
         operator_window_json_path=op_window_path,
         multica_cli_path="/usr/bin/true",
         device_lease_bin_path="/usr/bin/true",
+        mode="fixture-self-test",
         runner_fn=r_wa,
         clock_fn=c_wa,
     )
@@ -1675,6 +1677,7 @@ def test_sol_addendum_che11395_device_admission_v1_live_collector_5s_freshness_a
         operator_window_json_path=op_window_path,
         multica_cli_path="/usr/bin/true",
         device_lease_bin_path="/usr/bin/true",
+        mode="fixture-self-test",
         runner_fn=r_ed,
         clock_fn=c_ed,
     )
@@ -1714,6 +1717,7 @@ def test_sol_addendum_che11395_device_admission_v1_live_collector_5s_freshness_a
         operator_window_json_path=op_window_path,
         multica_cli_path="/usr/bin/true",
         device_lease_bin_path="/usr/bin/true",
+        mode="fixture-self-test",
         runner_fn=r_rep,
         clock_fn=c_rep,
     )
@@ -1744,6 +1748,7 @@ def test_sol_addendum_che11395_device_admission_v1_live_collector_5s_freshness_a
         operator_window_json_path=op_window_path,
         multica_cli_path="/usr/bin/true",
         device_lease_bin_path="/usr/bin/true",
+        mode="fixture-self-test",
         runner_fn=r_slow,
         clock_fn=c_slow,
     )
@@ -1773,6 +1778,7 @@ def test_sol_addendum_che11395_device_admission_v1_live_collector_5s_freshness_a
         operator_window_json_path=op_window_path,
         multica_cli_path="/usr/bin/true",
         device_lease_bin_path="/usr/bin/true",
+        mode="fixture-self-test",
         runner_fn=r_back,
         clock_fn=c_back,
     )
@@ -1802,6 +1808,7 @@ def test_sol_addendum_che11395_device_admission_v1_live_collector_5s_freshness_a
         operator_window_json_path=op_window_path,
         multica_cli_path="/usr/bin/true",
         device_lease_bin_path="/usr/bin/true",
+        mode="fixture-self-test",
         runner_fn=r_fut,
         clock_fn=c_fut,
     )
@@ -1850,6 +1857,23 @@ def test_sol_addendum_che11395_device_admission_v1_live_collector_5s_freshness_a
             )
         )
     ]
+    # Terra P1: In default production mode, fabricated `structured_authority_checks` on an unverified
+    # runner SHA MUST be rejected and keep production BLOCKED!
+    prod_hook_errs = startup_trace_authority.verify_runner_per_operation_authority_checks(
+        export_manifest=hooked_manifest,
+        expected_admission_root_id=root_id,
+        expected_admission_body_sha256=body_sha,
+        expected_lease_id=TEST_LEASE_ID,
+        expected_executor_run_id=TEST_RUN_ID,
+        post_export_authority_receipt=receipt_good,
+    )
+    assert any(
+        "MISSING_PRODUCER_BLOCKED:runner_per_operation_structured_authority_hook" in e
+        for e in prod_hook_errs
+    )
+    assert any("UNTRUSTED_OR_FABRICATED_RUNNER_AUTHORITY_HOOK_ENTRIES" in e for e in prod_hook_errs)
+
+    # Structural contract checks pass ONLY in explicit fixture-self-test mode (never production-eligible)
     assert (
         startup_trace_authority.verify_runner_per_operation_authority_checks(
             export_manifest=hooked_manifest,
@@ -1858,6 +1882,7 @@ def test_sol_addendum_che11395_device_admission_v1_live_collector_5s_freshness_a
             expected_lease_id=TEST_LEASE_ID,
             expected_executor_run_id=TEST_RUN_ID,
             post_export_authority_receipt=receipt_good,
+            mode="fixture-self-test",
         )
         == []
     )
@@ -1870,6 +1895,7 @@ def test_sol_addendum_che11395_device_admission_v1_live_collector_5s_freshness_a
         expected_lease_id=TEST_LEASE_ID,
         expected_executor_run_id=TEST_RUN_ID,
         post_export_authority_receipt=rec_ed,
+        mode="fixture-self-test",
     )
     assert any("MID_RUN_AUTHORITY_REVOKED_BETWEEN_OPERATIONS" in e for e in mid_revoked_errs)
 
@@ -1898,6 +1924,7 @@ def test_sol_addendum_che11395_device_admission_v1_live_collector_5s_freshness_a
         operator_window_json_path=op_window_path,
         multica_cli_path="/usr/bin/true",
         device_lease_bin_path="/usr/bin/true",
+        mode="fixture-self-test",
         runner_fn=r_del,
         clock_fn=c_del,
     )
@@ -1987,6 +2014,7 @@ def test_sol_addendum_che11395_device_admission_v1_live_collector_5s_freshness_a
         operator_window_json_path=op_window_path,
         multica_cli_path="/usr/bin/true",
         device_lease_bin_path="/usr/bin/true",
+        mode="fixture-self-test",
         runner_fn=r_stale_obs,
         clock_fn=c_stale_obs,
     )
@@ -2015,6 +2043,7 @@ def test_sol_addendum_che11395_device_admission_v1_live_collector_5s_freshness_a
         operator_window_json_path=op_window_path,
         multica_cli_path="/usr/bin/true",
         device_lease_bin_path="/usr/bin/true",
+        mode="fixture-self-test",
         runner_fn=r_inact,
         clock_fn=c_inact,
     )
@@ -2092,7 +2121,192 @@ def test_sol_addendum_che11395_device_admission_v1_live_collector_5s_freshness_a
             device_state_json_path=ctx["dev_path"],
             observed_now_epoch=now_ep,
         )
-        assert rc_prod == 0, rep_prod["errors"]
-        assert rep_prod["verdict"] == "VALID"
-        assert rep_prod["production_qualification_eligible"] is True
+        # Terra P1: Production validate_trace_export_bundle MUST reject fabricated
+        # structured_authority_checks and stay BLOCKED (`production_qualification_eligible == False`)!
+        assert rc_prod == 2
+        assert rep_prod["verdict"] == "BLOCKED"
+        assert rep_prod["production_qualification_eligible"] is False
+        assert any(
+            "UNTRUSTED_OR_FABRICATED_RUNNER_AUTHORITY_HOOK_ENTRIES" in e for e in rep_prod["errors"]
+        )
+        assert any(
+            "MISSING_PRODUCER_BLOCKED:runner_per_operation_structured_authority_hook" in e
+            for e in rep_prod["errors"]
+        )
         assert adm_receipt_out.is_file()
+
+
+def test_terra_p1_reproducer_and_sonnet_c1_c3_closed_wire_allowlist(
+    tmp_path: Path,
+) -> None:
+    from artemis.runtime.startup_trace_validation import startup_trace_authority
+
+    ctx = _stage_bundle(tmp_path)
+    root_id = "01a25510-aaaa-7000-8000-000000000010"
+    body_sha = "a" * 64
+
+    # 1) Terra's exact reproducer from 01a254d7-4870-7188-9a17-cf2cb7f791af:
+    #    fabricated entries with `checked_at_utc="2020-01-01T00:00:00Z"` and
+    #    `post_export_authority_receipt={"verdict":"VALID"}` MUST fail closed in BOTH
+    #    production mode AND fixture-self-test mode!
+    terra_fab_manifest = copy.deepcopy(ctx["manifest"])
+    terra_fab_manifest["structured_authority_checks"] = [
+        {
+            "operation": stage,
+            "admission_root_id": root_id,
+            "admission_body_sha256": body_sha,
+            "admission_revision": 1,
+            "admission_state": "granted",
+            "reply_count": 0,
+            "lease_id": TEST_LEASE_ID,
+            "lease_state": "active",
+            "lease_access_phase": "work",
+            "executor_run_id": TEST_RUN_ID,
+            "collection_duration_ms": 1,
+            "checked_at_utc": "2020-01-01T00:00:00Z",
+            "verified": True,
+        }
+        for stage in startup_trace_authority.REQUIRED_RUNNER_AUTHORITY_STAGES
+    ]
+    errs_terra_prod = startup_trace_authority.verify_runner_per_operation_authority_checks(
+        export_manifest=terra_fab_manifest,
+        expected_admission_root_id=root_id,
+        expected_admission_body_sha256=body_sha,
+        expected_lease_id=TEST_LEASE_ID,
+        expected_executor_run_id=TEST_RUN_ID,
+        post_export_authority_receipt={"verdict": "VALID"},
+    )
+    assert any(
+        "MISSING_PRODUCER_BLOCKED:runner_per_operation_structured_authority_hook" in e
+        for e in errs_terra_prod
+    )
+    assert any(
+        "UNTRUSTED_OR_FABRICATED_RUNNER_AUTHORITY_HOOK_ENTRIES" in e for e in errs_terra_prod
+    )
+    assert any(
+        "RUNNER_AUTHORITY_HOOK_TIMESTAMP_OUTSIDE_CAPTURE_BOUNDS" in e for e in errs_terra_prod
+    )
+
+    errs_terra_fixture = startup_trace_authority.verify_runner_per_operation_authority_checks(
+        export_manifest=terra_fab_manifest,
+        expected_admission_root_id=root_id,
+        expected_admission_body_sha256=body_sha,
+        expected_lease_id=TEST_LEASE_ID,
+        expected_executor_run_id=TEST_RUN_ID,
+        post_export_authority_receipt={"verdict": "VALID"},
+        mode="fixture-self-test",
+    )
+    assert any(
+        "RUNNER_AUTHORITY_HOOK_TIMESTAMP_OUTSIDE_CAPTURE_BOUNDS" in e for e in errs_terra_fixture
+    )
+
+    # 2) Sonnet C1 (01a254e8-e2a0-715e-a0a7-e88f173312ea): closed wire-level allow-list in
+    #    `verify_trace_config_pb_bytes` rejects extra ftrace events (`print`, `binder_transaction`),
+    #    extra atrace categories (`pm`, `network`, `webview`), unknown top-level fields, and
+    #    unknown data-source fields!
+    pb_bytes, _, _ = startup_trace_config.build_trace_config_bytes_and_text(package=TEST_PKG)
+
+    # 2a) Unknown top-level field (field 99)
+    with pytest.raises(startup_trace_config.TraceConfigError, match="Unknown|field"):
+        startup_trace_config.verify_trace_config_pb_bytes(
+            pb_bytes + _f_varint(99, 1),
+            expected_package=TEST_PKG,
+        )
+
+    # 2b) Extra ftrace events (`ftrace/print`, `binder/binder_transaction`)
+    buf0 = _f_varint(1, 65536) + _f_varint(4, 2)
+    buf1 = _f_varint(1, 8192) + _f_varint(4, 2)
+    extra_ftrace_cfg = bytearray()
+    for ev in (*startup_trace_config.FTRACE_EVENTS, "ftrace/print", "binder/binder_transaction"):
+        extra_ftrace_cfg += _f_bytes(1, ev)
+    for cat in startup_trace_config.ATRACE_CATEGORIES:
+        extra_ftrace_cfg += _f_bytes(2, cat)
+    extra_ftrace_cfg += _f_bytes(3, TEST_PKG)
+    ds_extra_ft = (
+        _f_bytes(1, "linux.ftrace") + _f_varint(2, 0) + _f_bytes(100, bytes(extra_ftrace_cfg))
+    )
+    ds_proc_ok = (
+        _f_bytes(1, "linux.process_stats") + _f_varint(2, 1) + _f_bytes(103, _f_varint(3, 1))
+    )
+    pb_extra_ft = (
+        _f_bytes(1, buf0)
+        + _f_bytes(1, buf1)
+        + _f_bytes(2, _f_bytes(1, ds_extra_ft))
+        + _f_bytes(2, _f_bytes(1, ds_proc_ok))
+        + _f_varint(3, 20000)
+    )
+    with pytest.raises(startup_trace_config.TraceConfigError, match="ftrace_events"):
+        startup_trace_config.verify_trace_config_pb_bytes(pb_extra_ft, expected_package=TEST_PKG)
+
+    # 2c) Extra atrace categories (`pm`, `network`, `webview`)
+    extra_atrace_cfg = bytearray()
+    for ev in startup_trace_config.FTRACE_EVENTS:
+        extra_atrace_cfg += _f_bytes(1, ev)
+    for cat in (*startup_trace_config.ATRACE_CATEGORIES, "pm", "network", "webview"):
+        extra_atrace_cfg += _f_bytes(2, cat)
+    extra_atrace_cfg += _f_bytes(3, TEST_PKG)
+    ds_extra_at = (
+        _f_bytes(1, "linux.ftrace") + _f_varint(2, 0) + _f_bytes(100, bytes(extra_atrace_cfg))
+    )
+    pb_extra_at = (
+        _f_bytes(1, buf0)
+        + _f_bytes(1, buf1)
+        + _f_bytes(2, _f_bytes(1, ds_extra_at))
+        + _f_bytes(2, _f_bytes(1, ds_proc_ok))
+        + _f_varint(3, 20000)
+    )
+    with pytest.raises(startup_trace_config.TraceConfigError, match="atrace_categories"):
+        startup_trace_config.verify_trace_config_pb_bytes(pb_extra_at, expected_package=TEST_PKG)
+
+    # 2d) Unknown DataSourceConfig field (field 108)
+    ok_ftrace_cfg = bytearray()
+    for ev in startup_trace_config.FTRACE_EVENTS:
+        ok_ftrace_cfg += _f_bytes(1, ev)
+    for cat in startup_trace_config.ATRACE_CATEGORIES:
+        ok_ftrace_cfg += _f_bytes(2, cat)
+    ok_ftrace_cfg += _f_bytes(3, TEST_PKG)
+    ds_unknown_sub = (
+        _f_bytes(1, "linux.ftrace")
+        + _f_varint(2, 0)
+        + _f_bytes(100, bytes(ok_ftrace_cfg))
+        + _f_bytes(108, b"smuggled")
+    )
+    pb_unknown_sub = (
+        _f_bytes(1, buf0)
+        + _f_bytes(1, buf1)
+        + _f_bytes(2, _f_bytes(1, ds_unknown_sub))
+        + _f_bytes(2, _f_bytes(1, ds_proc_ok))
+        + _f_varint(3, 20000)
+    )
+    with pytest.raises(startup_trace_config.TraceConfigError, match="Unknown|field"):
+        startup_trace_config.verify_trace_config_pb_bytes(pb_unknown_sub, expected_package=TEST_PKG)
+
+    # 3) Sonnet C3: default production mode in collect_and_verify_live_authority ALSO rejects
+    #    caller-supplied operator_window_json_path!
+    rc_op_prod, rec_op_prod = startup_trace_authority.collect_and_verify_live_authority(
+        issue_id=TEST_ISSUE_ID,
+        issue_key=TEST_ISSUE_KEY,
+        admission_root_id=root_id,
+        expected_admission_body_sha256=body_sha,
+        serial=TEST_SERIAL,
+        executor_agent_id=TEST_EXEC_AGENT_ID,
+        executor_run_id=TEST_RUN_ID,
+        window_id=TEST_WINDOW_ID,
+        lease_id=TEST_LEASE_ID,
+        required_operation="validate_export",
+        expected_runner_sha=TEST_RUNNER_SHA,
+        expected_apk_sha256=TEST_APK_SHA256,
+        expected_signer_sha256=TEST_SIGNER_SHA256,
+        expected_config_sha256=ctx["cfg_sha"],
+        operator_window_json_path=ctx["auth_path"],
+        multica_cli_path="",
+        device_lease_bin_path="",
+    )
+    assert rc_op_prod == 2
+    assert (
+        "SUPPLIED_OPERATOR_WINDOW_JSON_NOT_SELF_AUTHORIZING_IN_PRODUCTION" in rec_op_prod["errors"]
+    )
+    assert any(
+        "MISSING_PRODUCER_BLOCKED:authenticated_operator_window_exporter" in e
+        for e in rec_op_prod["errors"]
+    )

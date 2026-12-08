@@ -454,6 +454,7 @@ def _cmd_collect_live_authority(args: argparse.Namespace) -> int:
         expected_apk_sha256=args.expected_apk_sha256,
         expected_signer_sha256=args.expected_signer_sha256,
         expected_config_sha256=args.expected_config_sha256,
+        mode=args.mode,
         operator_window_json_path=(
             Path(args.operator_window_json) if args.operator_window_json else None
         ),
@@ -622,7 +623,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p_val.add_argument(
         "--operator-window-json",
-        help="Authenticated live operator-window readback JSON (missing -> BLOCKED)",
+        help="Offline synthetic operator-window fixture (fixture-self-test only; rejected in production)",
     )
     p_val.add_argument(
         "--admission-json",
@@ -677,6 +678,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "collect-live-authority",
         help="Fetch live Sol che11395.device_admission.v1 root, active runs, and lease status (<=5s)",
     )
+    p_auth.add_argument("--mode", choices=("production", "fixture-self-test"), default="production")
     p_auth.add_argument("--issue-id", required=True)
     p_auth.add_argument("--issue-key", required=True)
     p_auth.add_argument("--admission-root-id", required=True)
@@ -691,7 +693,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_auth.add_argument("--expected-apk-sha256", required=True)
     p_auth.add_argument("--expected-signer-sha256", required=True)
     p_auth.add_argument("--expected-config-sha256")
-    p_auth.add_argument("--operator-window-json")
+    p_auth.add_argument(
+        "--operator-window-json",
+        help="Offline synthetic operator-window fixture (fixture-self-test only; rejected in production)",
+    )
     p_auth.add_argument("--admission-json")
     p_auth.set_defaults(func=_cmd_collect_live_authority)
 

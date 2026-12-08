@@ -1445,6 +1445,12 @@ def validate_trace_export_bundle(
             errors.append("MISSING_LEASE_ID_FOR_LIVE_AUTHORITY_COLLECTION")
         else:
             resolved_lease_id = effective_lease_id
+            if mode == "production" and operator_window_json_path is not None:
+                errors.append("SUPPLIED_OPERATOR_WINDOW_JSON_NOT_SELF_AUTHORIZING_IN_PRODUCTION")
+                errors.append(
+                    "MISSING_PRODUCER_BLOCKED:authenticated_operator_window_exporter:"
+                    "no_independently_verified_exporter_exists"
+                )
             _, live_authority_receipt = collect_and_verify_live_authority(
                 issue_id=issue_id.strip(),
                 issue_key=issue_key.strip(),
@@ -1460,7 +1466,9 @@ def validate_trace_export_bundle(
                 expected_apk_sha256=expected_apk_sha256.strip(),
                 expected_signer_sha256=expected_signer_sha256.strip(),
                 expected_config_sha256=actual_cfg_sha or expected_config_sha256,
-                operator_window_json_path=operator_window_json_path,
+                operator_window_json_path=(
+                    None if mode == "production" else operator_window_json_path
+                ),
                 out_receipt_path=admission_receipt_out_path,
                 capture_start_epoch=capture_start_epoch,
                 capture_end_epoch=capture_end_epoch,
@@ -1468,6 +1476,7 @@ def validate_trace_export_bundle(
                 device_lease_bin_path=authority_device_lease_bin_path,
                 runner_fn=authority_runner_fn,
                 clock_fn=authority_clock_fn,
+                mode=mode,
             )
             errors.extend(live_authority_receipt.get("errors", []))
             if mode == "production":
@@ -1479,6 +1488,7 @@ def validate_trace_export_bundle(
                         expected_lease_id=effective_lease_id,
                         expected_executor_run_id=executor_run_id.strip(),
                         post_export_authority_receipt=live_authority_receipt,
+                        mode="production",
                     )
                 )
     elif auth_obj is not None and mode == "fixture-self-test":

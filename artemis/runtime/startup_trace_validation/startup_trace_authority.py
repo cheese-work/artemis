@@ -68,6 +68,11 @@ REQUIRED_RUNNER_AUTHORITY_STAGES: tuple[str, ...] = (
     "device_cleanup",
 )
 
+# Empty until an independently reviewed `cheese-work/artemis` runner revision implements
+# per-operation `che11395.device_admission.v1` hooks; prevents caller-fabricated
+# `structured_authority_checks` from clearing the missing-producer block in production.
+VERIFIED_RUNNER_AUTHORITY_HOOK_SHAS: frozenset[str] = frozenset()
+
 CliRunnerFn = Callable[[list[str]], subprocess.CompletedProcess[str]]
 ClockPairFn = Callable[[], tuple[float, int]]
 
@@ -477,9 +482,12 @@ def collect_and_verify_live_authority(
     device_lease_bin_path: str | None = None,
     runner_fn: CliRunnerFn | None = None,
     clock_fn: ClockPairFn | None = None,
+    mode: str = "production",
 ) -> tuple[int, dict[str, Any]]:
     """Fetch live Sol admission root, active runs, and broker status within <= 5s and validate."""
     errors: list[str] = []
+    if mode not in ("production", "fixture-self-test"):
+        errors.append(f"INVALID_VALIDATION_MODE:{mode!r}")
     clock = clock_fn or _default_clock_pair
     runner = runner_fn or _default_cli_runner
 
@@ -669,6 +677,8 @@ def collect_and_verify_live_authority(
             errors.append("SOURCE_OBSERVATION_IN_FUTURE:multica_active_runs")
         elif t_end_utc - runs_observed_epoch > AUTHORITY_MAX_FRESHNESS_SECONDS:
             errors.append("SOURCE_OBSERVATION_STALE_GT_5S:multica_active_runs")
+    elif runs_raw is not None:
+        errors.append("MULTICA_ACTIVE_RUNS_MISSING_OBSERVED_AT_TIMESTAMP")
 
     # Validate active executor run
     matched_workspace_id: str | None = None
@@ -710,8 +720,12 @@ def collect_and_verify_live_authority(
         st_at = lease_raw.get("started_at")
         if type(exp_at) not in (int, float) or float(exp_at) <= t_end_utc:
             errors.append("LEASE_EXPIRED_AT_POINT_OF_USE")
+        elif capture_end_epoch is not None and float(exp_at) < capture_end_epoch:
+            errors.append("LEASE_EXPIRED_BEFORE_CAPTURE_END")
         if type(st_at) not in (int, float) or float(st_at) > t_end_utc:
             errors.append("LEASE_STARTED_IN_FUTURE")
+        elif capture_start_epoch is not None and float(st_at) > capture_start_epoch:
+            errors.append("LEASE_STARTED_AFTER_CAPTURE_START")
         binding = lease_raw.get("binding")
         if (
             not isinstance(binding, dict)
@@ -815,21 +829,31 @@ def collect_and_verify_live_authority(
             )
         )
 
-    op_errs, op_window_sha = _validate_operator_window_readback_file(
-        operator_window_json_path,
-        admission_record=admission_record,
-        point_of_use_utc_epoch=t_end_utc,
-        expected_issue_id=issue_id.strip(),
-        expected_serial=serial.strip(),
-        expected_window_id=window_id.strip(),
-        expected_lease_id=lease_id.strip(),
-    )
-    errors.extend(op_errs)
+    op_window_sha: str | None = None
+    if mode == "production":
+        errors.append(
+            "MISSING_PRODUCER_BLOCKED:authenticated_operator_window_exporter:"
+            "neither_device_lease_3db7d90b_nor_artemis_bed40ba4_exports_live_operator_window_state"
+        )
+        if operator_window_json_path is not None:
+            errors.append("SUPPLIED_OPERATOR_WINDOW_JSON_NOT_SELF_AUTHORIZING_IN_PRODUCTION")
+    else:
+        op_errs, op_window_sha = _validate_operator_window_readback_file(
+            operator_window_json_path,
+            admission_record=admission_record,
+            point_of_use_utc_epoch=t_end_utc,
+            expected_issue_id=issue_id.strip(),
+            expected_serial=serial.strip(),
+            expected_window_id=window_id.strip(),
+            expected_lease_id=lease_id.strip(),
+        )
+        errors.extend(op_errs)
 
     is_valid = len(errors) == 0
     receipt: dict[str, Any] = {
         "schema_version": LIVE_AUTHORITY_RECEIPT_SCHEMA_V1,
         "verdict": "VALID" if is_valid else "BLOCKED",
+        "validation_mode": mode,
         "traceable_receipt_only_not_self_authorizing": True,
         "broker_grants_limitation_noted": True,
         "broker_grants_limitation": (
@@ -881,25 +905,64 @@ def verify_runner_per_operation_authority_checks(
     expected_lease_id: str,
     expected_executor_run_id: str,
     post_export_authority_receipt: dict[str, Any],
+    mode: str = "production",
 ) -> list[str]:
     """Verify runner per-operation structured authority hook checks + post-export re-fetch.
 
     Because `cheese-work/artemis` (`bed40ba4` and PR #363 `f2a150e6`) currently only calls
     `DeviceExecutionLock.validate_handoff()` without re-fetching `che11395.device_admission.v1`
-    before each device operation, manifests lacking `structured_authority_checks` fail closed as
-    `MISSING_PRODUCER_BLOCKED:runner_per_operation_structured_authority_hook`.
-    Also detects mid-run revocation between pre-operation checks and post-export live re-fetch.
+    before each device operation, `VERIFIED_RUNNER_AUTHORITY_HOOK_SHAS` is empty. In default
+    `mode == "production"`, production stays unconditionally `BLOCKED` and any caller-supplied
+    `structured_authority_checks` on an unverified runner SHA are rejected as
+    `UNTRUSTED_OR_FABRICATED_RUNNER_AUTHORITY_HOOK_ENTRIES`.
     """
     errors: list[str] = []
+    if mode not in ("production", "fixture-self-test"):
+        return [f"INVALID_VALIDATION_MODE:{mode!r}"]
     if not isinstance(export_manifest, dict):
         return ["MISSING_PRODUCER_BLOCKED:perfetto_startup_trace_manifest"]
 
+    pins = export_manifest.get("pins")
+    runner_sha = (
+        pins.get("runner_sha", "").strip().lower()
+        if isinstance(pins, dict) and isinstance(pins.get("runner_sha"), str)
+        else ""
+    )
+    runner_is_verified_hook_producer = runner_sha in VERIFIED_RUNNER_AUTHORITY_HOOK_SHAS
+
     checks = export_manifest.get("structured_authority_checks")
-    if not isinstance(checks, list) or len(checks) == 0:
-        return [
+    if mode == "production" and not runner_is_verified_hook_producer:
+        errors.append(
             "MISSING_PRODUCER_BLOCKED:runner_per_operation_structured_authority_hook:"
-            "artemis_perfetto_startup_lacks_per_operation_che11395_device_admission_v1_checks"
-        ]
+            "no_independently_verified_runner_producer_exists"
+        )
+        if checks is not None:
+            errors.append(
+                "UNTRUSTED_OR_FABRICATED_RUNNER_AUTHORITY_HOOK_ENTRIES:"
+                "unverified_runner_producer_cannot_self_attest_per_op_checks"
+            )
+
+    if not isinstance(checks, list) or len(checks) == 0:
+        if not errors:
+            errors.append(
+                "MISSING_PRODUCER_BLOCKED:runner_per_operation_structured_authority_hook:"
+                "artemis_perfetto_startup_lacks_per_operation_che11395_device_admission_v1_checks"
+            )
+        return errors
+
+    lifecycle = export_manifest.get("lifecycle")
+    cap_start_ep: float | None = None
+    cap_export_ep: float | None = None
+    if isinstance(lifecycle, dict):
+        try:
+            cap_start_ep = _parse_utc_rfc3339(
+                lifecycle.get("capture_started_at_utc"), field_name="capture_started_at_utc"
+            )
+            cap_export_ep = _parse_utc_rfc3339(
+                lifecycle.get("exported_at_utc"), field_name="exported_at_utc"
+            )
+        except AdmissionAuthorityError as exc:
+            errors.append(str(exc))
 
     observed_stages: list[str] = []
     prev_ep: float | None = None
@@ -950,6 +1013,18 @@ def verify_runner_per_operation_authority_checks(
             if prev_ep is not None and c_ep < prev_ep:
                 errors.append("RUNNER_AUTHORITY_HOOK_NON_MONOTONIC_TIMESTAMPS")
             prev_ep = c_ep
+            if (
+                cap_start_ep is not None
+                and cap_export_ep is not None
+                and not (
+                    cap_start_ep - AUTHORITY_MAX_FRESHNESS_SECONDS
+                    <= c_ep
+                    <= cap_export_ep + AUTHORITY_MAX_FRESHNESS_SECONDS
+                )
+            ):
+                errors.append(
+                    f"RUNNER_AUTHORITY_HOOK_TIMESTAMP_OUTSIDE_CAPTURE_BOUNDS:stage_{stage}"
+                )
         except AdmissionAuthorityError as exc:
             errors.append(str(exc))
 

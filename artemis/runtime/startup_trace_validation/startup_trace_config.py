@@ -210,6 +210,10 @@ def verify_trace_config_pb_bytes(
                     size_kb = bf_val
                 elif bf_no == 4 and bf_wt == 0 and isinstance(bf_val, int):
                     fill_policy = bf_val
+                else:
+                    raise TraceConfigError(
+                        f"Unknown or forbidden BufferConfig field {bf_no} (wire_type={bf_wt})."
+                    )
             if fill_policy != FILL_POLICY_DISCARD:
                 raise TraceConfigError(
                     f"Buffer fill_policy must be DISCARD ({FILL_POLICY_DISCARD}), got {fill_policy}."
@@ -218,19 +222,29 @@ def verify_trace_config_pb_bytes(
                 raise TraceConfigError(f"Buffer size_kb out of allowed range: {size_kb}.")
             buffers.append({"size_kb": size_kb, "fill_policy": fill_policy})
         elif field_no == 2 and wire_type == 2 and isinstance(val, bytes):
+            ds_cfg_seen = False
             for dsf_no, dsf_wt, dsf_val in _iter_pb_fields(val):
-                if dsf_no != 1 or dsf_wt != 2 or not isinstance(dsf_val, bytes):
-                    continue
+                if dsf_no != 1 or dsf_wt != 2 or not isinstance(dsf_val, bytes) or ds_cfg_seen:
+                    raise TraceConfigError(
+                        f"Unknown or duplicate DataSource field {dsf_no} (wire_type={dsf_wt})."
+                    )
+                ds_cfg_seen = True
                 ds_name = ""
+                target_buffer: int | None = None
+                saw_ftrace_sub = False
+                saw_proc_sub = False
                 for cfg_no, cfg_wt, cfg_val in _iter_pb_fields(dsf_val):
                     if cfg_no == 1 and cfg_wt == 2 and isinstance(cfg_val, bytes):
                         try:
                             ds_name = cfg_val.decode("utf-8")
                         except UnicodeDecodeError as exc:
                             raise TraceConfigError("Non-UTF8 data_source name in .pb.") from exc
+                    elif cfg_no == 2 and cfg_wt == 0 and isinstance(cfg_val, int):
+                        target_buffer = cfg_val
                     elif cfg_no == 100 and cfg_wt == 2 and isinstance(cfg_val, bytes):
+                        saw_ftrace_sub = True
                         for ft_no, ft_wt, ft_val in _iter_pb_fields(cfg_val):
-                            if ft_wt == 2 and isinstance(ft_val, bytes):
+                            if ft_wt == 2 and isinstance(ft_val, bytes) and ft_no in (1, 2, 3):
                                 txt = ft_val.decode("utf-8", errors="strict")
                                 if ft_no == 1:
                                     ftrace_events.append(txt)
@@ -238,25 +252,30 @@ def verify_trace_config_pb_bytes(
                                     atrace_categories.append(txt)
                                 elif ft_no == 3:
                                     atrace_apps.append(txt)
+                            else:
+                                raise TraceConfigError(
+                                    f"Unknown or forbidden FtraceConfig field {ft_no} (wire_type={ft_wt})."
+                                )
                     elif cfg_no == 103 and cfg_wt == 2 and isinstance(cfg_val, bytes):
+                        saw_proc_sub = True
                         for ps_no, ps_wt, ps_val in _iter_pb_fields(cfg_val):
-                            if (
-                                ps_no == 2
-                                and ps_wt == 0
-                                and isinstance(ps_val, int)
-                                and ps_val != 0
-                            ):
-                                scan_all_processes = True
-                            elif (
-                                ps_no == 3
-                                and ps_wt == 0
-                                and isinstance(ps_val, int)
-                                and ps_val != 0
-                            ):
-                                record_thread_names = True
+                            if ps_no == 2 and ps_wt == 0 and isinstance(ps_val, int):
+                                if ps_val != 0:
+                                    scan_all_processes = True
+                            elif ps_no == 3 and ps_wt == 0 and isinstance(ps_val, int):
+                                if ps_val != 0:
+                                    record_thread_names = True
+                            else:
+                                raise TraceConfigError(
+                                    f"Unknown or forbidden ProcessStatsConfig field {ps_no} (wire_type={ps_wt})."
+                                )
                     elif cfg_no == 107:
                         raise TraceConfigError(
                             "Privacy violation: unadmitted android.log (android_log_config) present in TraceConfig."
+                        )
+                    else:
+                        raise TraceConfigError(
+                            f"Unknown or forbidden DataSourceConfig field {cfg_no} (wire_type={cfg_wt})."
                         )
                 if ds_name == "android.log":
                     raise TraceConfigError(
@@ -266,19 +285,45 @@ def verify_trace_config_pb_bytes(
                     raise TraceConfigError(
                         f"Unadmitted data source {ds_name!r} present in TraceConfig."
                     )
+                if ds_name == "linux.ftrace" and (
+                    target_buffer != 0 or not saw_ftrace_sub or saw_proc_sub
+                ):
+                    raise TraceConfigError(
+                        "linux.ftrace must target buffer 0 with ftrace_config only."
+                    )
+                if ds_name == "linux.process_stats" and (
+                    target_buffer != 1 or not saw_proc_sub or saw_ftrace_sub
+                ):
+                    raise TraceConfigError(
+                        "linux.process_stats must target buffer 1 with process_stats_config only."
+                    )
                 data_sources.append(ds_name)
+            if not ds_cfg_seen:
+                raise TraceConfigError("Empty DataSource entry in TraceConfig.")
         elif field_no == 3 and wire_type == 0 and isinstance(val, int):
             duration_ms = val
+        else:
+            raise TraceConfigError(
+                f"Unknown or forbidden TraceConfig top-level field {field_no} (wire_type={wire_type})."
+            )
 
     if scan_all_processes:
         raise TraceConfigError(
             "Privacy violation: scan_all_processes_on_start is forbidden in default TraceConfig."
         )
-    if len(buffers) < 2:
-        raise TraceConfigError("TraceConfig must define at least 2 DISCARD buffers.")
+    if len(buffers) != 2:
+        raise TraceConfigError("TraceConfig must define exactly 2 DISCARD buffers.")
     if data_sources != ["linux.ftrace", "linux.process_stats"]:
         raise TraceConfigError(
             f"TraceConfig data_sources must be ['linux.ftrace', 'linux.process_stats'], got {data_sources!r}."
+        )
+    if tuple(ftrace_events) != FTRACE_EVENTS:
+        raise TraceConfigError(
+            f"TraceConfig ftrace_events must equal {list(FTRACE_EVENTS)!r}, got {ftrace_events!r}."
+        )
+    if tuple(atrace_categories) != ATRACE_CATEGORIES:
+        raise TraceConfigError(
+            f"TraceConfig atrace_categories must equal {list(ATRACE_CATEGORIES)!r}, got {atrace_categories!r}."
         )
     if atrace_apps != [clean_pkg]:
         raise TraceConfigError(
