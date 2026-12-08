@@ -32,9 +32,15 @@ from artemis.config.attempt_lifecycle_hooks import (
     reconcile_and_store_verdict,
 )
 from artemis.interfaces.cli.assertion_exit import (
+    EXIT_INCONCLUSIVE,
     merge_timing_test_summary,
     native_assertion_exit_code,
     require_native_scope,
+)
+from artemis.runtime.device_setup_evidence import (
+    SetupEvidenceAuthorizationError,
+    SetupEvidenceConfigError,
+    validate_run_lease_handoff,
 )
 from artemis.runtime.lifecycle import finish_trace
 from artemis.utils.startup_progress import publish_startup_progress
@@ -83,6 +89,7 @@ async def execute_task(
     run_id: str | None = None,
     assertion_exit: bool = False,
     timing_report: str | None = None,
+    require_lease_handoff: bool = False,
     _chat_turn: bool = False,
 ) -> None:
     """Executes a single mobile automation task end-to-end.
@@ -114,6 +121,16 @@ async def execute_task(
             ``locked_app_package``; chat sessions are unsupported.
     """
     chat_identity = os.getenv("ARTEMIS_CHAT_SESSION_ID")
+    if require_lease_handoff:
+        if not device_serial or not str(device_serial).strip():
+            raise SetupEvidenceConfigError(
+                "require_lease_handoff mandates an explicit device_serial."
+            )
+        validate_run_lease_handoff(
+            serial=device_serial,
+            require_lease_handoff=True,
+            check_broker_status=True,
+        )
     if timing_report and not assertion_exit:
         raise ValueError("timing-report requires --assertion-exit")
     if timing_report and not (isinstance(run_id, str) and run_id.strip()):
@@ -522,6 +539,17 @@ def run_command(
             ),
         ),
     ] = None,
+    require_lease_handoff: Annotated[
+        bool,
+        typer.Option(
+            "--require-lease-handoff",
+            help=(
+                "Fail closed before any device discovery, daemon dispatch, or UI execution "
+                "unless ARTEMIS_DEVICE_LEASE_HANDOFF is present and bound to this live run "
+                "and explicit --device-serial."
+            ),
+        ),
+    ] = False,
 ) -> None:
     """Run an autonomous UI automation task on the connected Android device."""
     ensure_video_recording_available(with_video_recording_tools)
@@ -544,6 +572,26 @@ def run_command(
             require_native_scope(profile, device_serial, locked_app_package)
         except ValueError as exc:
             raise typer.BadParameter(str(exc)) from exc
+    if require_lease_handoff:
+        if not is_standalone or is_worker:
+            raise typer.BadParameter(
+                "--require-lease-handoff requires --standalone, not daemon dispatch or a daemon worker"
+            )
+        if not device_serial or not str(device_serial).strip():
+            raise typer.BadParameter("--require-lease-handoff requires --device-serial")
+        try:
+            validate_run_lease_handoff(
+                serial=device_serial,
+                require_lease_handoff=True,
+                check_broker_status=True,
+            )
+        except SetupEvidenceConfigError as exc:
+            raise typer.BadParameter(str(exc)) from exc
+        except SetupEvidenceAuthorizationError as exc:
+            console.print(f"[bold red]Lease authorization error:[/bold red] {exc}")
+            if assertion_exit:
+                console.print(f"ARTEMIS_ASSERTION_EXIT={EXIT_INCONCLUSIVE}")
+            raise SystemExit(EXIT_INCONCLUSIVE) from exc
 
     # All platforms route through unified Artemis Daemon unless specifically configured as standalone
     if not is_worker and not is_standalone:
@@ -631,15 +679,16 @@ def run_command(
                 f"[yellow]Daemon routing notice: {exc}. Falling back to local execution...[/yellow]"
             )
 
-    adb_client = None
-    try:
-        if EndpointTransport.adb_binary():
-            adb_client = EndpointTransport.shared(None).client()
-    except Exception as exc:
-        # Optional cosmetic device-status display; run continues without it.
-        logger.debug(f"Could not create ADB client for device status display: {exc}")
+    if not require_lease_handoff and not os.environ.get("ARTEMIS_DEVICE_LEASE_HANDOFF"):
+        adb_client = None
+        try:
+            if EndpointTransport.adb_binary():
+                adb_client = EndpointTransport.shared(None).client()
+        except Exception as exc:
+            # Optional cosmetic device-status display; run continues without it.
+            logger.debug(f"Could not create ADB client for device status display: {exc}")
 
-    display_device_status(console, adb_client=adb_client)
+        display_device_status(console, adb_client=adb_client)
 
     cancelled = False
     original_sigterm = None
@@ -679,6 +728,7 @@ def run_command(
                 run_id=run_id,
                 assertion_exit=assertion_exit,
                 timing_report=timing_report,
+                require_lease_handoff=require_lease_handoff,
             )
         )
     except (KeyboardInterrupt, asyncio.CancelledError):
@@ -686,6 +736,13 @@ def run_command(
         # this worker to stop through a cancel marker and the Agent cancelled
         # its own task so the recording and trace could be finalized.
         cancelled = True
+    except SetupEvidenceConfigError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    except SetupEvidenceAuthorizationError as exc:
+        console.print(f"[bold red]Lease authorization error:[/bold red] {exc}")
+        if assertion_exit:
+            console.print(f"ARTEMIS_ASSERTION_EXIT={EXIT_INCONCLUSIVE}")
+        raise SystemExit(EXIT_INCONCLUSIVE) from exc
     except Exception as e:
         err_msg = str(e)
         if "API_KEY" in err_msg or "requires" in err_msg:
