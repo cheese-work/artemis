@@ -595,6 +595,25 @@ def evaluate(
                         boundary_hosts.update(left["hosts"])
                         boundary_hosts.update(right["hosts"])
                 in_range_hosts.update(boundary_hosts)
+                # A same-stage lifetime can overlap a boundary-crossing host
+                # without intersecting the Running-to-Complete window itself.
+                # It is still observed handover evidence and must be declared.
+                for left_index, left in enumerate(interval_records):
+                    left_host, left_start, left_end, left_start_stage, left_end_stage = left
+                    left_crosses_boundary = (
+                        stage_order[left_end_stage] > stage_order[left_start_stage]
+                    )
+                    for right in interval_records[left_index + 1 :]:
+                        right_host, right_start, right_end, right_start_stage, right_end_stage = right
+                        right_crosses_boundary = (
+                            stage_order[right_end_stage] > stage_order[right_start_stage]
+                        )
+                        if (
+                            left_host != right_host
+                            and (left_crosses_boundary or right_crosses_boundary)
+                            and min(left_end, right_end) > max(left_start, right_start)
+                        ):
+                            in_range_hosts.update((left_host, right_host))
                 if set(transition_hosts) != in_range_hosts:
                     raise InvalidEvidence(
                         "h2_transition_hosts_incomplete",

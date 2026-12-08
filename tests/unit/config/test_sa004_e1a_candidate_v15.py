@@ -1763,3 +1763,49 @@ def test_uncertainty_adjusted_overlap_equality_passes_and_overrun_is_explained()
                 assert diagnostic["measured_ms"] == 341, diagnostic
                 assert diagnostic["maximum_ms"] == 340, diagnostic
                 assert diagnostic["clock_uncertainty_ms"] == 10, diagnostic
+
+
+def test_h2_unrelated_ready_stage_overlap_is_excluded_from_timing():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        files = fixture(root)
+        observation = files[5]["observations"][POSITIVE[1]]
+        base = observation["host_events"][0]
+        rows = (
+            ("ready", "host-a", "attach", 0),
+            ("ready", "host-c", "attach", 0),
+            ("ready", "host-a", "detach", 20),
+            ("ready", "host-a", "release", 20),
+            ("ready", "host-c", "detach", 20),
+            ("ready", "host-c", "release", 20),
+            ("running", "host-b", "attach", 50),
+            ("complete", "host-b", "release", 200),
+            ("rerun", "host-b", "attach", 220),
+            ("rerun", "host-b", "release", 250),
+        )
+        events = []
+        for stage, host, action, at_ms in rows:
+            event = base.copy()
+            event.update(
+                host_id=host,
+                view_id=f"view-{host}",
+                stage=stage,
+                event=action,
+                monotonic_ms=at_ms,
+            )
+            events.append(event)
+        observation["host_events"] = events
+        observation["transition_hosts"] = ["host-a", "host-b", "host-c"]
+        observation["transition_window_ms"] = 30
+        observation["transition_overlap_ms"] = 0
+        observation["clock_samples"] = [
+            {"host_ms": 0, "device_ms": 0},
+            {"host_ms": 250, "device_ms": 250},
+        ]
+        observation["clock_uncertainty_ms"] = 0
+        files[5]["observations"]["E1A_CTL_H2_PARENT_TRANSITION"]["host_events"] = events
+        files[5]["hypothesis_results"][POSITIVE[1]] = "rejected"
+        files = rewrite(root, files)
+        result = invoke(root, files)
+        assert result.returncode == 0, result.stdout
+        assert json.loads(result.stdout)["hypothesis_results"][POSITIVE[1]] == "rejected"
