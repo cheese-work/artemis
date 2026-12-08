@@ -414,7 +414,8 @@ def evaluate(
                 previous_stage = -1
                 last_ms = -1
                 intervals: dict[str, list[tuple[int, int]]] = {}
-                opened: dict[str, int] = {}
+                interval_records: list[tuple[str, int, int, str, str]] = []
+                opened: dict[str, tuple[int, str]] = {}
                 for event in events:
                     if not isinstance(event, dict):
                         raise InvalidEvidence("h2_event_invalid")
@@ -463,7 +464,7 @@ def evaluate(
                         identity = (view_id, parent_id, owner)
                         last_identity[host_id] = identity
                         active[host_id] = identity
-                        opened[host_id] = at_ms
+                        opened[host_id] = (at_ms, stage)
                     elif action == "detach" and host_id not in active:
                         raise InvalidEvidence("h2_detach_without_attach")
                     elif action == "release" and host_id not in active:
@@ -477,7 +478,9 @@ def evaluate(
                     else:
                         if active.get(host_id) != (view_id, parent_id, owner):
                             raise InvalidEvidence("h2_lifecycle_identity_mismatch")
-                        intervals.setdefault(host_id, []).append((opened.pop(host_id), at_ms))
+                        opened_at, opened_stage = opened.pop(host_id)
+                        intervals.setdefault(host_id, []).append((opened_at, at_ms))
+                        interval_records.append((host_id, opened_at, at_ms, opened_stage, stage))
                         del active[host_id]
                         identity = (view_id, parent_id, owner)
                         if action == "detach":
@@ -561,6 +564,36 @@ def evaluate(
                     for host, spans in intervals.items()
                     if any(start <= handover_end and end >= handover_start for start, end in spans)
                 }
+                # Also include hosts at an adjacent-stage boundary gap. Stage
+                # dwell before/after the measured window is not included.
+                lifecycle_union: list[dict[str, object]] = []
+                for host, start, end, start_stage, end_stage in sorted(
+                    interval_records, key=lambda row: (row[1], row[2])
+                ):
+                    if lifecycle_union and start <= lifecycle_union[-1]["end"]:
+                        current = lifecycle_union[-1]
+                        current["hosts"].add(host)
+                        if end > current["end"]:
+                            current["end"] = end
+                            current["end_stage"] = end_stage
+                    else:
+                        lifecycle_union.append(
+                            {
+                                "start": start,
+                                "end": end,
+                                "start_stage": start_stage,
+                                "end_stage": end_stage,
+                                "hosts": {host},
+                            }
+                        )
+                boundary_gaps: list[int] = []
+                boundary_hosts: set[str] = set()
+                for left, right in zip(lifecycle_union, lifecycle_union[1:]):
+                    if stage_order[right["start_stage"]] == stage_order[left["end_stage"]] + 1:
+                        boundary_gaps.append(right["start"] - left["end"])
+                        boundary_hosts.update(left["hosts"])
+                        boundary_hosts.update(right["hosts"])
+                in_range_hosts.update(boundary_hosts)
                 if set(transition_hosts) != in_range_hosts:
                     raise InvalidEvidence(
                         "h2_transition_hosts_incomplete",
@@ -590,6 +623,7 @@ def evaluate(
                 handover_windows = [
                     start - previous_end for (_, previous_end), (start, _) in zip(union, union[1:])
                 ]
+                handover_windows.extend(boundary_gaps)
                 if not handover_windows:
                     handover_windows.append(0)
                 handover_window_ms = max(handover_windows, default=0)

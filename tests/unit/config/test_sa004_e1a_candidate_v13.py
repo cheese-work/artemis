@@ -117,7 +117,7 @@ def fixture(root):
                     {"host_ms": 1000, "device_ms": 1002},
                 ],
                 transition_hosts=["host-a", "host-b"],
-                transition_window_ms=0,
+                transition_window_ms=20,
                 transition_overlap_ms=50,
                 clock_uncertainty_ms=2,
             )
@@ -638,7 +638,7 @@ def test_negative_control_requires_purpose_bound_control_token():
         )
 
 
-def test_h2_handover_window_ignores_ready_and_rerun_dwell():
+def test_h2_complete_to_rerun_gap_is_not_ignored_as_stage_dwell():
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         files = fixture(root)
@@ -650,7 +650,7 @@ def test_h2_handover_window_ignores_ready_and_rerun_dwell():
         events[3]["monotonic_ms"] = 900_000
         events[4]["monotonic_ms"] = 2_000_000
         events[5]["monotonic_ms"] = 2_000_030
-        observation["transition_window_ms"] = 0
+        observation["transition_window_ms"] = 1_100_000
         observation["transition_overlap_ms"] = 100
         observation["clock_samples"] = [
             {"host_ms": e["monotonic_ms"] + 2, "device_ms": e["monotonic_ms"]} for e in events
@@ -659,7 +659,12 @@ def test_h2_handover_window_ignores_ready_and_rerun_dwell():
         files[5]["observations"]["E1A_CTL_H2_PARENT_TRANSITION"]["host_events"] = events
         files = rewrite(root, files)
         result = invoke(root, files)
-        assert result.returncode == 0, result.stdout
+        diagnostic = json.loads(result.stdout)
+        assert result.returncode == 2, diagnostic
+        assert diagnostic["reason"] == "h2_transition_window_overrun", diagnostic
+        assert diagnostic["measured_ms"] == 1_100_000, diagnostic
+        assert diagnostic["maximum_ms"] == 350
+        assert diagnostic["clock_uncertainty_ms"] == 0
 
 
 def test_complete_h1_control_count_mismatch_is_failed_not_inconclusive():
@@ -913,7 +918,12 @@ def test_h2_endpoint_clock_samples_cover_realistic_stage_dwell():
         observation["transition_overlap_ms"] = 100
         files = rewrite(root, files)
         result = invoke(root, files)
-        assert result.returncode == 0, result.stdout
+        diagnostic = json.loads(result.stdout)
+        assert result.returncode == 2, diagnostic
+        assert diagnostic["reason"] == "h2_transition_window_overrun", diagnostic
+        assert diagnostic["measured_ms"] == 30_000, diagnostic
+        assert diagnostic["maximum_ms"] == 350
+        assert diagnostic["clock_uncertainty_ms"] == 0
 
 
 def test_boolean_and_float_h2_overlap_are_rejected_by_type():
@@ -971,7 +981,7 @@ def test_h2_contiguous_pair_overlap_survives_unrelated_boundaries():
             ],
             clock_uncertainty_ms=0,
             transition_hosts=["host-a", "host-b"],
-            transition_window_ms=0,
+            transition_window_ms=18,
             transition_overlap_ms=300,
         )
         files[5]["observations"]["E1A_CTL_H2_PARENT_TRANSITION"]["host_events"] = events
@@ -979,7 +989,7 @@ def test_h2_contiguous_pair_overlap_survives_unrelated_boundaries():
         result = invoke(root, files)
         diagnostic = json.loads(result.stdout)
         assert result.returncode == 2, diagnostic
-        assert diagnostic["reason"] == "h2_transition_overlap_overrun"
+        assert diagnostic["reason"] == "h2_transition_overlap_overrun", diagnostic
         assert diagnostic["measured_ms"] == 600
 
 
@@ -1147,13 +1157,15 @@ def test_h2_ready_to_running_boundary_gap_is_measured():
             ("rerun", "host-b", "release", 5300),
         ):
             event = base.copy()
-            event.update(stage=stage, host_id=host, view_id=f"view-{host}", event=action, monotonic_ms=at_ms)
+            event.update(
+                stage=stage, host_id=host, view_id=f"view-{host}", event=action, monotonic_ms=at_ms
+            )
             events.append(event)
         observation.update(
             host_events=events,
             clock_samples=[{"host_ms": 0, "device_ms": 0}, {"host_ms": 5300, "device_ms": 5300}],
             clock_uncertainty_ms=0,
-            transition_hosts=["host-b"],
+            transition_hosts=["host-a", "host-b"],
             transition_window_ms=0,
             transition_overlap_ms=0,
         )
@@ -1188,13 +1200,15 @@ def test_h2_complete_to_rerun_boundary_gap_is_measured():
             ("rerun", "host-c", "release", 5101),
         ):
             event = base.copy()
-            event.update(stage=stage, host_id=host, view_id=f"view-{host}", event=action, monotonic_ms=at_ms)
+            event.update(
+                stage=stage, host_id=host, view_id=f"view-{host}", event=action, monotonic_ms=at_ms
+            )
             events.append(event)
         observation.update(
             host_events=events,
             clock_samples=[{"host_ms": 0, "device_ms": 0}, {"host_ms": 5101, "device_ms": 5101}],
             clock_uncertainty_ms=0,
-            transition_hosts=["host-a", "host-b"],
+            transition_hosts=["host-a", "host-b", "host-c"],
             transition_window_ms=10,
             transition_overlap_ms=0,
         )
@@ -1205,9 +1219,52 @@ def test_h2_complete_to_rerun_boundary_gap_is_measured():
         diagnostic = json.loads(result.stdout)
         assert result.returncode == 2, diagnostic
         assert diagnostic["reason"] == "h2_transition_window_overrun", diagnostic
-        assert diagnostic["measured_ms"] == 4899, diagnostic
+        assert diagnostic["measured_ms"] == 4900, diagnostic
         assert diagnostic["maximum_ms"] == 350
         assert diagnostic["clock_uncertainty_ms"] == 0
+
+
+def test_h2_excludes_unrelated_ready_stage_gap():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        files = fixture(root)
+        observation = files[5]["observations"][POSITIVE[1]]
+        base = observation["host_events"][0]
+        events = []
+        for stage, host, action, at_ms in (
+            ("ready", "host-a", "attach", 0),
+            ("ready", "host-a", "detach", 100),
+            ("ready", "host-a", "release", 101),
+            ("ready", "host-x", "attach", 900),
+            ("ready", "host-x", "detach", 1000),
+            ("ready", "host-x", "release", 1001),
+            ("running", "host-b", "attach", 1100),
+            ("complete", "host-b", "detach", 1200),
+            ("complete", "host-b", "release", 1201),
+            ("rerun", "host-b", "attach", 1300),
+            ("rerun", "host-b", "detach", 1400),
+            ("rerun", "host-b", "release", 1401),
+        ):
+            event = base.copy()
+            event.update(
+                stage=stage, host_id=host, view_id=f"view-{host}", event=action, monotonic_ms=at_ms
+            )
+            events.append(event)
+        observation.update(
+            host_events=events,
+            clock_samples=[{"host_ms": 0, "device_ms": 0}, {"host_ms": 1401, "device_ms": 1401}],
+            clock_uncertainty_ms=0,
+            transition_hosts=["host-b", "host-x"],
+            transition_window_ms=100,
+            transition_overlap_ms=0,
+        )
+        files[5]["observations"]["E1A_CTL_H2_PARENT_TRANSITION"]["host_events"] = events
+        files[5]["hypothesis_results"][POSITIVE[1]] = "rejected"
+        files = rewrite(root, files)
+        result = invoke(root, files)
+        diagnostic = json.loads(result.stdout)
+        assert result.returncode == 0, diagnostic
+        assert diagnostic["reason"] == "complete_measurement", diagnostic
 
 
 def test_h2_largest_adjacent_union_gap_is_retained_not_minimum():
@@ -1229,7 +1286,9 @@ def test_h2_largest_adjacent_union_gap_is_retained_not_minimum():
             ("rerun", "host-c", "release", 1650),
         ):
             event = base.copy()
-            event.update(stage=stage, host_id=host, view_id=f"view-{host}", event=action, monotonic_ms=at_ms)
+            event.update(
+                stage=stage, host_id=host, view_id=f"view-{host}", event=action, monotonic_ms=at_ms
+            )
             events.append(event)
         observation.update(
             host_events=events,
@@ -1266,7 +1325,7 @@ if __name__ == "__main__":
         test_native_incomplete_unknown_unchecked_and_counter_mismatch_fail_closed,
         test_negative_control_requires_purpose_bound_control_token,
         test_control_outcomes_are_recomputed_from_observations,
-        test_h2_handover_window_ignores_ready_and_rerun_dwell,
+        test_h2_complete_to_rerun_gap_is_not_ignored_as_stage_dwell,
         test_complete_h1_control_count_mismatch_is_failed_not_inconclusive,
         test_h3_positive_ledger_must_match_adverse_callback_measurement,
         test_bad_negative_control_fault_does_not_qualify,
@@ -1290,6 +1349,7 @@ if __name__ == "__main__":
         test_complete_ctl_h2_expectation_contradiction_is_exit_one,
         test_h2_ready_to_running_boundary_gap_is_measured,
         test_h2_complete_to_rerun_boundary_gap_is_measured,
+        test_h2_excludes_unrelated_ready_stage_gap,
         test_h2_largest_adjacent_union_gap_is_retained_not_minimum,
     ):
         check()

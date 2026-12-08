@@ -26,7 +26,7 @@
     },
     "testcase_source": {
       "path": "qualification/journeys/sa004_e1a_ads_slot_lifetime.v13.md",
-      "digest_sha256": "fa92eab45bf2c9e40d5f0c38cc63f440ba3cc1fa60abe75439135525c20ef021"
+      "digest_sha256": "494794d612341bb0b4e85637e26b71e902b0ffe2bfc783ee500183a5a2be14bb"
     },
     "checker_adapter": {
       "path": "qualification/tools/e1a_ledger_exit_v13.py",
@@ -48,12 +48,12 @@
       },
       "evidence_identity": "adapter checks caller-supplied identities, confined files, digests, observation schemas and native row citations; Sol independently authenticates command/session and trace-source provenance",
       "trace_resolution": "artemis.runtime.trace_store.get_existing_trace_dir(session_id); Sol independently verifies and records resolved source trace provenance, original digest and command/session binding",
-      "digest_sha256": "065ca11a28635c1737164fc00c25f7a136fa1453287a57a3ed96144793d83ecb",
+      "digest_sha256": "eae38f0207cd6444b7218b269510e646253e2eee83656a5f175bec54b5651b5e",
       "schema": "e1a-observation-v13"
     },
     "regression_test": {
       "path": "tests/unit/config/test_sa004_e1a_candidate_v13.py",
-      "digest_sha256": "e62b6f08a97b1f3cb9cf4fd1802d8c9957e23e4fa5deefee109d3b375971a557"
+      "digest_sha256": "1f869d9c825cf391abdfcd70f790cf203c072d600bb13cc5931b8e0dc0198c0c"
     }
   },
   "execution_boundary": {
@@ -151,7 +151,7 @@
     },
     "observation_schema": {
       "H1": "settled listener counts and bind/create/attach/detach/release counters at updates 0/10/100/1000; fixed route/ad/view/observer identity; bind/create/attach nonzero at each checkpoint; detach and release each no greater than attach; support if any listener count rises, reject if flat",
-      "H2": "ordered ready/running/complete/rerun events; same identity within each attach-to-close lifecycle; valid detach-then-release; detached host must release before reattach; merge touching occupancy intervals; measure every in-range host; gap starts at detach or direct release, overlap ends at the same close; paired endpoint-bracketing clock samples; uncertainty-adjusted gap and pairwise-overlap bounds are each 350 ms",
+      "H2": "ordered ready/running/complete/rerun events; same identity within each attach-to-close lifecycle; valid detach-then-release; detached host must release before reattach; merge touching occupancy intervals; transition_hosts covers lifetimes intersecting Running-to-Complete and hosts participating in adjacent-stage boundary gaps; measure union gaps inside Running-to-Complete and across Ready-to-Running, Running-to-Complete and Complete-to-rerun boundaries; exclude unrelated leading/trailing dwell; overlap is measured within Running-to-Complete; paired endpoint-bracketing clock samples; uncertainty-adjusted gap and pairwise-overlap bounds are each 350 ms",
       "H3": "closed filter tokens accepted/ignored, emission tokens emitted/none, visible-state tokens updated/unchanged; comparator SHA-256/signature matching externally supplied --expected-comparator-sha256",
       "H1_control": "exactly 10 unrelated updates in measurement mode; route/ad/view/observer identities equal H1, with lifecycle counters checked for monotonicity",
       "H2_control": "same captured ordered host/parent lifecycle evidence as H2; shared evidence check, not an independent capture; expected_parent_change is preregistered; pass only when complete ownership evidence matches that expectation; complete contradiction fails",
