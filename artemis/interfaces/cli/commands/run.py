@@ -566,52 +566,87 @@ def run_command(
                 "Optional path to a persisted cold_start_timing.json artifact to verify and "
                 "fold into native --assertion-exit evaluation. Requires --assertion-exit and --run-id."
             ),
+            rich_help_panel="Cold-Start Timing",
         ),
     ] = None,
     timing_component: Annotated[
         str | None,
-        typer.Option("--timing-component", help="Expected component in --timing-report."),
+        typer.Option(
+            "--timing-component",
+            help="Expected component in --timing-report.",
+            rich_help_panel="Cold-Start Timing",
+        ),
     ] = None,
     timing_endpoint: Annotated[
         str | None,
-        typer.Option("--timing-endpoint", help="Expected endpoint_identity in --timing-report."),
+        typer.Option(
+            "--timing-endpoint",
+            help="Expected endpoint_identity in --timing-report.",
+            rich_help_panel="Cold-Start Timing",
+        ),
     ] = None,
     timing_runner_sha: Annotated[
         str | None,
-        typer.Option("--timing-runner-sha", help="Expected pins.runner_sha in --timing-report."),
+        typer.Option(
+            "--timing-runner-sha",
+            help="Expected pins.runner_sha in --timing-report.",
+            rich_help_panel="Cold-Start Timing",
+        ),
     ] = None,
     timing_case_pin: Annotated[
         str | None,
-        typer.Option("--timing-case-pin", help="Expected pins.case_pin in --timing-report."),
+        typer.Option(
+            "--timing-case-pin",
+            help="Expected pins.case_pin in --timing-report.",
+            rich_help_panel="Cold-Start Timing",
+        ),
     ] = None,
     timing_app_pin: Annotated[
         str | None,
-        typer.Option("--timing-app-pin", help="Expected pins.app_pin in --timing-report."),
+        typer.Option(
+            "--timing-app-pin",
+            help="Expected pins.app_pin in --timing-report.",
+            rich_help_panel="Cold-Start Timing",
+        ),
     ] = None,
     timing_state_pin: Annotated[
         str | None,
-        typer.Option("--timing-state-pin", help="Expected pins.state_pin in --timing-report."),
+        typer.Option(
+            "--timing-state-pin",
+            help="Expected pins.state_pin in --timing-report.",
+            rich_help_panel="Cold-Start Timing",
+        ),
     ] = None,
     timing_sha256: Annotated[
         str | None,
-        typer.Option("--timing-sha256", help="Expected report_sha256 of --timing-report."),
+        typer.Option(
+            "--timing-sha256",
+            help="Expected report_sha256 of --timing-report.",
+            rich_help_panel="Cold-Start Timing",
+        ),
     ] = None,
     timing_runs: Annotated[
         int | None,
         typer.Option(
-            "--timing-runs", help="Expected parameters.requested_runs in --timing-report."
+            "--timing-runs",
+            help="Expected parameters.requested_runs in --timing-report.",
+            rich_help_panel="Cold-Start Timing",
         ),
     ] = None,
     timing_max_median_ms: Annotated[
         float | None,
         typer.Option(
-            "--timing-max-median-ms", help="Expected parameters.max_median_ms in --timing-report."
+            "--timing-max-median-ms",
+            help="Expected parameters.max_median_ms in --timing-report.",
+            rich_help_panel="Cold-Start Timing",
         ),
     ] = None,
     timing_max_p90_ms: Annotated[
         float | None,
         typer.Option(
-            "--timing-max-p90-ms", help="Expected parameters.max_p90_ms in --timing-report."
+            "--timing-max-p90-ms",
+            help="Expected parameters.max_p90_ms in --timing-report.",
+            rich_help_panel="Cold-Start Timing",
         ),
     ] = None,
     timing_baseline_report: Annotated[
@@ -619,6 +654,7 @@ def run_command(
         typer.Option(
             "--timing-baseline-report",
             help="Verified baseline cold_start_timing.json bound to --timing-report.",
+            rich_help_panel="Cold-Start Timing",
         ),
     ] = None,
     timing_baseline_sha256: Annotated[
@@ -626,6 +662,7 @@ def run_command(
         typer.Option(
             "--timing-baseline-sha256",
             help="Expected baseline_report_sha256 bound to --timing-report.",
+            rich_help_panel="Cold-Start Timing",
         ),
     ] = None,
     timing_baseline_app_pin: Annotated[
@@ -633,6 +670,7 @@ def run_command(
         typer.Option(
             "--timing-baseline-app-pin",
             help="Expected baseline_app_pin bound to --timing-report.",
+            rich_help_panel="Cold-Start Timing",
         ),
     ] = None,
     timing_max_median_ratio: Annotated[
@@ -640,6 +678,7 @@ def run_command(
         typer.Option(
             "--timing-max-median-ratio",
             help="Expected baseline-derived max_median_ratio bound to --timing-report.",
+            rich_help_panel="Cold-Start Timing",
         ),
     ] = None,
 ) -> None:
