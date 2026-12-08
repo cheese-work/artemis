@@ -36,6 +36,9 @@ import uuid
 sys.dont_write_bytecode = True
 
 try:
+    from artemis.runtime.startup_trace_validation.startup_trace_authority import (
+        collect_and_verify_live_authority,
+    )
     from artemis.runtime.startup_trace_validation.startup_trace_config import (
         DEFAULT_BUFFER0_KB,
         DEFAULT_BUFFER1_KB,
@@ -58,6 +61,9 @@ try:
         verify_trace_processor_binary,
     )
 except ModuleNotFoundError:
+    from startup_trace_authority import (
+        collect_and_verify_live_authority,
+    )
     from startup_trace_config import (
         DEFAULT_BUFFER0_KB,
         DEFAULT_BUFFER1_KB,
@@ -225,6 +231,13 @@ def _cmd_validate_export(args: argparse.Namespace) -> int:
         inventory_json_path=Path(args.inventory_json) if args.inventory_json else None,
         active_runs_json_path=Path(args.active_runs_json) if args.active_runs_json else None,
         authority_json_path=Path(args.authority_json) if args.authority_json else None,
+        admission_root_id=args.admission_root_id,
+        expected_admission_body_sha256=args.expected_admission_body_sha256,
+        lease_id=args.lease_id,
+        operator_window_json_path=(
+            Path(args.operator_window_json) if args.operator_window_json else None
+        ),
+        admission_receipt_out_path=(Path(args.admission_json) if args.admission_json else None),
         apk_identity_json_path=Path(args.apk_identity_json) if args.apk_identity_json else None,
         pre_diagnostics_json_path=(
             Path(args.pre_diagnostics_json) if args.pre_diagnostics_json else None
@@ -424,6 +437,32 @@ def _cmd_collect_host_snapshots(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_collect_live_authority(args: argparse.Namespace) -> int:
+    """Fetch live che11395.device_admission.v1 root, active runs, and lease status within <= 5s."""
+    rc, receipt = collect_and_verify_live_authority(
+        issue_id=args.issue_id,
+        issue_key=args.issue_key,
+        admission_root_id=args.admission_root_id,
+        expected_admission_body_sha256=args.expected_admission_body_sha256,
+        serial=args.serial,
+        executor_agent_id=args.executor_agent_id,
+        executor_run_id=args.executor_run_id,
+        window_id=args.window_id,
+        lease_id=args.lease_id,
+        required_operation=args.required_operation,
+        expected_runner_sha=args.expected_runner_sha,
+        expected_apk_sha256=args.expected_apk_sha256,
+        expected_signer_sha256=args.expected_signer_sha256,
+        expected_config_sha256=args.expected_config_sha256,
+        operator_window_json_path=(
+            Path(args.operator_window_json) if args.operator_window_json else None
+        ),
+        out_receipt_path=Path(args.admission_json) if args.admission_json else None,
+    )
+    print(json.dumps(receipt, indent=2, sort_keys=True))
+    return rc
+
+
 def _cmd_self_check_pins(args: argparse.Namespace) -> int:
     sql_tmpl = PACKAGE_ROOT / "sql" / "top5_pre_first_frame_slices_v2.sql.tmpl"
     prov_path = PACKAGE_ROOT / "TRACE_PROCESSOR_PROVENANCE.json"
@@ -567,7 +606,27 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p_val.add_argument(
         "--authority-json",
-        help="Path to structured admission/revocation authority JSON (missing -> BLOCKED)",
+        help="Offline synthetic authority fixture (fixture-self-test only; rejected in production)",
+    )
+    p_val.add_argument(
+        "--admission-root-id",
+        help="Pinned Sol che11395.device_admission.v1 comment root UUID (fetched live via $MULTICA_CLI_PATH)",
+    )
+    p_val.add_argument(
+        "--expected-admission-body-sha256",
+        help="Pinned 64-hex SHA-256 of Sol's che11395.device_admission.v1 comment body",
+    )
+    p_val.add_argument(
+        "--lease-id",
+        help="Exact DLP-1 broker lease_id bound to the admission window and executor run",
+    )
+    p_val.add_argument(
+        "--operator-window-json",
+        help="Authenticated live operator-window readback JSON (missing -> BLOCKED)",
+    )
+    p_val.add_argument(
+        "--admission-json",
+        help="Traceable output path for the stage-bound live authority re-fetch receipt",
     )
     p_val.add_argument(
         "--apk-identity-json",
@@ -613,6 +672,28 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_snap.add_argument("--executor-run-id", required=True)
     p_snap.add_argument("--out-dir", required=True)
     p_snap.set_defaults(func=_cmd_collect_host_snapshots)
+
+    p_auth = sub.add_parser(
+        "collect-live-authority",
+        help="Fetch live Sol che11395.device_admission.v1 root, active runs, and lease status (<=5s)",
+    )
+    p_auth.add_argument("--issue-id", required=True)
+    p_auth.add_argument("--issue-key", required=True)
+    p_auth.add_argument("--admission-root-id", required=True)
+    p_auth.add_argument("--expected-admission-body-sha256", required=True)
+    p_auth.add_argument("--serial", required=True)
+    p_auth.add_argument("--executor-agent-id", required=True)
+    p_auth.add_argument("--executor-run-id", required=True)
+    p_auth.add_argument("--window-id", required=True)
+    p_auth.add_argument("--lease-id", required=True)
+    p_auth.add_argument("--required-operation", default="perfetto_startup_trace")
+    p_auth.add_argument("--expected-runner-sha", required=True)
+    p_auth.add_argument("--expected-apk-sha256", required=True)
+    p_auth.add_argument("--expected-signer-sha256", required=True)
+    p_auth.add_argument("--expected-config-sha256")
+    p_auth.add_argument("--operator-window-json")
+    p_auth.add_argument("--admission-json")
+    p_auth.set_defaults(func=_cmd_collect_live_authority)
 
     p_pins = sub.add_parser(
         "self-check-pins",

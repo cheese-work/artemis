@@ -1077,7 +1077,9 @@ def test_f4_and_f5_cold_proof_flutter_first_frame_and_disjoint_self_time_attribu
         ctx = _stage_bundle(tmp_path / "e2e")
         shutil.copy2(tp_bin, ctx["pkg_dir"] / "trace_processor_shell")
         (ctx["pkg_dir"] / "trace_processor_shell").chmod(0o555)
-        rc_bundle, rep_bundle = startup_trace_validator.validate_trace_export_bundle(
+
+        # Supplied authority JSON file is rejected in production (never self-authorizing)
+        rc_sup, rep_sup = startup_trace_validator.validate_trace_export_bundle(
             package_root=ctx["pkg_dir"],
             mode="production",
             issue_id=TEST_ISSUE_ID,
@@ -1101,8 +1103,37 @@ def test_f4_and_f5_cold_proof_flutter_first_frame_and_disjoint_self_time_attribu
             device_state_json_path=ctx["dev_path"],
             observed_now_epoch=ctx["now_epoch"],
         )
+        assert rc_sup == 2
+        assert "SUPPLIED_AUTHORITY_JSON_NOT_SELF_AUTHORIZING_IN_PRODUCTION" in rep_sup["errors"]
+
+        # Fixture-self-test mode passes and stamps production_qualification_eligible=False
+        rc_bundle, rep_bundle = startup_trace_validator.validate_trace_export_bundle(
+            package_root=ctx["pkg_dir"],
+            mode="fixture-self-test",
+            issue_id=TEST_ISSUE_ID,
+            issue_key=TEST_ISSUE_KEY,
+            serial=TEST_SERIAL,
+            package=TEST_PKG,
+            component=TEST_COMPONENT,
+            executor_agent_id=TEST_EXEC_AGENT_ID,
+            executor_run_id=TEST_RUN_ID,
+            window_id=TEST_WINDOW_ID,
+            expected_apk_sha256=TEST_APK_SHA256,
+            expected_signer_sha256=TEST_SIGNER_SHA256,
+            expected_runner_sha=TEST_RUNNER_SHA,
+            expected_config_sha256=ctx["cfg_sha"],
+            trace_path=ctx["trace_path"],
+            config_pb_path=ctx["cfg_path"],
+            export_receipt_path=ctx["manifest_path"],
+            lease_json_path=ctx["lease_path"],
+            active_runs_json_path=ctx["runs_path"],
+            authority_json_path=ctx["auth_path"],
+            device_state_json_path=ctx["dev_path"],
+            observed_now_epoch=ctx["now_epoch"],
+        )
         assert rc_bundle == 0, rep_bundle
         assert rep_bundle["verdict"] == "VALID"
+        assert rep_bundle["production_qualification_eligible"] is False
 
 
 def test_f6_narrow_env_guard_allows_harness_vars_and_rejects_package_overrides(
@@ -1358,3 +1389,710 @@ def test_restricted_serial_500c592_synthetic_guard_inventory_and_symlink_rejecti
         inventory_mtime=ctx["now_epoch"] - 2.0,
     )
     assert "INVENTORY_ADMISSION_NOT_AVAILABLE" in inv_bad_errs
+
+
+def _make_valid_che11395_device_admission_body(
+    *,
+    now: datetime,
+    cfg_sha: str,
+    op_readback_sha: str,
+) -> dict[str, Any]:
+    return {
+        "schema_version": "che11395.device_admission.v1",
+        "state": "granted",
+        "workspace_id": "f2b734e0-b6de-4414-8a27-a2f69b0ef843",
+        "issue_id": TEST_ISSUE_ID,
+        "issue_key": TEST_ISSUE_KEY,
+        "host": "congvc-X99",
+        "canonical_device_id": TEST_SERIAL,
+        "endpoint": TEST_SERIAL,
+        "executor_agent_id": TEST_EXEC_AGENT_ID,
+        "executor_run_id": TEST_RUN_ID,
+        "purpose": "CHE-11395 baseline cold-start Perfetto trace capture and export validation",
+        "allowed_operations": [
+            "apk_identity",
+            "device_diagnostics",
+            "perfetto_startup_trace",
+            "validate_export",
+        ],
+        "window_id": TEST_WINDOW_ID,
+        "operator_id": "congvc-x99-operator",
+        "not_before": (now - timedelta(seconds=120)).isoformat(),
+        "expires_at": (now + timedelta(seconds=1680)).isoformat(),
+        "claim_reference": "CHE-11395-CLAIM-02",
+        "lease_id": TEST_LEASE_ID,
+        "standing_approval": {
+            "policy_issue_key": "CHE-9610",
+            "dm_source_id": "01a20ddf-4deb-7e62-8494-9f286b0f8aaf",
+            "scope": "waives_per_issue_window_card_only",
+        },
+        "operator_readback": {
+            "producer": "dlp1.operator_window_readback.v1",
+            "receipt_ref": "operator-window-receipt://CHE-11395-WIN-02/readback-01",
+            "sha256": op_readback_sha,
+        },
+        "pins": {
+            "runner_sha": TEST_RUNNER_SHA,
+            "testcase_sha256": "e" * 64,
+            "apk_sha256": TEST_APK_SHA256,
+            "signer_sha256": TEST_SIGNER_SHA256,
+            "config_pb_sha256": cfg_sha,
+        },
+        "gate_receipts": {
+            "qualification_ref": "01a24000-1111-7000-8000-000000000011",
+            "che387_ref": "CHE-387",
+            "independent_review_refs": ["01a2548d-531a-77f9-a2ad-34e1993d40e1"],
+            "human_final_review_ref": "01a25499-2222-7000-8000-000000000022",
+        },
+    }
+
+
+def test_sol_addendum_che11395_device_admission_v1_live_collector_5s_freshness_and_blocked_gaps(
+    tmp_path: Path,
+) -> None:
+    from artemis.runtime.startup_trace_validation import startup_trace_authority
+
+    ctx = _stage_bundle(tmp_path)
+    now: datetime = ctx["now"]
+    now_ep: float = ctx["now_epoch"]
+    root_id = "01a25510-aaaa-7000-8000-000000000010"
+
+    op_window_payload = {
+        "schema_version": "dlp1.operator_window_readback.v1",
+        "observed_at_utc": (now - timedelta(seconds=1)).isoformat(),
+        "window_id": TEST_WINDOW_ID,
+        "operator_id": "congvc-x99-operator",
+        "state": "active",
+        "revoked": False,
+        "issue_id": TEST_ISSUE_ID,
+        "canonical_device_id": TEST_SERIAL,
+        "endpoint": TEST_SERIAL,
+        "claim_reference": "CHE-11395-CLAIM-02",
+        "lease_id": TEST_LEASE_ID,
+        "not_before": (now - timedelta(seconds=120)).isoformat(),
+        "expires_at": (now + timedelta(seconds=1680)).isoformat(),
+    }
+    op_window_bytes = json.dumps(op_window_payload, sort_keys=True, indent=2).encode("utf-8")
+    op_window_sha = _sha256_bytes(op_window_bytes)
+    op_window_path = tmp_path / "operator_window_readback.json"
+    op_window_path.write_bytes(op_window_bytes)
+
+    body_obj = _make_valid_che11395_device_admission_body(
+        now=now,
+        cfg_sha=ctx["cfg_sha"],
+        op_readback_sha=op_window_sha,
+    )
+    body_text = json.dumps(body_obj, indent=2, sort_keys=True)
+    body_sha = _sha256_bytes(body_text.encode("utf-8"))
+
+    # 1) Duplicate JSON keys MUST fail closed (cannot smuggle state=revoked then state=granted!)
+    dup_json = body_text[:-2] + ',\n  "state": "revoked",\n  "state": "granted"\n}'
+    with pytest.raises(startup_trace_authority.AdmissionAuthorityError, match="DUPLICATE_JSON_KEY"):
+        startup_trace_authority.parse_strict_single_json_object(dup_json)
+
+    # Helper to simulate live CLI invokes (`multica` + `device-lease status`)
+    def _make_fake_cli(
+        *,
+        comment_items: list[dict[str, Any]],
+        active_runs: list[dict[str, Any]],
+        lease_status: dict[str, Any],
+        runs_observed_iso: str | None = None,
+        step_mono_deltas_ns: list[int] | None = None,
+        step_utc_deltas_s: list[float] | None = None,
+    ):
+        obs_iso = runs_observed_iso or (now - timedelta(seconds=1)).isoformat()
+        mono_state = [1_000_000_000_000]
+        utc_state = [now_ep - 1.5]
+        m_deltas = list(step_mono_deltas_ns or [100_000_000] * 12)
+        u_deltas = list(step_utc_deltas_s or [0.1] * 12)
+
+        def _clock() -> tuple[float, int]:
+            dm = m_deltas.pop(0) if m_deltas else 50_000_000
+            du = u_deltas.pop(0) if u_deltas else 0.05
+            mono_state[0] += dm
+            utc_state[0] += du
+            return utc_state[0], mono_state[0]
+
+        def _runner(argv: list[str]) -> subprocess.CompletedProcess[str]:
+            assert "--summary" not in argv and "--compact" not in argv
+            if argv[1:] == ["--version"]:
+                return subprocess.CompletedProcess(
+                    argv, 0, "multica 0.14.1 (commit: 48aa4df)\n", ""
+                )
+            if argv[1:4] == ["issue", "comment", "list"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps(comment_items), "")
+            if argv[1:4] == ["issue", "runs", TEST_ISSUE_ID]:
+                return subprocess.CompletedProcess(
+                    argv, 0, json.dumps(active_runs), f"Observed at {obs_iso}.\n"
+                )
+            if argv[1] == "status":
+                return subprocess.CompletedProcess(argv, 0, json.dumps(lease_status), "")
+            raise AssertionError(f"Unexpected argv: {argv}")
+
+        return _runner, _clock
+
+    valid_root_comment = {
+        "id": root_id,
+        "issue_id": TEST_ISSUE_ID,
+        "parent_id": None,
+        "author_type": "agent",
+        "author_id": TEST_SOL_AGENT_ID,
+        "revision": 1,
+        "type": "comment",
+        "created_at": (now - timedelta(seconds=115)).isoformat(),
+        "updated_at": (now - timedelta(seconds=115)).isoformat(),
+        "content": body_text,
+    }
+    valid_runs = [
+        {
+            "id": TEST_RUN_ID,
+            "workspace_id": "f2b734e0-b6de-4414-8a27-a2f69b0ef843",
+            "issue_id": TEST_ISSUE_ID,
+            "agent_id": TEST_EXEC_AGENT_ID,
+            "status": "running",
+            "started_at": (now - timedelta(seconds=180)).isoformat(),
+            "completed_at": None,
+        }
+    ]
+
+    # 2) Verified BLOCKED gap #1: missing authenticated operator-window exporter fails closed as BLOCKED
+    runner_ok, clock_ok = _make_fake_cli(
+        comment_items=[valid_root_comment],
+        active_runs=valid_runs,
+        lease_status=ctx["lease_status"],
+    )
+    rc_no_op, receipt_no_op = startup_trace_authority.collect_and_verify_live_authority(
+        issue_id=TEST_ISSUE_ID,
+        issue_key=TEST_ISSUE_KEY,
+        admission_root_id=root_id,
+        expected_admission_body_sha256=body_sha,
+        serial=TEST_SERIAL,
+        executor_agent_id=TEST_EXEC_AGENT_ID,
+        executor_run_id=TEST_RUN_ID,
+        window_id=TEST_WINDOW_ID,
+        lease_id=TEST_LEASE_ID,
+        required_operation="validate_export",
+        expected_runner_sha=TEST_RUNNER_SHA,
+        expected_apk_sha256=TEST_APK_SHA256,
+        expected_signer_sha256=TEST_SIGNER_SHA256,
+        expected_config_sha256=ctx["cfg_sha"],
+        operator_window_json_path=None,
+        multica_cli_path="/usr/bin/true",
+        device_lease_bin_path="/usr/bin/true",
+        runner_fn=runner_ok,
+        clock_fn=clock_ok,
+    )
+    assert rc_no_op == 2
+    assert receipt_no_op["verdict"] == "BLOCKED"
+    assert any(
+        "MISSING_PRODUCER_BLOCKED:authenticated_operator_window_exporter" in e
+        for e in receipt_no_op["errors"]
+    )
+    assert receipt_no_op["broker_grants_limitation_noted"] is True
+
+    # 3) Full valid live collection + operator readback within <= 5s succeeds
+    runner_ok2, clock_ok2 = _make_fake_cli(
+        comment_items=[valid_root_comment],
+        active_runs=valid_runs,
+        lease_status=ctx["lease_status"],
+    )
+    rc_good, receipt_good = startup_trace_authority.collect_and_verify_live_authority(
+        issue_id=TEST_ISSUE_ID,
+        issue_key=TEST_ISSUE_KEY,
+        admission_root_id=root_id,
+        expected_admission_body_sha256=body_sha,
+        serial=TEST_SERIAL,
+        executor_agent_id=TEST_EXEC_AGENT_ID,
+        executor_run_id=TEST_RUN_ID,
+        window_id=TEST_WINDOW_ID,
+        lease_id=TEST_LEASE_ID,
+        required_operation="validate_export",
+        expected_runner_sha=TEST_RUNNER_SHA,
+        expected_apk_sha256=TEST_APK_SHA256,
+        expected_signer_sha256=TEST_SIGNER_SHA256,
+        expected_config_sha256=ctx["cfg_sha"],
+        operator_window_json_path=op_window_path,
+        multica_cli_path="/usr/bin/true",
+        device_lease_bin_path="/usr/bin/true",
+        runner_fn=runner_ok2,
+        clock_fn=clock_ok2,
+    )
+    assert rc_good == 0, receipt_good["errors"]
+    assert receipt_good["verdict"] == "VALID"
+
+    # 4) Wrong author (even with identical body!) fails closed
+    wrong_author_comment = {**valid_root_comment, "author_id": TEST_EXEC_AGENT_ID}
+    r_wa, c_wa = _make_fake_cli(
+        comment_items=[wrong_author_comment],
+        active_runs=valid_runs,
+        lease_status=ctx["lease_status"],
+    )
+    rc_wa, rec_wa = startup_trace_authority.collect_and_verify_live_authority(
+        issue_id=TEST_ISSUE_ID,
+        issue_key=TEST_ISSUE_KEY,
+        admission_root_id=root_id,
+        expected_admission_body_sha256=body_sha,
+        serial=TEST_SERIAL,
+        executor_agent_id=TEST_EXEC_AGENT_ID,
+        executor_run_id=TEST_RUN_ID,
+        window_id=TEST_WINDOW_ID,
+        lease_id=TEST_LEASE_ID,
+        required_operation="validate_export",
+        expected_runner_sha=TEST_RUNNER_SHA,
+        expected_apk_sha256=TEST_APK_SHA256,
+        expected_signer_sha256=TEST_SIGNER_SHA256,
+        expected_config_sha256=ctx["cfg_sha"],
+        operator_window_json_path=op_window_path,
+        multica_cli_path="/usr/bin/true",
+        device_lease_bin_path="/usr/bin/true",
+        runner_fn=r_wa,
+        clock_fn=c_wa,
+    )
+    assert rc_wa == 2 and any("ADMISSION_AUTHOR_NOT_SOL" in e for e in rec_wa["errors"])
+
+    # 5) Edited record (revision != 1, even if body still says state="granted") fails closed
+    edited_comment = {**valid_root_comment, "revision": 2}
+    r_ed, c_ed = _make_fake_cli(
+        comment_items=[edited_comment],
+        active_runs=valid_runs,
+        lease_status=ctx["lease_status"],
+    )
+    rc_ed, rec_ed = startup_trace_authority.collect_and_verify_live_authority(
+        issue_id=TEST_ISSUE_ID,
+        issue_key=TEST_ISSUE_KEY,
+        admission_root_id=root_id,
+        expected_admission_body_sha256=body_sha,
+        serial=TEST_SERIAL,
+        executor_agent_id=TEST_EXEC_AGENT_ID,
+        executor_run_id=TEST_RUN_ID,
+        window_id=TEST_WINDOW_ID,
+        lease_id=TEST_LEASE_ID,
+        required_operation="validate_export",
+        expected_runner_sha=TEST_RUNNER_SHA,
+        expected_apk_sha256=TEST_APK_SHA256,
+        expected_signer_sha256=TEST_SIGNER_SHA256,
+        expected_config_sha256=ctx["cfg_sha"],
+        operator_window_json_path=op_window_path,
+        multica_cli_path="/usr/bin/true",
+        device_lease_bin_path="/usr/bin/true",
+        runner_fn=r_ed,
+        clock_fn=c_ed,
+    )
+    assert rc_ed == 2 and any("ADMISSION_REVISION_NOT_ONE" in e for e in rec_ed["errors"])
+
+    # 6) Any reply in the dedicated authority thread closes the thread and fails closed
+    reply_item = {
+        "id": "01a25510-bbbb-7000-8000-000000000011",
+        "issue_id": TEST_ISSUE_ID,
+        "parent_id": root_id,
+        "author_type": "agent",
+        "author_id": TEST_SOL_AGENT_ID,
+        "revision": 1,
+        "type": "comment",
+        "content": "hold",
+    }
+    r_rep, c_rep = _make_fake_cli(
+        comment_items=[valid_root_comment, reply_item],
+        active_runs=valid_runs,
+        lease_status=ctx["lease_status"],
+    )
+    rc_rep, rec_rep = startup_trace_authority.collect_and_verify_live_authority(
+        issue_id=TEST_ISSUE_ID,
+        issue_key=TEST_ISSUE_KEY,
+        admission_root_id=root_id,
+        expected_admission_body_sha256=body_sha,
+        serial=TEST_SERIAL,
+        executor_agent_id=TEST_EXEC_AGENT_ID,
+        executor_run_id=TEST_RUN_ID,
+        window_id=TEST_WINDOW_ID,
+        lease_id=TEST_LEASE_ID,
+        required_operation="validate_export",
+        expected_runner_sha=TEST_RUNNER_SHA,
+        expected_apk_sha256=TEST_APK_SHA256,
+        expected_signer_sha256=TEST_SIGNER_SHA256,
+        expected_config_sha256=ctx["cfg_sha"],
+        operator_window_json_path=op_window_path,
+        multica_cli_path="/usr/bin/true",
+        device_lease_bin_path="/usr/bin/true",
+        runner_fn=r_rep,
+        clock_fn=c_rep,
+    )
+    assert rc_rep == 2 and any("ADMISSION_THREAD_CLOSED_BY_REPLY" in e for e in rec_rep["errors"])
+
+    # 7) Freshness > 5s, future-dated observation, and backward monotonic clock all fail closed
+    r_slow, c_slow = _make_fake_cli(
+        comment_items=[valid_root_comment],
+        active_runs=valid_runs,
+        lease_status=ctx["lease_status"],
+        step_mono_deltas_ns=[0, 6_000_000_000, 100_000_000, 100_000_000, 100_000_000, 100_000_000],
+    )
+    rc_slow, rec_slow = startup_trace_authority.collect_and_verify_live_authority(
+        issue_id=TEST_ISSUE_ID,
+        issue_key=TEST_ISSUE_KEY,
+        admission_root_id=root_id,
+        expected_admission_body_sha256=body_sha,
+        serial=TEST_SERIAL,
+        executor_agent_id=TEST_EXEC_AGENT_ID,
+        executor_run_id=TEST_RUN_ID,
+        window_id=TEST_WINDOW_ID,
+        lease_id=TEST_LEASE_ID,
+        required_operation="validate_export",
+        expected_runner_sha=TEST_RUNNER_SHA,
+        expected_apk_sha256=TEST_APK_SHA256,
+        expected_signer_sha256=TEST_SIGNER_SHA256,
+        expected_config_sha256=ctx["cfg_sha"],
+        operator_window_json_path=op_window_path,
+        multica_cli_path="/usr/bin/true",
+        device_lease_bin_path="/usr/bin/true",
+        runner_fn=r_slow,
+        clock_fn=c_slow,
+    )
+    assert rc_slow == 2 and any("AUTHORITY_COLLECTION_EXCEEDED_5S" in e for e in rec_slow["errors"])
+
+    r_back, c_back = _make_fake_cli(
+        comment_items=[valid_root_comment],
+        active_runs=valid_runs,
+        lease_status=ctx["lease_status"],
+        step_mono_deltas_ns=[0, -50_000_000, 100_000_000, 100_000_000, 100_000_000, 100_000_000],
+    )
+    rc_back, rec_back = startup_trace_authority.collect_and_verify_live_authority(
+        issue_id=TEST_ISSUE_ID,
+        issue_key=TEST_ISSUE_KEY,
+        admission_root_id=root_id,
+        expected_admission_body_sha256=body_sha,
+        serial=TEST_SERIAL,
+        executor_agent_id=TEST_EXEC_AGENT_ID,
+        executor_run_id=TEST_RUN_ID,
+        window_id=TEST_WINDOW_ID,
+        lease_id=TEST_LEASE_ID,
+        required_operation="validate_export",
+        expected_runner_sha=TEST_RUNNER_SHA,
+        expected_apk_sha256=TEST_APK_SHA256,
+        expected_signer_sha256=TEST_SIGNER_SHA256,
+        expected_config_sha256=ctx["cfg_sha"],
+        operator_window_json_path=op_window_path,
+        multica_cli_path="/usr/bin/true",
+        device_lease_bin_path="/usr/bin/true",
+        runner_fn=r_back,
+        clock_fn=c_back,
+    )
+    assert rc_back == 2 and any("CLOCK_MOVED_BACKWARD" in e for e in rec_back["errors"])
+
+    r_fut, c_fut = _make_fake_cli(
+        comment_items=[valid_root_comment],
+        active_runs=valid_runs,
+        lease_status=ctx["lease_status"],
+        runs_observed_iso=(now + timedelta(seconds=30)).isoformat(),
+    )
+    rc_fut, rec_fut = startup_trace_authority.collect_and_verify_live_authority(
+        issue_id=TEST_ISSUE_ID,
+        issue_key=TEST_ISSUE_KEY,
+        admission_root_id=root_id,
+        expected_admission_body_sha256=body_sha,
+        serial=TEST_SERIAL,
+        executor_agent_id=TEST_EXEC_AGENT_ID,
+        executor_run_id=TEST_RUN_ID,
+        window_id=TEST_WINDOW_ID,
+        lease_id=TEST_LEASE_ID,
+        required_operation="validate_export",
+        expected_runner_sha=TEST_RUNNER_SHA,
+        expected_apk_sha256=TEST_APK_SHA256,
+        expected_signer_sha256=TEST_SIGNER_SHA256,
+        expected_config_sha256=ctx["cfg_sha"],
+        operator_window_json_path=op_window_path,
+        multica_cli_path="/usr/bin/true",
+        device_lease_bin_path="/usr/bin/true",
+        runner_fn=r_fut,
+        clock_fn=c_fut,
+    )
+    assert rc_fut == 2 and any("SOURCE_OBSERVATION_IN_FUTURE" in e for e in rec_fut["errors"])
+
+    # 8) Verified BLOCKED gap #2 & mid-run revocation between operations:
+    # Manifest without runner `structured_authority_checks` fails closed as BLOCKED;
+    # Manifest where post-export live re-fetch sees revision 2 / revoked fails closed as MID_RUN_AUTHORITY_REVOKED.
+    gap_errs = startup_trace_authority.verify_runner_per_operation_authority_checks(
+        export_manifest=ctx["manifest"],
+        expected_admission_root_id=root_id,
+        expected_admission_body_sha256=body_sha,
+        expected_lease_id=TEST_LEASE_ID,
+        expected_executor_run_id=TEST_RUN_ID,
+        post_export_authority_receipt=receipt_good,
+    )
+    assert any(
+        "MISSING_PRODUCER_BLOCKED:runner_per_operation_structured_authority_hook" in e
+        for e in gap_errs
+    )
+
+    hooked_manifest = copy.deepcopy(ctx["manifest"])
+    hooked_manifest["structured_authority_checks"] = [
+        {
+            "operation": stage,
+            "admission_root_id": root_id,
+            "admission_body_sha256": body_sha,
+            "admission_revision": 1,
+            "admission_state": "granted",
+            "reply_count": 0,
+            "lease_id": TEST_LEASE_ID,
+            "lease_state": "active",
+            "lease_access_phase": "work",
+            "executor_run_id": TEST_RUN_ID,
+            "collection_duration_ms": 180.0,
+            "checked_at_utc": (now - timedelta(seconds=26 - idx)).isoformat(),
+            "verified": True,
+        }
+        for idx, stage in enumerate(
+            (
+                "preflight",
+                "perfetto_start",
+                "am_start_launch",
+                "perfetto_stop_pull",
+                "device_cleanup",
+            )
+        )
+    ]
+    assert (
+        startup_trace_authority.verify_runner_per_operation_authority_checks(
+            export_manifest=hooked_manifest,
+            expected_admission_root_id=root_id,
+            expected_admission_body_sha256=body_sha,
+            expected_lease_id=TEST_LEASE_ID,
+            expected_executor_run_id=TEST_RUN_ID,
+            post_export_authority_receipt=receipt_good,
+        )
+        == []
+    )
+
+    # Simulate mid-run revocation before post-export re-fetch (revision changed 1 -> 2 / revoked)
+    mid_revoked_errs = startup_trace_authority.verify_runner_per_operation_authority_checks(
+        export_manifest=hooked_manifest,
+        expected_admission_root_id=root_id,
+        expected_admission_body_sha256=body_sha,
+        expected_lease_id=TEST_LEASE_ID,
+        expected_executor_run_id=TEST_RUN_ID,
+        post_export_authority_receipt=rec_ed,
+    )
+    assert any("MID_RUN_AUTHORITY_REVOKED_BETWEEN_OPERATIONS" in e for e in mid_revoked_errs)
+
+    # 9) Deleted root, wildcard allowed_operations, copied pool ref in operator_readback,
+    #    stale >5s source observation, inactive executor run, and expired window (despite broker grants[])
+    r_del, c_del = _make_fake_cli(
+        comment_items=[],
+        active_runs=valid_runs,
+        lease_status=ctx["lease_status"],
+    )
+    rc_del, rec_del = startup_trace_authority.collect_and_verify_live_authority(
+        issue_id=TEST_ISSUE_ID,
+        issue_key=TEST_ISSUE_KEY,
+        admission_root_id=root_id,
+        expected_admission_body_sha256=body_sha,
+        serial=TEST_SERIAL,
+        executor_agent_id=TEST_EXEC_AGENT_ID,
+        executor_run_id=TEST_RUN_ID,
+        window_id=TEST_WINDOW_ID,
+        lease_id=TEST_LEASE_ID,
+        required_operation="validate_export",
+        expected_runner_sha=TEST_RUNNER_SHA,
+        expected_apk_sha256=TEST_APK_SHA256,
+        expected_signer_sha256=TEST_SIGNER_SHA256,
+        expected_config_sha256=ctx["cfg_sha"],
+        operator_window_json_path=op_window_path,
+        multica_cli_path="/usr/bin/true",
+        device_lease_bin_path="/usr/bin/true",
+        runner_fn=r_del,
+        clock_fn=c_del,
+    )
+    assert rc_del == 2 and "ADMISSION_ROOT_MISSING_OR_DELETED" in rec_del["errors"]
+
+    wildcard_body = copy.deepcopy(body_obj)
+    wildcard_body["allowed_operations"] = ["*"]
+    wildcard_errs = startup_trace_authority.validate_device_admission_record(
+        wildcard_body,
+        point_of_use_utc_epoch=now_ep,
+        expected_issue_id=TEST_ISSUE_ID,
+        expected_issue_key=TEST_ISSUE_KEY,
+        expected_serial=TEST_SERIAL,
+        expected_executor_agent_id=TEST_EXEC_AGENT_ID,
+        expected_executor_run_id=TEST_RUN_ID,
+        expected_window_id=TEST_WINDOW_ID,
+        expected_lease_id=TEST_LEASE_ID,
+        required_operation="validate_export",
+        expected_runner_sha=TEST_RUNNER_SHA,
+        expected_apk_sha256=TEST_APK_SHA256,
+        expected_signer_sha256=TEST_SIGNER_SHA256,
+        expected_config_sha256=ctx["cfg_sha"],
+    )
+    assert any("ADMISSION_WILDCARD_OPERATION_FORBIDDEN" in e for e in wildcard_errs)
+
+    pool_ref_body = copy.deepcopy(body_obj)
+    pool_ref_body["operator_readback"]["receipt_ref"] = "CHE-9610"
+    pool_ref_errs = startup_trace_authority.validate_device_admission_record(
+        pool_ref_body,
+        point_of_use_utc_epoch=now_ep,
+        expected_issue_id=TEST_ISSUE_ID,
+        expected_issue_key=TEST_ISSUE_KEY,
+        expected_serial=TEST_SERIAL,
+        expected_executor_agent_id=TEST_EXEC_AGENT_ID,
+        expected_executor_run_id=TEST_RUN_ID,
+        expected_window_id=TEST_WINDOW_ID,
+        expected_lease_id=TEST_LEASE_ID,
+        required_operation="validate_export",
+        expected_runner_sha=TEST_RUNNER_SHA,
+        expected_apk_sha256=TEST_APK_SHA256,
+        expected_signer_sha256=TEST_SIGNER_SHA256,
+        expected_config_sha256=ctx["cfg_sha"],
+    )
+    assert "ADMISSION_OPERATOR_READBACK_POOL_REF_INSUFFICIENT" in pool_ref_errs
+
+    expired_win_body = copy.deepcopy(body_obj)
+    expired_win_body["expires_at"] = (now - timedelta(seconds=30)).isoformat()
+    expired_win_errs = startup_trace_authority.validate_device_admission_record(
+        expired_win_body,
+        point_of_use_utc_epoch=now_ep,
+        expected_issue_id=TEST_ISSUE_ID,
+        expected_issue_key=TEST_ISSUE_KEY,
+        expected_serial=TEST_SERIAL,
+        expected_executor_agent_id=TEST_EXEC_AGENT_ID,
+        expected_executor_run_id=TEST_RUN_ID,
+        expected_window_id=TEST_WINDOW_ID,
+        expected_lease_id=TEST_LEASE_ID,
+        required_operation="validate_export",
+        expected_runner_sha=TEST_RUNNER_SHA,
+        expected_apk_sha256=TEST_APK_SHA256,
+        expected_signer_sha256=TEST_SIGNER_SHA256,
+        expected_config_sha256=ctx["cfg_sha"],
+    )
+    assert "ADMISSION_WINDOW_EXPIRED" in expired_win_errs
+
+    r_stale_obs, c_stale_obs = _make_fake_cli(
+        comment_items=[valid_root_comment],
+        active_runs=valid_runs,
+        lease_status=ctx["lease_status"],
+        runs_observed_iso=(now - timedelta(seconds=12)).isoformat(),
+    )
+    rc_so, rec_so = startup_trace_authority.collect_and_verify_live_authority(
+        issue_id=TEST_ISSUE_ID,
+        issue_key=TEST_ISSUE_KEY,
+        admission_root_id=root_id,
+        expected_admission_body_sha256=body_sha,
+        serial=TEST_SERIAL,
+        executor_agent_id=TEST_EXEC_AGENT_ID,
+        executor_run_id=TEST_RUN_ID,
+        window_id=TEST_WINDOW_ID,
+        lease_id=TEST_LEASE_ID,
+        required_operation="validate_export",
+        expected_runner_sha=TEST_RUNNER_SHA,
+        expected_apk_sha256=TEST_APK_SHA256,
+        expected_signer_sha256=TEST_SIGNER_SHA256,
+        expected_config_sha256=ctx["cfg_sha"],
+        operator_window_json_path=op_window_path,
+        multica_cli_path="/usr/bin/true",
+        device_lease_bin_path="/usr/bin/true",
+        runner_fn=r_stale_obs,
+        clock_fn=c_stale_obs,
+    )
+    assert rc_so == 2 and any("SOURCE_OBSERVATION_STALE_GT_5S" in e for e in rec_so["errors"])
+
+    r_inact, c_inact = _make_fake_cli(
+        comment_items=[valid_root_comment],
+        active_runs=[],
+        lease_status=ctx["lease_status"],
+    )
+    rc_in, rec_in = startup_trace_authority.collect_and_verify_live_authority(
+        issue_id=TEST_ISSUE_ID,
+        issue_key=TEST_ISSUE_KEY,
+        admission_root_id=root_id,
+        expected_admission_body_sha256=body_sha,
+        serial=TEST_SERIAL,
+        executor_agent_id=TEST_EXEC_AGENT_ID,
+        executor_run_id=TEST_RUN_ID,
+        window_id=TEST_WINDOW_ID,
+        lease_id=TEST_LEASE_ID,
+        required_operation="validate_export",
+        expected_runner_sha=TEST_RUNNER_SHA,
+        expected_apk_sha256=TEST_APK_SHA256,
+        expected_signer_sha256=TEST_SIGNER_SHA256,
+        expected_config_sha256=ctx["cfg_sha"],
+        operator_window_json_path=op_window_path,
+        multica_cli_path="/usr/bin/true",
+        device_lease_bin_path="/usr/bin/true",
+        runner_fn=r_inact,
+        clock_fn=c_inact,
+    )
+    assert rc_in == 2 and "ACTIVE_RUN_MISSING_OR_MISMATCH" in rec_in["errors"]
+
+    rc_no_cli, rec_no_cli = startup_trace_authority.collect_and_verify_live_authority(
+        issue_id=TEST_ISSUE_ID,
+        issue_key=TEST_ISSUE_KEY,
+        admission_root_id=root_id,
+        expected_admission_body_sha256=body_sha,
+        serial=TEST_SERIAL,
+        executor_agent_id=TEST_EXEC_AGENT_ID,
+        executor_run_id=TEST_RUN_ID,
+        window_id=TEST_WINDOW_ID,
+        lease_id=TEST_LEASE_ID,
+        required_operation="validate_export",
+        expected_runner_sha=TEST_RUNNER_SHA,
+        expected_apk_sha256=TEST_APK_SHA256,
+        expected_signer_sha256=TEST_SIGNER_SHA256,
+        expected_config_sha256=ctx["cfg_sha"],
+        operator_window_json_path=op_window_path,
+        multica_cli_path="",
+        device_lease_bin_path="",
+    )
+    assert rc_no_cli == 2 and any("MULTICA_CLI_UNAVAILABLE" in e for e in rec_no_cli["errors"])
+
+    # 10) Production validate_trace_export_bundle end-to-end with live CLI authority re-fetch + per-op hook!
+    tp_bin = _find_pinned_host_trace_processor()
+    if tp_bin is not None:
+        shutil.copy2(tp_bin, ctx["pkg_dir"] / "trace_processor_shell")
+        (ctx["pkg_dir"] / "trace_processor_shell").chmod(0o555)
+        del hooked_manifest["report_sha256"]
+        hooked_manifest["report_sha256"] = _sha256_bytes(
+            json.dumps(
+                hooked_manifest, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+            ).encode("utf-8")
+        )
+        hooked_manifest_path = tmp_path / "export" / "hooked_manifest.json"
+        hooked_manifest_path.write_text(json.dumps(hooked_manifest, indent=2), encoding="utf-8")
+        os.utime(hooked_manifest_path, (now_ep - 2.0, now_ep - 2.0))
+
+        r_prod, c_prod = _make_fake_cli(
+            comment_items=[valid_root_comment],
+            active_runs=valid_runs,
+            lease_status=ctx["lease_status"],
+        )
+        adm_receipt_out = tmp_path / "live_admission_receipt.json"
+        rc_prod, rep_prod = startup_trace_validator.validate_trace_export_bundle(
+            package_root=ctx["pkg_dir"],
+            mode="production",
+            issue_id=TEST_ISSUE_ID,
+            issue_key=TEST_ISSUE_KEY,
+            serial=TEST_SERIAL,
+            package=TEST_PKG,
+            component=TEST_COMPONENT,
+            executor_agent_id=TEST_EXEC_AGENT_ID,
+            executor_run_id=TEST_RUN_ID,
+            window_id=TEST_WINDOW_ID,
+            expected_apk_sha256=TEST_APK_SHA256,
+            expected_signer_sha256=TEST_SIGNER_SHA256,
+            expected_runner_sha=TEST_RUNNER_SHA,
+            expected_config_sha256=ctx["cfg_sha"],
+            trace_path=ctx["trace_path"],
+            config_pb_path=ctx["cfg_path"],
+            export_receipt_path=hooked_manifest_path,
+            admission_root_id=root_id,
+            expected_admission_body_sha256=body_sha,
+            lease_id=TEST_LEASE_ID,
+            operator_window_json_path=op_window_path,
+            admission_receipt_out_path=adm_receipt_out,
+            authority_multica_cli_path="/usr/bin/true",
+            authority_device_lease_bin_path="/usr/bin/true",
+            authority_runner_fn=r_prod,
+            authority_clock_fn=c_prod,
+            device_state_json_path=ctx["dev_path"],
+            observed_now_epoch=now_ep,
+        )
+        assert rc_prod == 0, rep_prod["errors"]
+        assert rep_prod["verdict"] == "VALID"
+        assert rep_prod["production_qualification_eligible"] is True
+        assert adm_receipt_out.is_file()

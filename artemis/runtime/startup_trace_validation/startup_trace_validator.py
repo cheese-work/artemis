@@ -44,6 +44,12 @@ from typing import Any
 import uuid
 
 try:
+    from artemis.runtime.startup_trace_validation.startup_trace_authority import (
+        CliRunnerFn,
+        ClockPairFn,
+        collect_and_verify_live_authority,
+        verify_runner_per_operation_authority_checks,
+    )
     from artemis.runtime.startup_trace_validation.startup_trace_config import (
         TraceConfigError,
         build_trace_config_bytes_and_text,
@@ -58,6 +64,12 @@ try:
         validate_ui_framework,
     )
 except ModuleNotFoundError:
+    from startup_trace_authority import (
+        CliRunnerFn,
+        ClockPairFn,
+        collect_and_verify_live_authority,
+        verify_runner_per_operation_authority_checks,
+    )
     from startup_trace_config import (
         TraceConfigError,
         build_trace_config_bytes_and_text,
@@ -988,11 +1000,20 @@ def validate_trace_export_bundle(
     max_age_seconds: float = DEFAULT_MAX_AGE_SECONDS,
     trace_path: Path,
     config_pb_path: Path,
-    export_receipt_path: Path | None,
-    lease_json_path: Path | None,
+    export_receipt_path: Path | None = None,
+    lease_json_path: Path | None = None,
     inventory_json_path: Path | None = None,
-    active_runs_json_path: Path | None,
-    authority_json_path: Path | None,
+    active_runs_json_path: Path | None = None,
+    authority_json_path: Path | None = None,
+    admission_root_id: str | None = None,
+    expected_admission_body_sha256: str | None = None,
+    lease_id: str | None = None,
+    operator_window_json_path: Path | None = None,
+    admission_receipt_out_path: Path | None = None,
+    authority_multica_cli_path: str | None = None,
+    authority_device_lease_bin_path: str | None = None,
+    authority_runner_fn: CliRunnerFn | None = None,
+    authority_clock_fn: ClockPairFn | None = None,
     apk_identity_json_path: Path | None = None,
     pre_diagnostics_json_path: Path | None = None,
     post_diagnostics_json_path: Path | None = None,
@@ -1087,11 +1108,16 @@ def validate_trace_export_bundle(
         if rec_err:
             errors.append(rec_err)
 
+    use_live_cli_authority = (
+        admission_root_id is not None and expected_admission_body_sha256 is not None
+    )
+
     lease_obj: Any = None
     lease_sha = ""
     lease_mtime: float | None = None
     if lease_json_path is None:
-        errors.append("MISSING_PRODUCER_BLOCKED:dlp1_device_lease_status")
+        if not use_live_cli_authority:
+            errors.append("MISSING_PRODUCER_BLOCKED:dlp1_device_lease_status")
     else:
         lease_obj, lease_sha, lease_mtime, l_err = _load_json_with_mtime(
             lease_json_path, "dlp1_device_lease_status"
@@ -1113,7 +1139,8 @@ def validate_trace_export_bundle(
     runs_sha = ""
     runs_mtime: float | None = None
     if active_runs_json_path is None:
-        errors.append("MISSING_PRODUCER_BLOCKED:multica_active_runs")
+        if not use_live_cli_authority:
+            errors.append("MISSING_PRODUCER_BLOCKED:multica_active_runs")
     else:
         runs_obj, runs_sha, runs_mtime, r_err = _load_json_with_mtime(
             active_runs_json_path, "multica_active_runs"
@@ -1124,17 +1151,31 @@ def validate_trace_export_bundle(
     auth_obj: Any = None
     auth_sha = ""
     auth_mtime: float | None = None
-    if authority_json_path is None:
-        errors.append(
-            "MISSING_PRODUCER_BLOCKED:structured_admission_authority:"
-            "awaiting_x99_codex_sol_structured_producer"
-        )
-    else:
-        auth_obj, auth_sha, auth_mtime, a_err = _load_json_with_mtime(
-            authority_json_path, "structured_admission_authority"
-        )
-        if a_err:
-            errors.append(a_err)
+    if mode == "production":
+        if authority_json_path is not None:
+            auth_obj, auth_sha, auth_mtime, a_err = _load_json_with_mtime(
+                authority_json_path, "structured_admission_authority"
+            )
+            if a_err:
+                errors.append(a_err)
+            errors.append("SUPPLIED_AUTHORITY_JSON_NOT_SELF_AUTHORIZING_IN_PRODUCTION")
+        if not use_live_cli_authority:
+            errors.append(
+                "MISSING_PRODUCER_BLOCKED:structured_admission_authority:"
+                "require_live_cli_admission_root_id_and_body_sha256"
+            )
+    elif not use_live_cli_authority:
+        if authority_json_path is None:
+            errors.append(
+                "MISSING_PRODUCER_BLOCKED:structured_admission_authority:"
+                "awaiting_x99_codex_sol_structured_producer"
+            )
+        else:
+            auth_obj, auth_sha, auth_mtime, a_err = _load_json_with_mtime(
+                authority_json_path, "structured_admission_authority"
+            )
+            if a_err:
+                errors.append(a_err)
 
     apk_id_obj: Any = None
     pre_diag_obj: Any = None
@@ -1393,7 +1434,54 @@ def validate_trace_export_bundle(
             )
         )
 
-    if auth_obj is not None:
+    live_authority_receipt: dict[str, Any] | None = None
+    if use_live_cli_authority and pins_verified_clean:
+        effective_lease_id = (
+            (lease_id.strip() if isinstance(lease_id, str) and lease_id.strip() else None)
+            or resolved_lease_id
+            or ""
+        )
+        if not effective_lease_id:
+            errors.append("MISSING_LEASE_ID_FOR_LIVE_AUTHORITY_COLLECTION")
+        else:
+            resolved_lease_id = effective_lease_id
+            _, live_authority_receipt = collect_and_verify_live_authority(
+                issue_id=issue_id.strip(),
+                issue_key=issue_key.strip(),
+                admission_root_id=str(admission_root_id).strip(),
+                expected_admission_body_sha256=str(expected_admission_body_sha256).strip(),
+                serial=clean_serial,
+                executor_agent_id=executor_agent_id.strip(),
+                executor_run_id=executor_run_id.strip(),
+                window_id=window_id.strip(),
+                lease_id=effective_lease_id,
+                required_operation="validate_export",
+                expected_runner_sha=expected_runner_sha.strip(),
+                expected_apk_sha256=expected_apk_sha256.strip(),
+                expected_signer_sha256=expected_signer_sha256.strip(),
+                expected_config_sha256=actual_cfg_sha or expected_config_sha256,
+                operator_window_json_path=operator_window_json_path,
+                out_receipt_path=admission_receipt_out_path,
+                capture_start_epoch=capture_start_epoch,
+                capture_end_epoch=capture_end_epoch,
+                multica_cli_path=authority_multica_cli_path,
+                device_lease_bin_path=authority_device_lease_bin_path,
+                runner_fn=authority_runner_fn,
+                clock_fn=authority_clock_fn,
+            )
+            errors.extend(live_authority_receipt.get("errors", []))
+            if mode == "production":
+                errors.extend(
+                    verify_runner_per_operation_authority_checks(
+                        export_manifest=receipt_obj if isinstance(receipt_obj, dict) else None,
+                        expected_admission_root_id=str(admission_root_id).strip(),
+                        expected_admission_body_sha256=str(expected_admission_body_sha256).strip(),
+                        expected_lease_id=effective_lease_id,
+                        expected_executor_run_id=executor_run_id.strip(),
+                        post_export_authority_receipt=live_authority_receipt,
+                    )
+                )
+    elif auth_obj is not None and mode == "fixture-self-test":
         auth_errs, auth_lease_id = validate_structured_authority(
             auth_obj,
             snapshot_mtime=auth_mtime,
@@ -1499,6 +1587,7 @@ def validate_trace_export_bundle(
 
     tool_hashes: dict[str, str] = dict(pinned_hashes)
     for rel in (
+        "startup_trace_authority.py",
         "startup_trace_config.py",
         "startup_trace_parser.py",
         "startup_trace_validator.py",
@@ -1551,8 +1640,14 @@ def validate_trace_export_bundle(
             "inventory_json_sha256": inv_sha or None,
             "active_runs_json_sha256": runs_sha or None,
             "authority_json_sha256": auth_sha or None,
+            "live_authority_receipt_sha256": (
+                live_authority_receipt.get("receipt_sha256")
+                if isinstance(live_authority_receipt, dict)
+                else None
+            ),
             **device_evidence_hashes,
         },
+        "live_authority_receipt": live_authority_receipt,
         "errors": errors,
         "analysis": sql_analysis if is_valid else {"rejected_analysis": sql_analysis},
     }

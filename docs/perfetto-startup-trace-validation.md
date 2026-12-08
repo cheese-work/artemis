@@ -18,10 +18,16 @@ Every required validator input maps 1:1 to a genuine producer. Missing producers
 | --- | --- | --- |
 | `--trace`, `--export-receipt` | `artemis perfetto-startup` (`CHE-11780`, PR #363 `f2a150e6d2bc74650e0c2199a076ff4009e44846`), schema `artemis.perfetto_startup_trace.v1` + `startup.pftrace` + `startup.pftrace.sha256` | Canonical `report_sha256`, `pins.runner_sha`, `config.sha256`, monotonic UTC lifecycle, `max_age` freshness, `COLD` `TotalTime`, `device_cleanup.verified_absent`, and `launch.post_launch_pid == trace.pid`. |
 | `--apk-identity-json`, `--pre-diagnostics-json`, `--post-diagnostics-json` (or `--device-state-json` bundle) | `artemis apk-identity` (`artemis.apk_identity.v1`) and `artemis device-diagnostics` (`artemis.device_diagnostics.v1`) (`CHE-11783`, PR #364 `49c8f44690c3058211ef63f2a2d759bdab4a654c`) | Verbatim canonical `report_sha256`, `mutated_device_state == false`, `lease_binding` (`handoff_verified == true`, `phase == "work"`, `lease_id`, `issue_id`, `agent_id`, `lease_run_id`), `recorded_at_utc` freshness and pre/post capture bracketing, pulled `base_sha256` & `signer_sha256s`, `Awake` + screen `ON`, battery `>= 30%`, temperature `[5, 38] C`, unthrottled thermal status, and zero locale/dexopt/`>5 C` drift. |
-| `--lease-json` (and optional `--inventory-json`) | DLP-1 broker `/home/congvc/.local/bin/device-lease status` / `device-lease inventory` (`3db7d90b78ddca84de5b2f043f96d278e1289ef4`), or `startup_trace_tool.py collect-host-snapshots` | Mandatory positive `state == "active"` and `access_phase == "work"` (missing keys fail closed), `max_age` freshness vs. observed clock, `holder`, `run_id`, unrestricted `devices`, `binding` (`issue_id`, `agent_id`, `run_id`), and `grants` (`reference == window_id`, covering capture and current clock). |
-| `--active-runs-json` | `"$MULTICA_CLI_PATH" issue runs <issue-id> --active --output json`, or `startup_trace_tool.py collect-host-snapshots` | `max_age` freshness vs. observed clock, matching `id == executor_run_id`, `issue_id`, `agent_id == executor_agent_id`, `status == "running"`, `completed_at == null`. |
-| `--authority-json` | Android device squad leader (`x99-codex-sol`) structured admission/revocation record (`artemis.android_device_authority.v1`) | Zero prose keyword regex matching. Requires `authority_agent_id == 5cd75ce5-d323-4004-9779-7e2ccf16bde4`, `status == "ADMITTED"`, `revoked == false`, `revoked_at_utc == null`, `observed_at_utc` within `max_age`, and exact `issue_id`, `issue_key`, `serial`, `executor_agent_id`, `executor_run_id`, `window_id`, `lease_id`, and window bounds. Remains explicitly **BLOCKED** (`MISSING_PRODUCER_BLOCKED:structured_admission_authority`) until Sol emits/approves a structured producer. |
+| `--lease-json` (and optional `--inventory-json`) | DLP-1 broker `/home/congvc/.local/bin/device-lease status` / `device-lease inventory` (`3db7d90b78ddca84de5b2f043f96d278e1289ef4`), or live `collect-live-authority` | Mandatory positive `state == "active"` and `access_phase == "work"` (missing keys fail closed), `<= 5 s` live freshness vs. UTC & monotonic clocks, `holder`, `run_id`, unrestricted `devices`, and `binding` (`issue_id`, `agent_id`, `run_id`). **Broker `grants[]` correction:** `broker.py:_view` returns committed acquisition-time `grants[]` only; pool removal stops new admission while an active lease remains bounded by expiry and fencing, so `status`/`inventory` alone **never** prove an unrevoked issue-specific operator window. |
+| `--active-runs-json` (or live re-fetch) | `"$MULTICA_CLI_PATH" issue runs <issue-id> --active --output json` | `<= 5 s` live freshness vs. UTC & monotonic clocks (zero future tolerance), matching `id == executor_run_id`, `issue_id`, `agent_id == executor_agent_id`, `status == "running"`, `completed_at == null`. |
+| `--admission-root-id`, `--expected-admission-body-sha256`, `--operator-window-json` (emits traceable `--admission-json`) | Sol (`5cd75ce5-d323-4004-9779-7e2ccf16bde4`) dedicated Multica authority root (`che11395.device_admission.v1`) fetched **live** via `"$MULTICA_CLI_PATH" issue comment list <issue-id> --thread <root-id> --tail 1 --output json` + authenticated operator-window readback | **Never accepts supplied JSON files as self-authorizing in `--mode production`** (`SUPPLIED_AUTHORITY_JSON_NOT_SELF_AUTHORIZING_IN_PRODUCTION`). Rejects duplicate JSON keys, unknown schemas, wrong author, `revision != 1`, deleted records, any reply in the dedicated authority thread, wildcard `allowed_operations`, copied pool refs (`CHE-9610` / DM `01a20ddf-4deb-7e62-8494-9f286b0f8aaf`) in `operator_readback`, collection `> 5 s`, backward monotonic/wall clocks, and future or `> 5 s` stale observations. |
+| `perfetto_startup_trace.json` `structured_authority_checks[]` | Per-operation runner structured-authority hook (`artemis.runner_authority_hook.v1`) | Requires live `che11395.device_admission.v1` + broker handoff verification before every device stage (`preflight`, `perfetto_start`, `am_start_launch`, `perfetto_stop_pull`, `device_cleanup`) plus post-export live re-fetch in `validate-export` to catch mid-run revocation (`MID_RUN_AUTHORITY_REVOKED_BETWEEN_OPERATIONS`). |
 | `--config-pb`, `sql/top5_pre_first_frame_slices_v2.sql.tmpl`, `trace_processor_shell` | Package `v2` + `TRACE_PROCESSOR_PROVENANCE.json` | Trusted SHA-256, byte-size, no-symlink, single-hardlink, and wire-level privacy/DISCARD policy checks enforced inside `validate-export` **before** any subprocess execution (`F1`). |
+
+### Verified External `BLOCKED` Gaps (Fail Closed, Never Fabricated)
+
+1. **Authenticated operator-window exporter (`MISSING_PRODUCER_BLOCKED:authenticated_operator_window_exporter`):** neither `device-lease` (`3db7d90b78ddca84de5b2f043f96d278e1289ef4`) nor `cheese-work/artemis` (`bed40ba43f01aa137e09907760320f44cddbd385`) currently exports live unrevoked issue-specific operator window state (`window_id`, `operator_id`, `not_before`, `expires_at`, `revoked`). Never pass operator credentials to executors; `collect-live-authority` and `validate-export --mode production` remain fail-closed `BLOCKED` until an authenticated operator-side readback producer supplies `--operator-window-json` matching `operator_readback.sha256` within `<= 5 s`.
+2. **Runner per-operation structured-authority hook (`MISSING_PRODUCER_BLOCKED:runner_per_operation_structured_authority_hook`):** `cheese-work/artemis` (`bed40ba4` and PR #363 `f2a150e6`) currently re-validates only `DeviceExecutionLock.validate_handoff()` without re-fetching `che11395.device_admission.v1` before each device operation. Until a reviewed runner PR emits per-stage `structured_authority_checks[]`, `validate-export --mode production` fails closed as `BLOCKED`.
 
 ---
 
@@ -78,15 +84,26 @@ python3 -B startup_trace_tool.py verify-trace-processor --bin ./trace_processor_
 python3 -B startup_trace_tool.py fetch-trace-processor --out ./trace_processor_shell
 python3 -B startup_trace_tool.py self-check-pins --require-trace-processor
 
-# 4. Collect live DLP-1 device-lease status and Multica active-runs snapshots (no hand-made JSON)
-python3 -B startup_trace_tool.py collect-host-snapshots \
+# 4. Collect live Sol che11395.device_admission.v1 root, active runs, and lease status within <= 5s
+python3 -B startup_trace_tool.py collect-live-authority \
   --issue-id 01a24a83-a05b-7215-8a2a-6d3904ea8e2e \
-  --lease-id <dlp1-lease-id> \
+  --issue-key CHE-11395 \
+  --admission-root-id <sol-admission-root-comment-uuid> \
+  --expected-admission-body-sha256 <pinned-64hex-body-sha256> \
+  --serial <admitted-serial> \
   --executor-agent-id <executor-agent-uuid> \
   --executor-run-id <executor-run-uuid> \
-  --out-dir <output-dir>/host_snapshots
+  --window-id <admitted-window-id> \
+  --lease-id <dlp1-lease-id> \
+  --required-operation perfetto_startup_trace \
+  --expected-runner-sha <pinned-artemis-40hex-sha> \
+  --expected-apk-sha256 04dfab56a8363906990aaed695ddd5238ce11f31fe1d1f0684b2bd726d642afc \
+  --expected-signer-sha256 055049165d06dbea4fc8c728de0093b14ec1217265636d20dcf89f8e23161ec0 \
+  --expected-config-sha256 <pinned-config-pb-64hex-sha256> \
+  --operator-window-json <authenticated-operator-window-readback.json> \
+  --admission-json <output-dir>/live_authority_receipt.json
 
-# 5. Fail-closed end-to-end export validation (pins checked BEFORE trace_processor_shell executes)
+# 5. Fail-closed end-to-end export validation (pins checked BEFORE trace_processor_shell; re-fetches live authority)
 python3 -B startup_trace_tool.py validate-export \
   --mode production \
   --ui-framework flutter \
@@ -99,6 +116,11 @@ python3 -B startup_trace_tool.py validate-export \
   --executor-agent-id <executor-agent-uuid> \
   --executor-run-id <executor-run-uuid> \
   --window-id <admitted-window-id> \
+  --lease-id <dlp1-lease-id> \
+  --admission-root-id <sol-admission-root-comment-uuid> \
+  --expected-admission-body-sha256 <pinned-64hex-body-sha256> \
+  --operator-window-json <authenticated-operator-window-readback.json> \
+  --admission-json <output-dir>/post_export_authority_receipt.json \
   --expected-apk-sha256 04dfab56a8363906990aaed695ddd5238ce11f31fe1d1f0684b2bd726d642afc \
   --expected-signer-sha256 055049165d06dbea4fc8c728de0093b14ec1217265636d20dcf89f8e23161ec0 \
   --expected-runner-sha <pinned-artemis-40hex-sha> \
@@ -106,9 +128,6 @@ python3 -B startup_trace_tool.py validate-export \
   --trace <output-dir>/startup.pftrace \
   --config-pb ./configs/sa056-startup-trace-config-v2.pb \
   --export-receipt <output-dir>/perfetto_startup_trace.json \
-  --lease-json <output-dir>/host_snapshots/live_lease_status.json \
-  --active-runs-json <output-dir>/host_snapshots/live_active_runs.json \
-  --authority-json <output-dir>/sol_structured_authority.json \
   --apk-identity-json <output-dir>/apk_identity.json \
   --pre-diagnostics-json <output-dir>/pre/device_diagnostics.json \
   --post-diagnostics-json <output-dir>/post/device_diagnostics.json \
