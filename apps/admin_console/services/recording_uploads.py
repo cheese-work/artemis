@@ -248,6 +248,19 @@ class RecordingUploadStore:
             upload = self._owned_upload(host_id, upload_id)
             return upload.offset, upload.complete
 
+    def recording_id_for(self, host_id: str, upload_id: str) -> str | None:
+        """Return the recording ID for an upload owned by ``host_id``, if present."""
+        if not isinstance(upload_id, str) or not _UPLOAD_ID.fullmatch(upload_id):
+            return None
+        with self._lock:
+            try:
+                upload = self._read_metadata(self._root / f"{upload_id}.json")
+            except FileNotFoundError:
+                return None
+            if upload.host_id != host_id:
+                return None
+            return upload.recording_id
+
     def append(
         self, host_id: str, upload_id: str, offset: int, chunk: bytes, chunk_sha256: str
     ) -> tuple[int, bool]:

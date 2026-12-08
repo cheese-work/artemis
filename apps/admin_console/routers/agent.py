@@ -31,6 +31,7 @@ from apps.admin_console.core.agent_auth import (
     require_enrollment_code,
 )
 from apps.admin_console.services import host_registry as hr
+from apps.admin_console.services import recording_conversion as rc
 from apps.admin_console.services import recording_uploads as ru
 from apps.admin_console.services import run_storage
 from apps.admin_console.services.host_hub import CLOSE_REVOKED, host_hub
@@ -238,6 +239,11 @@ def _artifact_root() -> Path:
     return get_app_dir() / "recording-artifacts"
 
 
+def _conversion_root() -> Path:
+    """Private ffmpeg concat work directory: a sibling under the app dir."""
+    return get_app_dir() / "recording-conversions"
+
+
 _upload_store_guard = threading.Lock()
 _upload_store_instance: ru.RecordingUploadStore | None = None
 
@@ -252,10 +258,29 @@ def _upload_store() -> ru.RecordingUploadStore:
         return _upload_store_instance
 
 
+def _conversion_service() -> rc.RecordingConversionService:
+    return rc.get_conversion_service(
+        artifact_root=_artifact_root,
+        work_root=_conversion_root,
+        db_path=lambda: host_registry.db_path,
+    )
+
+
+def _enqueue_recording(recording_id: str) -> None:
+    _conversion_service().enqueue(recording_id)
+
+
+def _enqueue_completed_upload(host_id: str, upload_id: str) -> None:
+    recording_id = _upload_store().recording_id_for(host_id, upload_id)
+    if recording_id is not None:
+        _enqueue_recording(recording_id)
+
+
 def _reset_upload_store() -> None:
     global _upload_store_instance
     with _upload_store_guard:
         _upload_store_instance = None
+    rc.reset_default_conversion_service()
 
 
 _LEGACY_RECORDING_ID = re.compile(r"[0-9a-f]{32}")
@@ -358,16 +383,19 @@ async def create_upload(
     )
     if not assigned:
         raise _upload_error(404, "recording_unknown", "recording unknown")
+    store_recording_id = _store_recording_id(recording_id)
     upload_id, offset, complete = await _upload_call(
         host["id"],
         "create",
         session_id,
-        _store_recording_id(recording_id),
+        store_recording_id,
         length,
         digest,
         segment,
         last,
     )
+    if complete:
+        await anyio.to_thread.run_sync(_enqueue_recording, store_recording_id)
     return {"upload_id": upload_id, "offset": offset, "complete": complete}
 
 
@@ -394,6 +422,8 @@ async def append_upload(
     new_offset, complete = await _upload_call(
         host["id"], "append", upload_id, int(offset), chunk, checksum[1]
     )
+    if complete:
+        await anyio.to_thread.run_sync(_enqueue_completed_upload, host["id"], upload_id)
     return {"offset": new_offset, "complete": complete}
 
 

@@ -225,7 +225,7 @@ def _get_session_video_sync(session_id: str):
     recording = session_repo.get_video_recording_for_session(session_id)
     recording_status = str((recording or {}).get("status") or "")
 
-    if recording_status in ("recording", "finalizing"):
+    if recording_status in ("recording", "finalizing", "processing"):
         return {
             "session_id": session_id,
             "status": "processing",

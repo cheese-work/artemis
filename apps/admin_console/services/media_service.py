@@ -34,10 +34,10 @@ logger = logging.getLogger(__name__)
 
 
 def private_recording_roots() -> list[Path]:
-    """Private host-recording staging and immutable artifact directories."""
+    """Private host-recording staging, artifact, and conversion work directories."""
     app_dir = get_app_dir()
     roots: list[Path] = []
-    for name in ("recording-uploads", "recording-artifacts"):
+    for name in ("recording-uploads", "recording-artifacts", "recording-conversions"):
         try:
             roots.append((app_dir / name).resolve())
         except OSError:
