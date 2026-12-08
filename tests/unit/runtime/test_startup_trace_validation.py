@@ -2334,9 +2334,11 @@ def test_terra_p1_reproducer_and_sonnet_c1_c3_closed_wire_allowlist(
     )
 
 
+@pytest.mark.parametrize("force_ci_fallback", [False, True])
 def test_c1_validate_export_rejects_extra_events_categories_and_unknown_fields_before_trace_processor(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    force_ci_fallback: bool,
 ) -> None:
     """Verify Sol C1 disposition on the actual `validate-export` path before trace_processor_shell runs.
 
@@ -2349,7 +2351,7 @@ def test_c1_validate_export_rejects_extra_events_categories_and_unknown_fields_b
     accepting the deterministic pinned default config.
     """
     ctx = _stage_bundle(tmp_path)
-    host_tp = _find_pinned_host_trace_processor()
+    host_tp = None if force_ci_fallback else _find_pinned_host_trace_processor()
     real_tp = ctx["pkg_dir"] / "trace_processor_shell"
     if host_tp is not None:
         shutil.copy2(host_tp, real_tp)
@@ -2358,10 +2360,11 @@ def test_c1_validate_export_rejects_extra_events_categories_and_unknown_fields_b
         valid_csv = (
             ",".join(startup_trace_parser.EXPECTED_HEADER_1)
             + "\n"
-            + f'"VALID_FLUTTER_COLD",1,1,"cold",6100,"{TEST_PKG}","android_startups.ts",100000000,"FLUTTER_RASTER_FIRST_FRAME","GPURasterizer::Draw",1846000000,1746.000,1850000000,1850000000,950000000,950.000,54.410\n\n'
+            + f'"VALID",0,0,"",6100,"{TEST_PKG}","android_startups.ts",100000000,"FLUTTER_RASTER_FIRST_FRAME","GPURasterizer::Draw",1846000000,1846000000,1846000000,1850000000,1746.000,0.000,4.000\n\n'
             + ",".join(startup_trace_parser.EXPECTED_HEADER_2)
             + "\n"
-            + '1,12,6100,"main","OkHttp.executeCall",2,11,615000000,1495000000,880000000,0,880000000,880.000,880.000,50.401\n'
+            + '"exclusive_all_depths",12,11,"OkHttp.executeCall",2,615000000,880000000,880000000,880.000,880000000,880.000\n'
+            + '"root_depth_0",10,"[NULL]","MethodChannel#RemoteConfig.fetchAndActivate",0,580000000,950000000,950000000,950.000,40000000,40.000\n'
         )
         csv_fixture = tmp_path / "stub_valid.csv"
         csv_fixture.write_text(valid_csv, encoding="utf-8")
@@ -2371,8 +2374,8 @@ def test_c1_validate_export_rejects_extra_events_categories_and_unknown_fields_b
         tp_sha = _sha256_bytes(tp_bytes)
         prov_path = ctx["pkg_dir"] / "TRACE_PROCESSOR_PROVENANCE.json"
         prov_obj = json.loads(prov_path.read_text(encoding="utf-8"))
-        prov_obj["binary"]["sha256"] = tp_sha
-        prov_obj["binary"]["size_bytes"] = len(tp_bytes)
+        prov_obj["sha256"] = tp_sha
+        prov_obj["size_bytes"] = len(tp_bytes)
         prov_path.write_text(json.dumps(prov_obj, indent=2) + "\n", encoding="utf-8")
         monkeypatch.setattr(startup_trace_validator, "PINNED_TRACE_PROCESSOR_SHA256", tp_sha)
         monkeypatch.setattr(
