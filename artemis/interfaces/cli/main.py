@@ -31,6 +31,7 @@ from artemis.interfaces.cli.commands.helper import helper_app
 from artemis.interfaces.cli.commands.jev import jev_app
 from artemis.interfaces.cli.commands.init import init_command
 from artemis.interfaces.cli.commands.mcp import mcp_command
+from artemis.interfaces.cli.commands.perfetto_startup import perfetto_startup_command
 from artemis.interfaces.cli.commands.run import run_command
 from artemis.interfaces.cli.commands.server import server_app
 from artemis.interfaces.cli.commands.server_lifecycle import (
@@ -67,6 +68,10 @@ app.command(
     name="cold-start",
     help="Measure exact-serial Android cold-start TotalTime rows with native assertion reporting.",
 )(cold_start_command)
+app.command(
+    name="perfetto-startup",
+    help="Capture a lease-bound, synchronized Android cold-start Perfetto trace and export its manifest.",
+)(perfetto_startup_command)
 app.command(
     name="apk-install",
     help="Install or update a pinned APK via data-preserving install -r under a DLP-1 lease.",
