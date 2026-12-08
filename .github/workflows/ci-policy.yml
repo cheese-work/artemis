@@ -5,7 +5,6 @@
 # SECURITY — same boundary as mechanical-tier.yml: `pull_request_target` and `pull_request_review` run PR checks with
 # the BASE revision's checker. The job checks out the base SHA and only FETCHES head objects; gate.py reads the head's
 # `.github` tree as data. Do not add a head checkout, a head `run:` or a secret to this workflow.
-# `merge_group` checks out the default branch and copies every queued PR's `ci-policy` result (gate.py merge-group); gate.py fetches the group and head commits it must compare.
 # Not a required check until D-9 promotion; a push trigger is never needed (D-4).
 
 name: ci-policy
@@ -15,7 +14,6 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
   pull_request_review:
     types: [submitted, dismissed]
-  merge_group:
 
 permissions:
   contents: read
@@ -24,7 +22,7 @@ permissions:
 
 # One group per event type: a review run must not cancel the run for a newer push.
 concurrency:
-  group: ci-policy-${{ github.event_name }}-${{ github.event.pull_request.number || github.event.merge_group.head_sha }}
+  group: ci-policy-${{ github.event_name }}-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 jobs:
@@ -34,23 +32,22 @@ jobs:
     # approval (CHE-3275). A private repo never uses a GitHub-hosted runner (no spend, R6), so every event there runs on X99:
     # the job only runs the BASE checker and reads the head as data. In a public repo an untrusted head (fork PR,
     # `upstream-sync/*`, CHE-2887) runs on `ubuntu-latest` and keeps X99 isolated. The PR payload carries the head on both
-    # PR events (`github.head_ref` is empty on a review event). A queue run has no PR payload and stays on X99.
-    runs-on: ${{ github.repository_owner == 'cheese-work' && (github.event.repository.private || github.event_name == 'merge_group' || (github.event.pull_request.head.repo.full_name == github.repository && !startsWith(github.event.pull_request.head.ref, 'upstream-sync/'))) && fromJSON('["self-hosted","Linux","X64","cheese-x99-gate"]') || fromJSON('["ubuntu-latest"]') }}
+    # PR events (`github.head_ref` is empty on a review event).
+    runs-on: ${{ github.repository_owner == 'cheese-work' && (github.event.repository.private || (github.event.pull_request.head.repo.full_name == github.repository && !startsWith(github.event.pull_request.head.ref, 'upstream-sync/'))) && fromJSON('["self-hosted","Linux","X64","cheese-x99-gate"]') || fromJSON('["ubuntu-latest"]') }}
     timeout-minutes: 10
     env:
       GH_TOKEN: ${{ github.token }}
       PR_NUMBER: ${{ github.event.pull_request.number }}
       BASE_SHA: ${{ github.event.pull_request.base.sha }}
       HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-      GROUP_REF: ${{ github.event.merge_group.head_ref }}
       DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
       PRIVATE: ${{ github.event.repository.private && '--private' || '' }}
     steps:
       - name: Discard a reused workspace
         run: |
           find "$GITHUB_WORKSPACE" -mindepth 1 -delete
-      # A plain git checkout of the BASE sha (or the default branch for a queue run): no `actions/checkout` and no head
-      # ref, so the pull_request_target checkout rule has nothing to match and the base-only boundary stays visible.
+      # A plain git checkout of the BASE sha: no `actions/checkout` and no head ref, so the pull_request_target
+      # checkout rule has nothing to match and the base-only boundary stays visible.
       - name: Check out the trusted base
         run: |
           auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
@@ -60,7 +57,6 @@ jobs:
             fetch --quiet --no-tags origin "+refs/heads/*:refs/remotes/origin/*"
           git checkout --quiet --detach "${BASE_SHA:-refs/remotes/origin/${DEFAULT_BRANCH}}"
       - name: Fetch the head objects without checking them out
-        if: github.event_name != 'merge_group'
         run: |
           auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
           git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" \
@@ -72,11 +68,6 @@ jobs:
           python3 -m pip install --quiet --target "$RUNNER_TEMP/pydeps" pyyaml
           echo "PYTHONPATH=$RUNNER_TEMP/pydeps" >> "$GITHUB_ENV"
       - name: Check the PR against the base policy
-        if: github.event_name != 'merge_group'
         run: |
           python3 .github/ci-policy/gate.py pr --repo "$GITHUB_REPOSITORY" --pr "$PR_NUMBER" \
             --base "$BASE_SHA" --head "$HEAD_SHA" --default-branch "$DEFAULT_BRANCH" $PRIVATE
-      - name: Copy the queued PR's result
-        if: github.event_name == 'merge_group'
-        run: |
-          python3 .github/ci-policy/gate.py merge-group --repo "$GITHUB_REPOSITORY" --group-ref "$GROUP_REF"
