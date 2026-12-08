@@ -134,7 +134,7 @@ class RecordingUploadStore:
         self._disk_usage = disk_usage
         self._abandoned_after_seconds = abandoned_after_seconds
         self._lock = Lock()
-        self._directory_sync_pending = False
+        self._pending_directory_syncs: dict[Path, None] = {}
         self._root.mkdir(mode=0o700, exist_ok=True)
         os.chmod(self._root, 0o700)
         self._artifact_root.mkdir(mode=0o700, exist_ok=True)
@@ -174,7 +174,7 @@ class RecordingUploadStore:
             )
 
         with self._lock:
-            self._sync_pending_directory()
+            self._sync_pending_directories()
             now = self.clock()
             retained_uploads, _ = self._sweep_abandoned(now)
             for upload in retained_uploads:
@@ -227,6 +227,7 @@ class RecordingUploadStore:
                 complete=False,
             )
             part_path = self._root / f"{upload_id}.part"
+            self._mark_directory_dirty(self._root)
             descriptor = os.open(part_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
             try:
                 os.fsync(descriptor)
@@ -238,7 +239,7 @@ class RecordingUploadStore:
     def sweep_abandoned(self) -> list[str]:
         """Remove expired staging records and return their upload IDs."""
         with self._lock:
-            self._sync_pending_directory()
+            self._sync_pending_directories()
             _, deleted_ids = self._sweep_abandoned(self.clock())
             return deleted_ids
 
@@ -321,6 +322,7 @@ class RecordingUploadStore:
         return loaded
 
     def _publish(self, upload: _Upload) -> _Upload:
+        self._sync_pending_directories()
         if upload.complete:
             return upload
         part_path = self._root / f"{upload.upload_id}.part"
@@ -329,10 +331,12 @@ class RecordingUploadStore:
         record_path = self._artifact_record_path(upload.recording_id, upload.segment)
 
         dir_created = not recording_dir.exists()
+        if dir_created:
+            self._mark_directory_dirty(self._artifact_root)
         recording_dir.mkdir(mode=0o700, exist_ok=True)
         if dir_created:
             os.chmod(recording_dir, 0o700)
-            _fsync_directory(self._artifact_root)
+            self._sync_directory(self._artifact_root)
 
         if not artifact_path.exists():
             if not part_path.is_file() or part_path.stat().st_size != upload.declared_length:
@@ -343,9 +347,11 @@ class RecordingUploadStore:
                 os.fsync(part_fd)
             finally:
                 os.close(part_fd)
+            self._mark_directory_dirty(recording_dir)
+            self._mark_directory_dirty(self._root)
             os.replace(part_path, artifact_path)
-            _fsync_directory(recording_dir)
-            _fsync_directory(self._root)
+            self._sync_directory(recording_dir)
+            self._sync_directory(self._root)
         else:
             if (
                 not artifact_path.is_file()
@@ -353,9 +359,10 @@ class RecordingUploadStore:
             ):
                 raise OSError("published recording artifact is missing or incomplete")
             if part_path.exists():
+                self._mark_directory_dirty(self._root)
                 part_path.unlink()
-                _fsync_directory(self._root)
-            _fsync_directory(recording_dir)
+                self._sync_directory(self._root)
+            self._sync_directory(recording_dir)
 
         if not record_path.exists():
             record = {
@@ -368,7 +375,9 @@ class RecordingUploadStore:
                 "sha256": upload.sha256,
                 "published_at": upload.updated_at,
             }
+            self._mark_directory_dirty(recording_dir)
             _atomic_write(record_path, json.dumps(record).encode())
+            self._pending_directory_syncs.pop(recording_dir, None)
 
         completed = replace(upload, complete=True)
         self._write_metadata(completed)
@@ -388,11 +397,12 @@ class RecordingUploadStore:
         return retained_uploads, deleted_ids
 
     def _delete_upload(self, upload_id: str) -> None:
+        self._mark_directory_dirty(self._root)
         (self._root / f"{upload_id}.json").unlink()
-        self._directory_sync_pending = True
-        self._sync_pending_directory()
+        self._sync_pending_directories()
+        self._mark_directory_dirty(self._root)
         (self._root / f"{upload_id}.part").unlink(missing_ok=True)
-        _fsync_directory(self._root)
+        self._sync_directory(self._root)
 
     def _owned_upload(self, host_id: str, upload_id: str) -> _Upload:
         if not isinstance(upload_id, str) or not _UPLOAD_ID.fullmatch(upload_id):
@@ -403,7 +413,7 @@ class RecordingUploadStore:
             raise UploadNotFound from None
         if upload.host_id != host_id:
             raise UploadNotFound
-        self._sync_pending_directory()
+        self._sync_pending_directories()
         if not upload.complete and upload.offset == upload.declared_length:
             upload = self._publish(upload)
         return upload
@@ -437,15 +447,23 @@ class RecordingUploadStore:
         return upload
 
     def _write_metadata(self, upload: _Upload) -> None:
-        self._directory_sync_pending = True
+        self._mark_directory_dirty(self._root)
         _atomic_write(self._root / f"{upload.upload_id}.json", json.dumps(asdict(upload)).encode())
-        self._directory_sync_pending = False
+        self._pending_directory_syncs.pop(self._root, None)
 
-    def _sync_pending_directory(self) -> None:
-        """Resolve an interrupted metadata replace before acknowledging a retry."""
-        if self._directory_sync_pending:
-            _fsync_directory(self._root)
-            self._directory_sync_pending = False
+    def _mark_directory_dirty(self, path: Path) -> None:
+        self._pending_directory_syncs[path] = None
+
+    def _sync_directory(self, path: Path) -> None:
+        self._pending_directory_syncs[path] = None
+        _fsync_directory(path)
+        self._pending_directory_syncs.pop(path, None)
+
+    def _sync_pending_directories(self) -> None:
+        """Resolve any interrupted directory syncs before acknowledging a retry."""
+        for directory in list(self._pending_directory_syncs):
+            _fsync_directory(directory)
+            self._pending_directory_syncs.pop(directory, None)
 
     def _recover(self) -> None:
         for path in self._root.glob(".*.json.*"):

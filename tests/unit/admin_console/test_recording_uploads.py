@@ -562,6 +562,97 @@ def test_retry_syncs_directory_after_metadata_replace_error(
     assert synced == [staging]
 
 
+@pytest.mark.parametrize("retry_op", ["offset", "append", "create"])
+def test_same_process_retry_syncs_every_publish_directory_before_complete_ack(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retry_op: str
+) -> None:
+    baseline_staging, baseline_artifacts = _roots(tmp_path / "baseline")
+    (tmp_path / "baseline").mkdir()
+    baseline_store = RecordingUploadStore(baseline_staging, baseline_artifacts)
+    baseline_id, _, _ = baseline_store.create(HOST, SESSION, RECORDING, 9, DIGEST, segment=6)
+    original_ru_sync = recording_uploads._fsync_directory
+    original_cs_sync = config_store._fsync_directory
+    observed_dirs: list[Path] = []
+
+    def record_ru(path: Path) -> None:
+        observed_dirs.append(path)
+        original_ru_sync(path)
+
+    def record_cs(path: Path) -> None:
+        observed_dirs.append(path)
+        original_cs_sync(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(recording_uploads, "_fsync_directory", record_ru)
+        patch.setattr(config_store, "_fsync_directory", record_cs)
+        assert _append(baseline_store, baseline_id, 0, b"recording") == (9, True)
+
+    assert baseline_artifacts in observed_dirs
+    total_dir_syncs = len(observed_dirs)
+
+    for fail_index in range(1, total_dir_syncs + 1):
+        case_dir = tmp_path / f"case-{retry_op}-{fail_index}"
+        case_dir.mkdir()
+        staging, artifacts = _roots(case_dir)
+        store = RecordingUploadStore(staging, artifacts)
+        upload_id, _, _ = store.create(HOST, SESSION, RECORDING, 9, DIGEST, segment=6)
+
+        call_number = 0
+        failed_target: Path | None = None
+        keep_failing = True
+        retry_synced: list[Path] = []
+
+        def fault_sync(path: Path, *, delegate: Any) -> None:
+            nonlocal call_number, failed_target
+            call_number += 1
+            if failed_target is None and call_number == fail_index:
+                failed_target = path
+                raise OSError(f"injected directory sync failure on {path.name}")
+            if keep_failing and failed_target is not None and path == failed_target:
+                raise OSError(f"persistent directory sync failure on {path.name}")
+            retry_synced.append(path)
+            delegate(path)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                recording_uploads,
+                "_fsync_directory",
+                lambda p: fault_sync(p, delegate=original_ru_sync),
+            )
+            patch.setattr(
+                config_store,
+                "_fsync_directory",
+                lambda p: fault_sync(p, delegate=original_cs_sync),
+            )
+            with pytest.raises(OSError, match="injected directory sync failure"):
+                _append(store, upload_id, 0, b"recording")
+            assert failed_target is not None
+
+            # While the failed directory still cannot fsync, retry must not report complete.
+            with pytest.raises(OSError):
+                if retry_op == "offset":
+                    store.offset(HOST, upload_id)
+                elif retry_op == "append":
+                    _append(store, upload_id, 0, b"recording")
+                else:
+                    store.create(HOST, SESSION, RECORDING, 9, DIGEST, segment=6)
+
+            # Once fsync recovers in the same process, retry must sync the failed directory before ACK.
+            keep_failing = False
+            retry_synced.clear()
+            if retry_op == "offset":
+                assert store.offset(HOST, upload_id) == (9, True)
+            elif retry_op == "append":
+                assert _append(store, upload_id, 0, b"recording") == (9, True)
+            else:
+                assert store.create(HOST, SESSION, RECORDING, 9, DIGEST, segment=6) == (
+                    upload_id,
+                    9,
+                    True,
+                )
+            assert failed_target in retry_synced
+
+
 def test_create_rounds_up_required_space_and_reads_default_at_call_time(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
