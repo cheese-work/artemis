@@ -59,3 +59,84 @@ def require_native_scope(profile, device_serial, locked_app_package) -> None:
     if os.getenv("ARTEMIS_CHAT_SESSION_ID"):
         # The chat-session worker returns before the native exit mapping.
         raise ValueError("assertion-exit does not support chat sessions")
+
+
+def merge_timing_test_summary(
+    result,
+    timing_report_path,
+    *,
+    serial: str,
+    package: str,
+    run_id: str | None = None,
+    component: str | None = None,
+) -> dict:
+    """Fold a verified host cold-start timing report into a native ``test_summary``.
+
+    Fail closed: a missing, unreadable, tampered, or mismatched timing report
+    (including an omitted, blank, or mismatched ``run_id``) produces an
+    inconclusive native summary regardless of any LLM output or caller-supplied
+    ``test_summary``.
+    """
+    from artemis.runtime.cold_start_timing import verify_cold_start_report
+
+    try:
+        verified = verify_cold_start_report(
+            timing_report_path,
+            serial=serial,
+            package=package,
+            run_id=run_id if isinstance(run_id, str) else "",
+            component=component,
+        )
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        return {
+            "test_summary": {
+                "task_status": "inconclusive",
+                "passed": 0,
+                "failed": 0,
+                "inconclusive": 1,
+                "unchecked": 0,
+                "retired": 0,
+                "failed_items": [],
+                "retired_items": [],
+                "timing_error": str(exc),
+            }
+        }
+
+    timing_summary = verified["test_summary"]
+    base_summary = result.get("test_summary") if isinstance(result, dict) else None
+    if native_assertion_exit_code(result) == EXIT_INCONCLUSIVE or not isinstance(
+        base_summary, dict
+    ):
+        return {
+            "test_summary": {
+                "task_status": "inconclusive",
+                "passed": 0,
+                "failed": 0,
+                "inconclusive": 1,
+                "unchecked": 0,
+                "retired": 0,
+                "failed_items": [],
+                "retired_items": [],
+                "timing_error": "Native UI test_summary missing or incomplete.",
+            }
+        }
+
+    merged_summary = {
+        "task_status": (
+            "completed"
+            if base_summary.get("task_status") == "completed"
+            and timing_summary.get("task_status") == "completed"
+            else "inconclusive"
+        ),
+        "passed": base_summary["passed"] + timing_summary["passed"],
+        "failed": base_summary["failed"] + timing_summary["failed"],
+        "inconclusive": base_summary["inconclusive"] + timing_summary["inconclusive"],
+        "unchecked": base_summary["unchecked"] + timing_summary["unchecked"],
+        "retired": base_summary["retired"] + timing_summary["retired"],
+        "failed_items": [*base_summary["failed_items"], *timing_summary["failed_items"]],
+        "retired_items": [*base_summary["retired_items"], *timing_summary["retired_items"]],
+    }
+    merged = dict(result) if isinstance(result, dict) else {}
+    merged["test_summary"] = merged_summary
+    merged["timing_report_sha256"] = verified["report_sha256"]
+    return merged

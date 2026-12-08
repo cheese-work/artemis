@@ -3,6 +3,7 @@
 import hashlib
 import json
 from pathlib import Path
+import subprocess
 
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -15,6 +16,17 @@ APK_SHA256 = "38a9b0c53917c5cbf24f78625ac06d6e4a08e1bb1a8c0ac688c663884909f082"
 
 def _candidate() -> dict:
     return json.loads(CANDIDATE_PATH.read_text(encoding="utf-8"))
+
+
+def _source_bytes(commit_sha: str, path: str) -> bytes:
+    result = subprocess.run(
+        ["git", "show", f"{commit_sha}:{path}"],
+        cwd=REPO_ROOT,
+        check=False,
+        capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr.decode("utf-8")
+    return result.stdout
 
 
 def test_candidate_pins_runner_device_app_and_journey():
@@ -32,7 +44,7 @@ def test_candidate_pins_runner_device_app_and_journey():
         ),
     }
     for source in runner["source_files"]:
-        content = (REPO_ROOT / source["path"]).read_bytes()
+        content = _source_bytes(runner["commit_sha"], source["path"])
         assert hashlib.sha256(content).hexdigest() == source["digest_sha256"]
 
     target = candidate["target"]
@@ -95,3 +107,14 @@ def test_journey_requires_clean_pass_rerun_negative_control_and_release():
         "execution evidence: NOT-RUN",
     ):
         assert required_text.casefold() in normalized_journey
+
+
+def test_ci_fetches_che5967_runner_source_before_tests():
+    workflow = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+
+    assert "name: Fetch CHE-5967 receipt sources" in workflow
+    assert f"git fetch --no-tags --depth=1 origin \\\n            {RUNNER_SHA}" in workflow
+    assert f"git cat-file -e {RUNNER_SHA}^{{commit}}" in workflow
+    assert workflow.index("name: Fetch CHE-5967 receipt sources") < workflow.index(
+        "name: Run deterministic Python tests"
+    )

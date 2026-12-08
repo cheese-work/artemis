@@ -112,6 +112,12 @@ jobs:
           git cat-file -e feefd94c72dbce0fa1afc109ffe3d8254f565d6b^{commit}
           git cat-file -e 096411113522abc37964256833fecbbac4778af4^{commit}
 
+      - name: Fetch CHE-5967 receipt sources
+        run: |
+          git fetch --no-tags --depth=1 origin \
+            676320699514778d7b589783cb5590ada8d4048f
+          git cat-file -e 676320699514778d7b589783cb5590ada8d4048f^{commit}
+
       - name: Run deterministic Python tests
         if: matrix.suite == 'deterministic'
         run: >-
