@@ -8,7 +8,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
-ADAPTER = ROOT / "qualification/tools/e1a_ledger_exit_v13.py"
+ADAPTER = ROOT / "qualification/tools/e1a_ledger_exit_v14.py"
 IDS = (
     "E1A_H1_LISTENER_DELTA",
     "E1A_H2_HOST_LIFETIME",
@@ -212,7 +212,7 @@ def fixture(root):
     }
     manifest = {
         **EXPECTED,
-        "schema": "e1a-observation-v13",
+        "schema": "e1a-observation-v14",
         "complete": True,
         "mode": "measurement",
         "fault": None,
@@ -1458,9 +1458,7 @@ def test_h2_nested_lifetimes_keep_the_largest_union_end_and_gap():
                 ("rerun", "next", "release", 420),
             ],
         )
-        _set_h2_events(
-            files, events, ["inner", "next", "outer"], window_ms=50, overlap_ms=50
-        )
+        _set_h2_events(files, events, ["inner", "next", "outer"], window_ms=50, overlap_ms=50)
         files[5]["hypothesis_results"][POSITIVE[1]] = "supported"
         files = rewrite(root, files)
         result = invoke(root, files)
@@ -1490,9 +1488,7 @@ def test_h2_nested_boundary_union_retains_each_observed_host():
                 ("rerun", "next", "release", 4960),
             ],
         )
-        _set_h2_events(
-            files, events, ["nested", "next", "outer"], window_ms=0, overlap_ms=0
-        )
+        _set_h2_events(files, events, ["nested", "next", "outer"], window_ms=0, overlap_ms=0)
         files = rewrite(root, files)
         result = invoke(root, files)
         diagnostic = json.loads(result.stdout)
@@ -1500,6 +1496,69 @@ def test_h2_nested_boundary_union_retains_each_observed_host():
         assert diagnostic["reason"] == "h2_transition_window_overrun", diagnostic
         assert diagnostic["measured_ms"] == 4900, diagnostic
         assert diagnostic["maximum_ms"] == 350
+
+
+def test_h2_nested_outer_lifetime_bridges_inner_union_gap():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        files = fixture(root)
+        observation = files[5]["observations"][POSITIVE[1]]
+        events = _events_for_h2(
+            observation,
+            [
+                ("ready", "prior", "attach", 0),
+                ("ready", "outer", "attach", 50),
+                ("running", "prior", "detach", 90),
+                ("running", "prior", "release", 91),
+                ("running", "inner", "attach", 100),
+                ("running", "inner", "detach", 150),
+                ("running", "inner", "release", 151),
+                ("complete", "outer", "detach", 300),
+                ("complete", "outer", "release", 300),
+                ("rerun", "outer", "attach", 300),
+                ("rerun", "outer", "release", 301),
+            ],
+        )
+        _set_h2_events(files, events, ["inner", "outer", "prior"], window_ms=0, overlap_ms=50)
+        files[5]["hypothesis_results"][POSITIVE[1]] = "supported"
+        files = rewrite(root, files)
+        result = invoke(root, files)
+        diagnostic = json.loads(result.stdout)
+        assert result.returncode == 0, diagnostic
+        assert diagnostic["reason"] == "complete_measurement", diagnostic
+
+
+def test_h2_nested_ready_host_union_survives_end_first_sorting():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        files = fixture(root)
+        observation = files[5]["observations"][POSITIVE[1]]
+        events = _events_for_h2(
+            observation,
+            [
+                ("ready", "A", "attach", 0),
+                ("ready", "B", "attach", 100),
+                ("ready", "B", "detach", 150),
+                ("ready", "B", "release", 151),
+                ("ready", "C", "attach", 200),
+                ("ready", "C", "detach", 250),
+                ("ready", "C", "release", 251),
+                ("ready", "A", "detach", 300),
+                ("ready", "A", "release", 301),
+                ("running", "D", "attach", 400),
+                ("complete", "D", "detach", 450),
+                ("complete", "D", "release", 451),
+                ("rerun", "E", "attach", 500),
+                ("rerun", "E", "detach", 520),
+                ("rerun", "E", "release", 521),
+            ],
+        )
+        _set_h2_events(files, events, ["A", "B", "C", "D", "E"], window_ms=100)
+        files = rewrite(root, files)
+        result = invoke(root, files)
+        diagnostic = json.loads(result.stdout)
+        assert result.returncode == 0, diagnostic
+        assert diagnostic["reason"] == "complete_measurement", diagnostic
 
 
 if __name__ == "__main__":
@@ -1549,6 +1608,8 @@ if __name__ == "__main__":
         test_h2_ready_to_running_overlap_is_measured_across_boundary,
         test_h2_nested_lifetimes_keep_the_largest_union_end_and_gap,
         test_h2_nested_boundary_union_retains_each_observed_host,
+        test_h2_nested_outer_lifetime_bridges_inner_union_gap,
+        test_h2_nested_ready_host_union_survives_end_first_sorting,
     ):
         check()
     print("E1a v14 adapter regression checks passed")
