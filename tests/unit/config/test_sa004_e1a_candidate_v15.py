@@ -1623,16 +1623,19 @@ def boundary_overlap_case(root, overlap_ms, crossing_first):
         cross, short = "host-a", "host-z"
         rows = (
             ("ready", cross, "attach", 0),
-            ("running", short, "attach", 100),
-            ("running", short, "detach", 100 + overlap_ms),
-            ("running", short, "release", 101 + overlap_ms),
-            ("complete", cross, "detach", 2100),
-            ("complete", cross, "release", 2101),
-            ("rerun", cross, "attach", 2110),
-            ("rerun", cross, "release", 2120),
+            ("ready", short, "attach", 100),
+            ("ready", short, "detach", 100 + overlap_ms),
+            ("ready", short, "release", 100 + overlap_ms),
+            ("running", cross, "detach", 101 + overlap_ms),
+            ("running", cross, "release", 101 + overlap_ms),
+            ("running", cross, "attach", 102 + overlap_ms),
+            ("complete", cross, "detach", 103 + overlap_ms),
+            ("complete", cross, "release", 103 + overlap_ms),
+            ("rerun", cross, "attach", 104 + overlap_ms),
+            ("rerun", cross, "release", 105 + overlap_ms),
         )
-        final_ms = 2120
-        window_ms = 10
+        final_ms = 105 + overlap_ms
+        window_ms = 1
     else:
         cross, short = "host-z", "host-a"
         rows = (
