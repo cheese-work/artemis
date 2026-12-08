@@ -345,6 +345,9 @@ async def on_startup():
     # Workers killed together with a previous daemon never remuxed their
     # recordings; publish whatever raw files they left behind.
     asyncio.create_task(asyncio.to_thread(task_queue_service.recover_orphaned_recordings_on_launch))
+    from apps.admin_console.services import recording_conversion
+
+    asyncio.create_task(asyncio.to_thread(recording_conversion.recover_on_launch))
 
     if host_agent_enabled():
         host_registry.reset_for_boot()

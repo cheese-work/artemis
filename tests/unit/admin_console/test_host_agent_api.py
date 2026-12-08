@@ -37,6 +37,7 @@ from apps.admin_console.routers import agent as agent_router
 from apps.admin_console.core.access_control import AdminAPIError, admin_api_error_handler
 from apps.admin_console.server import proxy_aware_app
 from apps.admin_console.services import host_registry as hr
+from apps.admin_console.services import recording_conversion as rc_module
 from apps.admin_console.services import run_storage
 from apps.admin_console.services.host_registry import host_registry
 from apps.admin_console.services.host_tunnel import HostTunnels
@@ -1516,6 +1517,10 @@ def upload_staging(tmp_path, monkeypatch):
     """Private staging and artifact roots per test, outside everything the server scans."""
     monkeypatch.setattr(agent_router, "_staging_root", lambda: tmp_path / "recording-uploads")
     monkeypatch.setattr(agent_router, "_artifact_root", lambda: tmp_path / "recording-artifacts")
+    monkeypatch.setattr(
+        agent_router, "_conversion_root", lambda: tmp_path / "recording-conversions"
+    )
+    monkeypatch.setattr(rc_module, "TRACES_PATH", tmp_path / "traces")
     agent_router._reset_upload_store()
     yield tmp_path / "recording-uploads"
     agent_router._reset_upload_store()
@@ -2005,3 +2010,71 @@ def test_upload_delete_is_204_then_gone(admin, recording_store):
     assert admin.delete(url, headers=headers).status_code == 204
     gone = admin.get(url, headers=headers)
     assert gone.status_code == 404 and gone.json()["code"] == "upload_not_found"
+
+
+def test_upload_route_enqueues_conversion_only_on_complete_and_is_noop_when_ready(
+    admin, recording_store, tmp_path, monkeypatch
+):
+    from contextlib import closing as _closing
+    import subprocess
+
+    monkeypatch.setattr(run_storage, "disk_usage", lambda _path: SimpleNamespace(free=10_000_000))
+    enqueued: list[tuple[str, bool]] = []
+    ffmpeg_calls: list[str] = []
+
+    def fake_runner(cmd: list[str], _timeout: float) -> subprocess.CompletedProcess[bytes]:
+        ffmpeg_calls.append(cmd[-1])
+        from pathlib import Path
+
+        Path(cmd[-1]).write_bytes(b"mp4-bytes")
+        return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+    service = rc_module.get_conversion_service(
+        artifact_root=agent_router._artifact_root,
+        work_root=agent_router._conversion_root,
+        db_path=lambda: host_registry.db_path,
+    )
+    monkeypatch.setattr(service, "_ffmpeg_runner", fake_runner)
+    real_enqueue = service.enqueue
+
+    def spy_enqueue(recording_id: str) -> bool:
+        try:
+            asyncio.get_running_loop()
+            off_loop = False
+        except RuntimeError:
+            off_loop = True
+        enqueued.append((recording_id, off_loop))
+        return real_enqueue(recording_id)
+
+    monkeypatch.setattr(service, "enqueue", spy_enqueue)
+
+    first, second = b"part-a-", b"part-b"
+    payload = first + second
+    _, headers, recording_id, upload_id = _assigned_upload(
+        admin, recording_store, payload, segment=1, last=True
+    )
+
+    # Non-final PATCH does not enqueue.
+    partial = _patch(admin, headers, upload_id, 0, first)
+    assert partial.status_code == 200 and partial.json()["complete"] is False
+    assert enqueued == []
+
+    # Final PATCH answers complete: true and enqueues off the event loop.
+    final = _patch(admin, headers, upload_id, len(first), second)
+    assert final.status_code == 200 and final.json()["complete"] is True
+    assert enqueued == [(recording_id, True)]
+    assert service.wait_for_idle(5.0)
+    assert len(ffmpeg_calls) == 1
+
+    with _closing(sqlite3.connect(host_registry.db_path)) as conn:
+        status_row = conn.execute(
+            "SELECT status FROM video_recordings WHERE video_id = ?", (recording_id,)
+        ).fetchone()
+    assert status_row == ("ready",)
+
+    # Repeated POST for an already-published segment enqueues again and is a no-op once ready.
+    repeat_post = _create_upload(admin, headers, recording_id, payload, segment=1, last=True)
+    assert repeat_post.status_code == 200 and repeat_post.json()["complete"] is True
+    assert enqueued == [(recording_id, True), (recording_id, True)]
+    assert service.wait_for_idle(5.0)
+    assert len(ffmpeg_calls) == 1
