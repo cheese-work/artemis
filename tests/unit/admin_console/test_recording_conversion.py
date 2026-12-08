@@ -8,6 +8,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -217,6 +218,39 @@ def test_ready_check_requires_contiguous_segments_and_last_flag(tmp_path: Path) 
         service.shutdown()
 
 
+def _probe_duration_seconds(path: Path) -> float:
+    if shutil.which("ffprobe") is not None:
+        probe = subprocess.run(
+            [
+                get_ffprobe_path(),
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "json",
+                str(path),
+            ],
+            check=True,
+            capture_output=True,
+            timeout=15,
+        )
+        return float(json.loads(probe.stdout)["format"]["duration"])
+
+    # CI containers bundle ffmpeg via imageio_ffmpeg without a separate ffprobe binary.
+    probe = subprocess.run(
+        [get_ffmpeg_path(), "-i", str(path)],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    match = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", probe.stderr)
+    assert match is not None, probe.stderr
+    hours, minutes, seconds = match.groups()
+    return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+
+
 def test_real_ffmpeg_concatenates_two_mkv_segments_to_playable_mp4(tmp_path: Path) -> None:
     if not _ffmpeg_available():
         pytest.skip("ffmpeg is not available")
@@ -250,22 +284,7 @@ def test_real_ffmpeg_concatenates_two_mkv_segments_to_playable_mp4(tmp_path: Pat
     assert (tmp_path / "recording-conversions").stat().st_mode & 0o777 == 0o700
     assert not list((tmp_path / "recording-conversions").iterdir())
 
-    probe = subprocess.run(
-        [
-            get_ffprobe_path(),
-            "-v",
-            "error",
-            "-show_entries",
-            "format=duration",
-            "-of",
-            "json",
-            str(target_path),
-        ],
-        check=True,
-        capture_output=True,
-        timeout=15,
-    )
-    duration = float(json.loads(probe.stdout)["format"]["duration"])
+    duration = _probe_duration_seconds(target_path)
     assert 0.7 <= duration <= 1.5
 
     row = _video_row(db_path, recording_id)
