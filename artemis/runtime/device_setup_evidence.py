@@ -390,7 +390,15 @@ def _resolve_android_build_tool(binary_name: str, env_override_var: str) -> str:
     )
 
 
-def _inspect_apk_on_host(apk_path: Path) -> dict[str, Any]:
+def _precheck_apk_file(
+    apk_path: Path,
+    *,
+    expected_sha256: str | None = None,
+    mismatch_error_cls: type[
+        SetupEvidenceConfigError | SetupEvidenceAuthorizationError
+    ] = SetupEvidenceAuthorizationError,
+    mismatch_message: str | None = None,
+) -> tuple[str, int]:
     if not isinstance(apk_path, Path):
         apk_path = Path(apk_path)
     if not apk_path.is_file():
@@ -403,6 +411,22 @@ def _inspect_apk_on_host(apk_path: Path) -> dict[str, Any]:
     apk_sha256, size_bytes = _sha256_file(apk_path)
     if size_bytes <= 0:
         raise SetupEvidenceConfigError(f"APK file is empty: {apk_path}")
+    if expected_sha256 is not None and apk_sha256 != expected_sha256:
+        raise mismatch_error_cls(
+            mismatch_message
+            or f"Candidate APK sha256 mismatch: expected {expected_sha256}, got {apk_sha256}."
+        )
+    return apk_sha256, size_bytes
+
+
+def _inspect_apk_on_host(
+    apk_path: Path,
+    *,
+    expected_sha256: str | None = None,
+) -> dict[str, Any]:
+    if not isinstance(apk_path, Path):
+        apk_path = Path(apk_path)
+    apk_sha256, size_bytes = _precheck_apk_file(apk_path, expected_sha256=expected_sha256)
 
     aapt2_bin = _resolve_android_build_tool("aapt2", "ARTEMIS_AAPT2_PATH")
     apksigner_bin = _resolve_android_build_tool("apksigner", "ARTEMIS_APKSIGNER_PATH")
@@ -1033,27 +1057,31 @@ def install_apk_leased(
         )
 
     resolved_apk = Path(apk_path).resolve()
-    host_apk = _inspect_apk_on_host(resolved_apk)
-    if host_apk["sha256"] != clean_apk_sha:
-        raise SetupEvidenceAuthorizationError(
-            f"Candidate APK sha256 mismatch: expected {clean_apk_sha}, got {host_apk['sha256']}."
-        )
-    if host_apk["package"] != clean_package:
-        raise SetupEvidenceAuthorizationError(
-            f"Candidate APK package '{host_apk['package']}' mismatches locked package '{clean_package}'."
-        )
-    if clean_signer_sha not in host_apk["apksigner"]["signer_sha256s"]:
-        raise SetupEvidenceAuthorizationError(
-            "Candidate APK signer certificate SHA-256 does not match --expected-signer-sha256."
-        )
-    if expected_version_code is not None and host_apk["version_code"] != expected_version_code:
-        raise SetupEvidenceAuthorizationError(
-            f"Candidate APK versionCode {host_apk['version_code']} != expected {expected_version_code}."
-        )
-    if expected_version_name is not None and host_apk["version_name"] != expected_version_name:
-        raise SetupEvidenceAuthorizationError(
-            f"Candidate APK versionName {host_apk['version_name']!r} != expected {expected_version_name!r}."
-        )
+    _precheck_apk_file(resolved_apk, expected_sha256=clean_apk_sha)
+
+    def _validate_candidate_host_apk() -> dict[str, Any]:
+        inspected = _inspect_apk_on_host(resolved_apk, expected_sha256=clean_apk_sha)
+        if inspected["package"] != clean_package:
+            raise SetupEvidenceAuthorizationError(
+                f"Candidate APK package '{inspected['package']}' mismatches locked package '{clean_package}'."
+            )
+        if clean_signer_sha not in inspected["apksigner"]["signer_sha256s"]:
+            raise SetupEvidenceAuthorizationError(
+                "Candidate APK signer certificate SHA-256 does not match --expected-signer-sha256."
+            )
+        if expected_version_code is not None and inspected["version_code"] != expected_version_code:
+            raise SetupEvidenceAuthorizationError(
+                f"Candidate APK versionCode {inspected['version_code']} != expected {expected_version_code}."
+            )
+        if expected_version_name is not None and inspected["version_name"] != expected_version_name:
+            raise SetupEvidenceAuthorizationError(
+                f"Candidate APK versionName {inspected['version_name']!r} != expected {expected_version_name!r}."
+            )
+        if type(inspected["version_code"]) is not int or inspected["version_code"] < 0:
+            raise SetupEvidenceAuthorizationError(
+                "Candidate APK lacks a valid non-negative integer versionCode for DLP-1 app_preserve journal."
+            )
+        return inspected
 
     active_transport = transport if transport is not None else EndpointTransport.current()
     endpoint = active_transport.endpoint
@@ -1102,14 +1130,26 @@ def install_apk_leased(
                 f"Could not evaluate device policy: {exc}"
             ) from exc
 
-        # 1. Read-only pre-install inspection (revalidates lease before every ADB command)
-        pm_pre = _leased_transport_run(
-            transport=active_transport,
-            lock=active_lock,
-            handoff_active=True,
-            argv=["-s", clean_serial, "shell", "pm", "path", clean_package],
-            timeout_seconds=min(clean_timeout, 30.0),
-        )
+        # 1. Host APK inspection runs before any ADB call on unrestricted phones, while
+        # restricted phones enforce device_policy.authorize first (writing command_receipt.json).
+        if restricted is None:
+            host_apk = _validate_candidate_host_apk()
+            pm_pre = _leased_transport_run(
+                transport=active_transport,
+                lock=active_lock,
+                handoff_active=True,
+                argv=["-s", clean_serial, "shell", "pm", "path", clean_package],
+                timeout_seconds=min(clean_timeout, 30.0),
+            )
+        else:
+            pm_pre = _leased_transport_run(
+                transport=active_transport,
+                lock=active_lock,
+                handoff_active=True,
+                argv=["-s", clean_serial, "shell", "pm", "path", clean_package],
+                timeout_seconds=min(clean_timeout, 30.0),
+            )
+            host_apk = _validate_candidate_host_apk()
         pre_paths = _parse_pm_paths(
             _decode_stream(pm_pre.stdout),
             _decode_stream(pm_pre.stderr),
@@ -1587,46 +1627,55 @@ def inspect_installed_apk_identity(
         expected_lease_run_id=lease_run_id,
     )
 
-    pinned_base_meta = (
-        _inspect_apk_on_host(Path(apk_path).resolve()) if apk_path is not None else None
-    )
-    pinned_splits_meta = [_inspect_apk_on_host(Path(p).resolve()) for p in split_apk_paths]
-
-    if pinned_base_meta is not None and pinned_base_meta["package"] != clean_package:
-        raise SetupEvidenceConfigError(
-            f"Pinned input APK package '{pinned_base_meta['package']}' != '{clean_package}'."
-        )
-    for split_meta in pinned_splits_meta:
-        if split_meta["package"] != clean_package or split_meta["split_name"] is None:
-            raise SetupEvidenceConfigError(
-                "Each --split-apk-path must be a valid split APK for the same --locked-app."
-            )
-
     clean_expected_sha = (
         _validate_sha256(expected_apk_sha256, "expected_apk_sha256")
         if expected_apk_sha256 is not None
         else None
     )
-    if (
-        pinned_base_meta is not None
-        and clean_expected_sha is not None
-        and pinned_base_meta["sha256"] != clean_expected_sha
-    ):
-        raise SetupEvidenceConfigError("--apk-path SHA-256 does not match --expected-apk-sha256.")
-    effective_expected_base_sha = (
-        clean_expected_sha
-        if clean_expected_sha is not None
-        else (pinned_base_meta["sha256"] if pinned_base_meta is not None else "")
-    )
-    clean_expected_signer = (
+    explicit_expected_signer = (
         _validate_sha256(expected_signer_sha256, "expected_signer_sha256")
         if expected_signer_sha256 is not None
-        else (
-            pinned_base_meta["apksigner"]["signer_sha256s"][0]
-            if pinned_base_meta is not None
-            else None
-        )
+        else None
     )
+    resolved_base_apk = Path(apk_path).resolve() if apk_path is not None else None
+    resolved_split_apks = [Path(p).resolve() for p in split_apk_paths]
+    if resolved_base_apk is not None:
+        _precheck_apk_file(
+            resolved_base_apk,
+            expected_sha256=clean_expected_sha,
+            mismatch_error_cls=SetupEvidenceConfigError,
+            mismatch_message="--apk-path SHA-256 does not match --expected-apk-sha256.",
+        )
+    for resolved_split in resolved_split_apks:
+        _precheck_apk_file(resolved_split)
+
+    def _inspect_pinned_inputs() -> tuple[
+        dict[str, Any] | None, list[dict[str, Any]], str, str | None
+    ]:
+        base_meta = (
+            _inspect_apk_on_host(resolved_base_apk) if resolved_base_apk is not None else None
+        )
+        splits_meta = [_inspect_apk_on_host(p) for p in resolved_split_apks]
+        if base_meta is not None and base_meta["package"] != clean_package:
+            raise SetupEvidenceConfigError(
+                f"Pinned input APK package '{base_meta['package']}' != '{clean_package}'."
+            )
+        for split_meta in splits_meta:
+            if split_meta["package"] != clean_package or split_meta["split_name"] is None:
+                raise SetupEvidenceConfigError(
+                    "Each --split-apk-path must be a valid split APK for the same --locked-app."
+                )
+        eff_base_sha = (
+            clean_expected_sha
+            if clean_expected_sha is not None
+            else (base_meta["sha256"] if base_meta is not None else "")
+        )
+        eff_signer = (
+            explicit_expected_signer
+            if explicit_expected_signer is not None
+            else (base_meta["apksigner"]["signer_sha256s"][0] if base_meta is not None else None)
+        )
+        return base_meta, splits_meta, eff_base_sha, eff_signer
 
     active_transport = transport if transport is not None else EndpointTransport.current()
     endpoint = active_transport.endpoint
@@ -1674,13 +1723,34 @@ def inspect_installed_apk_identity(
                 f"Could not evaluate device policy: {exc}"
             ) from exc
 
-        pm_done = _leased_transport_run(
-            transport=active_transport,
-            lock=active_lock,
-            handoff_active=True,
-            argv=["-s", clean_serial, "shell", "pm", "path", clean_package],
-            timeout_seconds=min(clean_timeout, 30.0),
-        )
+        if restricted is None:
+            (
+                pinned_base_meta,
+                pinned_splits_meta,
+                effective_expected_base_sha,
+                clean_expected_signer,
+            ) = _inspect_pinned_inputs()
+            pm_done = _leased_transport_run(
+                transport=active_transport,
+                lock=active_lock,
+                handoff_active=True,
+                argv=["-s", clean_serial, "shell", "pm", "path", clean_package],
+                timeout_seconds=min(clean_timeout, 30.0),
+            )
+        else:
+            pm_done = _leased_transport_run(
+                transport=active_transport,
+                lock=active_lock,
+                handoff_active=True,
+                argv=["-s", clean_serial, "shell", "pm", "path", clean_package],
+                timeout_seconds=min(clean_timeout, 30.0),
+            )
+            (
+                pinned_base_meta,
+                pinned_splits_meta,
+                effective_expected_base_sha,
+                clean_expected_signer,
+            ) = _inspect_pinned_inputs()
         device_paths = _parse_pm_paths(
             _decode_stream(pm_done.stdout),
             _decode_stream(pm_done.stderr),

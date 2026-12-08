@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -40,6 +41,7 @@ from artemis.runtime.device_setup_evidence import (
     SDK_LOGS_SCHEMA_VERSION,
     SetupEvidenceAuthorizationError,
     SetupEvidenceConfigError,
+    _resolve_android_build_tool,
     _sanitize_log_tag,
     _scrub_secret_tokens,
     collect_device_diagnostics,
@@ -73,6 +75,111 @@ ISSUE_ID = "CHE-11395"
 LEASE_RUN_ID = "01a25467-8612-7307-ae07-5e0bc63f988b"
 AGENT_ID = "33efc356-df6f-4068-b8f7-6cc385099018"
 SECRET_BINDING_TOKEN = "secret-binding-token-do-not-leak-9f8e7d6c5b4a"
+
+
+def _install_hermetic_android_build_tool_stubs(bin_dir: Path) -> tuple[Path, Path]:
+    """Create SHA-256-verifying, ZIP-validating aapt2/apksigner stubs for SDK-less CI containers."""
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    aapt2_stub = bin_dir / "aapt2"
+    apksigner_stub = bin_dir / "apksigner"
+
+    badging_map = {
+        FIXTURE_APK_SHA256: (
+            "package: name='com.cheese.smartqa.fixture' versionCode='1' versionName='1.0' "
+            "platformBuildVersionName='17' platformBuildVersionCode='37' compileSdkVersion='37' "
+            "compileSdkVersionCodename='17'\n"
+            "minSdkVersion:'24'\n"
+            "targetSdkVersion:'35'\n"
+            "application: label='SmartQA fixture' icon=''\n"
+            "launchable-activity: name='com.cheese.smartqa.fixture.MainActivity'  label='' icon=''\n"
+            "supports-any-density: 'true'\n"
+        ),
+        ESCAPE_APK_SHA256: (
+            "package: name='com.cheese.smartqa.fixture.escape' versionCode='1' versionName='1.0' "
+            "platformBuildVersionName='17' platformBuildVersionCode='37' compileSdkVersion='37' "
+            "compileSdkVersionCodename='17'\n"
+            "minSdkVersion:'24'\n"
+            "targetSdkVersion:'35'\n"
+            "application: label='SmartQA fixture escape' icon=''\n"
+            "supports-any-density: 'true'\n"
+        ),
+    }
+    apksigner_stdout = (
+        "Verifies\n"
+        "Verified using v1 scheme (JAR signing): false\n"
+        "Verified using v2 scheme (APK Signature Scheme v2): true\n"
+        "Verified using v3 scheme (APK Signature Scheme v3): true\n"
+        "Verified using v3.1 scheme (APK Signature Scheme v3.1): false\n"
+        "Verified using v4 scheme (APK Signature Scheme v4): false\n"
+        "Verified for SourceStamp: false\n"
+        "Number of signers: 1\n"
+        "Signer #1 certificate DN: CN=Android Debug, O=Android, C=US\n"
+        f"Signer #1 certificate SHA-256 digest: {FIXTURE_SIGNER_SHA256}\n"
+        "Signer #1 key algorithm: RSA\n"
+        "Signer #1 key size (bits): 2048\n"
+    )
+    signer_map = {
+        FIXTURE_APK_SHA256: apksigner_stdout,
+        ESCAPE_APK_SHA256: apksigner_stdout,
+    }
+
+    aapt2_stub.write_text(
+        f"#!{sys.executable}\n"
+        "import hashlib, json, pathlib, sys, zipfile\n"
+        f"BADGING = {json.dumps(badging_map)}\n"
+        "if len(sys.argv) != 4 or sys.argv[1:3] != ['dump', 'badging']:\n"
+        "    sys.exit(2)\n"
+        "p = pathlib.Path(sys.argv[3])\n"
+        "if not p.is_file() or not zipfile.is_zipfile(p):\n"
+        "    sys.exit(1)\n"
+        "digest = hashlib.sha256(p.read_bytes()).hexdigest()\n"
+        "out = BADGING.get(digest)\n"
+        "if out is None:\n"
+        "    sys.exit(1)\n"
+        "sys.stdout.write(out)\n",
+        encoding="utf-8",
+    )
+    aapt2_stub.chmod(0o755)
+
+    apksigner_stub.write_text(
+        f"#!{sys.executable}\n"
+        "import hashlib, json, pathlib, sys, zipfile\n"
+        f"SIGNERS = {json.dumps(signer_map)}\n"
+        "if len(sys.argv) != 5 or sys.argv[1:4] != ['verify', '--verbose', '--print-certs']:\n"
+        "    sys.exit(2)\n"
+        "p = pathlib.Path(sys.argv[4])\n"
+        "if not p.is_file() or not zipfile.is_zipfile(p):\n"
+        "    sys.exit(1)\n"
+        "digest = hashlib.sha256(p.read_bytes()).hexdigest()\n"
+        "out = SIGNERS.get(digest)\n"
+        "if out is None:\n"
+        "    sys.exit(1)\n"
+        "sys.stdout.write(out)\n",
+        encoding="utf-8",
+    )
+    apksigner_stub.chmod(0o755)
+    return aapt2_stub, apksigner_stub
+
+
+@pytest.fixture(scope="session")
+def _hermetic_android_build_tool_paths(tmp_path_factory) -> tuple[Path, Path]:
+    return _install_hermetic_android_build_tool_stubs(
+        tmp_path_factory.mktemp("hermetic-android-build-tools")
+    )
+
+
+@pytest.fixture(autouse=True)
+def _ensure_android_build_tools_for_ci_containers(monkeypatch, _hermetic_android_build_tool_paths):
+    """Use real host Android SDK build-tools when installed; fall back to hermetic stubs in CI."""
+    aapt2_stub, apksigner_stub = _hermetic_android_build_tool_paths
+    try:
+        _resolve_android_build_tool("aapt2", "ARTEMIS_AAPT2_PATH")
+    except SetupEvidenceAuthorizationError:
+        monkeypatch.setenv("ARTEMIS_AAPT2_PATH", str(aapt2_stub))
+    try:
+        _resolve_android_build_tool("apksigner", "ARTEMIS_APKSIGNER_PATH")
+    except SetupEvidenceAuthorizationError:
+        monkeypatch.setenv("ARTEMIS_APKSIGNER_PATH", str(apksigner_stub))
 
 
 def _completed(
@@ -1833,3 +1940,135 @@ def test_adversarial_edge_cases_hidden_packages_post_install_revocation_truncati
         assert res.exit_code != 0
         agent_cls.assert_not_called()
         disp.assert_not_called()
+
+
+def test_no_host_android_sdk_container_mode_and_missing_build_tools_fail_closed(
+    tmp_path, monkeypatch
+):
+    """Reproduces X99 CI container environment where no host Android SDK build-tools exist."""
+    import artemis.runtime.device_setup_evidence as dse
+
+    _seed_lease_env(monkeypatch, tmp_path)
+    for var in (
+        "ANDROID_HOME",
+        "ANDROID_SDK_ROOT",
+        "ARTEMIS_AAPT2_PATH",
+        "ARTEMIS_APKSIGNER_PATH",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(dse.Path, "home", classmethod(lambda cls: tmp_path / "empty-home"))
+    monkeypatch.setattr(dse.shutil, "which", lambda _name: None)
+
+    transport = _FakeTransport([])
+
+    # 1. Wrong APK SHA-256 fails on digest mismatch BEFORE searching for host aapt2/apksigner
+    with pytest.raises(SetupEvidenceAuthorizationError, match="sha256|digest"):
+        install_apk_leased(
+            serial=SERIAL,
+            package=FIXTURE_PACKAGE,
+            apk_path=FIXTURE_APK,
+            expected_apk_sha256="0" * 64,
+            expected_signer_sha256=FIXTURE_SIGNER_SHA256,
+            output_dir=tmp_path / "no-sdk-bad-sha",
+            run_id="r-nosdk-sha",
+            transport=transport,
+            lock=_fake_lock(),
+        )
+    assert transport.calls == []
+
+    # 2. Restricted phone under ARTEMIS_DEVICE_POLICY=1 still enforces device_policy_denied + receipt
+    monkeypatch.setenv(device_policy.ENV_DEVICE_POLICY, "1")
+    monkeypatch.setenv(device_policy.ENV_RESTRICTED_SERIALS, "guest-restricted-99")
+    try:
+        restricted_out = tmp_path / "no-sdk-restricted"
+        with pytest.raises(SetupEvidenceAuthorizationError, match="device_policy_denied"):
+            inspect_installed_apk_identity(
+                serial="guest-restricted-99",
+                package=FIXTURE_PACKAGE,
+                apk_path=FIXTURE_APK,
+                output_dir=restricted_out,
+                run_id="r-nosdk-guest",
+                transport=transport,
+                lock=_fake_lock(),
+            )
+        assert transport.calls == []
+        assert (restricted_out / "command_receipt.json").is_file()
+    finally:
+        device_policy.reset()
+
+    # 3. Valid hash + unrestricted lease without aapt2 fails closed before any ADB call
+    with pytest.raises(
+        SetupEvidenceAuthorizationError,
+        match="Required Android build-tools binary 'aapt2' is not installed",
+    ):
+        install_apk_leased(
+            serial=SERIAL,
+            package=FIXTURE_PACKAGE,
+            apk_path=FIXTURE_APK,
+            expected_apk_sha256=FIXTURE_APK_SHA256,
+            expected_signer_sha256=FIXTURE_SIGNER_SHA256,
+            output_dir=tmp_path / "no-sdk-missing-tool",
+            run_id="r-nosdk-missing",
+            transport=transport,
+            lock=_fake_lock(),
+        )
+    assert transport.calls == []
+
+    # 4. With hermetic CI build-tool stubs active and zero host SDK, install + identity succeed
+    #    and corrupt/unknown APKs still fail closed!
+    aapt2_stub, apksigner_stub = _install_hermetic_android_build_tool_stubs(
+        tmp_path / "ci-container-stubs"
+    )
+    monkeypatch.setenv("ARTEMIS_AAPT2_PATH", str(aapt2_stub))
+    monkeypatch.setenv("ARTEMIS_APKSIGNER_PATH", str(apksigner_stub))
+
+    corrupt_apk = tmp_path / "corrupt.apk"
+    corrupt_apk.write_bytes(b"not-a-valid-zip-apk")
+    corrupt_sha = hashlib.sha256(corrupt_apk.read_bytes()).hexdigest()
+    with pytest.raises(SetupEvidenceAuthorizationError, match="aapt2"):
+        install_apk_leased(
+            serial=SERIAL,
+            package=FIXTURE_PACKAGE,
+            apk_path=corrupt_apk,
+            expected_apk_sha256=corrupt_sha,
+            expected_signer_sha256=FIXTURE_SIGNER_SHA256,
+            output_dir=tmp_path / "no-sdk-corrupt",
+            run_id="r-nosdk-corrupt",
+            transport=transport,
+            lock=_fake_lock(),
+        )
+    assert transport.calls == []
+
+    device_apk_path = "/data/app/~~ci==/com.cheese.smartqa.fixture-1==/base.apk"
+    t_ci_ok = _FakeTransport(
+        [
+            _completed(f"package:{device_apk_path}\n"),
+            _completed(_dumpsys_package_output(version_code=1, version_name="1.0")),
+            _completed("Performing Streamed Install\nSuccess\n"),
+            _completed(f"package:{device_apk_path}\n"),
+            _completed(_dumpsys_package_output(version_code=1, version_name="1.0")),
+            _PullResponder(FIXTURE_APK.read_bytes()),
+        ]
+    )
+    out_ci = install_apk_leased(
+        serial=SERIAL,
+        package=FIXTURE_PACKAGE,
+        apk_path=FIXTURE_APK,
+        expected_apk_sha256=FIXTURE_APK_SHA256,
+        expected_signer_sha256=FIXTURE_SIGNER_SHA256,
+        output_dir=tmp_path / "no-sdk-ci-ok",
+        run_id="r-nosdk-ok",
+        control_socket=tmp_path / "secret-broker-dir" / "control.sock",
+        rpc_fn=_nondestructive_broker_rpc(),
+        transport=t_ci_ok,
+        lock=_fake_lock(),
+    )
+    assert native_assertion_exit_code(out_ci) == EXIT_PASS
+    verify_apk_install_report(
+        out_ci["report_path"],
+        serial=SERIAL,
+        package=FIXTURE_PACKAGE,
+        run_id="r-nosdk-ok",
+        expected_apk_sha256=FIXTURE_APK_SHA256,
+        expected_signer_sha256=FIXTURE_SIGNER_SHA256,
+    )
