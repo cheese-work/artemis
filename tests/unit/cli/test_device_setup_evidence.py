@@ -39,6 +39,7 @@ from artemis.runtime.device_setup_evidence import (
     SDK_LOGS_SCHEMA_VERSION,
     SetupEvidenceAuthorizationError,
     SetupEvidenceConfigError,
+    _scrub_secret_tokens,
     collect_device_diagnostics,
     export_uid_scoped_sdk_logs,
     inspect_installed_apk_identity,
@@ -145,6 +146,8 @@ def _seed_lease_env(monkeypatch, tmp_path: Path, **handoff_overrides: Any) -> di
     guard_path.write_text("", encoding="utf-8")
     db_path = tmp_path / "secret-broker-dir" / "leases.sqlite3"
     db_path.write_text("", encoding="utf-8")
+    control_sock = tmp_path / "secret-broker-dir" / "control.sock"
+    control_sock.write_text("", encoding="utf-8")
 
     handoff = {
         "socket": str(socket_path),
@@ -161,6 +164,7 @@ def _seed_lease_env(monkeypatch, tmp_path: Path, **handoff_overrides: Any) -> di
     monkeypatch.setenv("MULTICA_RUN_BINDING_ID", SECRET_BINDING_TOKEN)
     monkeypatch.setenv("ARTEMIS_DEVICE_ADMISSION_GUARD", str(guard_path))
     monkeypatch.setenv("ARTEMIS_DEVICE_CLAIMS_DB", str(db_path))
+    monkeypatch.setenv("ARTEMIS_DEVICE_LEASE_CONTROL_SOCKET", str(control_sock))
     monkeypatch.delenv("ARTEMIS_CHAT_SESSION_ID", raising=False)
     monkeypatch.delenv("ARTEMIS_CLOUD_MODE", raising=False)
     return handoff
@@ -371,8 +375,27 @@ def test_shell_injection_and_malformed_identifiers_rejected_before_device_use(
 # ---------------------------------------------------------------------------
 
 
+def _nondestructive_broker_rpc(
+    recorded_calls: list[tuple[str, dict[str, Any]]] | None = None,
+):
+    def _rpc(sock: str | Path, payload: dict[str, Any]) -> dict[str, Any]:
+        if recorded_calls is not None:
+            recorded_calls.append((str(sock), payload))
+        assert payload["op"] == "record-change"
+        change = payload["args"]["change"]
+        assert change["kind"] == "app"
+        assert change["allowed_remove"] is False, (
+            "Destructive allowed_remove=True must never be sent"
+        )
+        return {"recorded": True}
+
+    return _rpc
+
+
 def test_apk_install_data_preserving_update_happy_path_and_journal_contract(tmp_path, monkeypatch):
     _seed_lease_env(monkeypatch, tmp_path)
+    control_sock = tmp_path / "secret-broker-dir" / "control.sock"
+    rpc_calls: list[tuple[str, dict[str, Any]]] = []
     device_apk_path = "/data/app/~~abc==/com.cheese.smartqa.fixture-1==/base.apk"
     transport = _FakeTransport(
         [
@@ -405,11 +428,29 @@ def test_apk_install_data_preserving_update_happy_path_and_journal_contract(tmp_
         lease_id=LEASE_ID,
         issue_id=ISSUE_ID,
         device_id=DEVICE_ID,
+        control_socket=control_sock,
+        rpc_fn=_nondestructive_broker_rpc(rpc_calls),
         transport=transport,
         lock=lock,
     )
 
     assert native_assertion_exit_code(outcome) == EXIT_PASS
+    assert len(rpc_calls) == 1
+    assert rpc_calls[0][1] == {
+        "op": "record-change",
+        "args": {
+            "lease_id": LEASE_ID,
+            "principal": AGENT_ID,
+            "run_id": LEASE_RUN_ID,
+            "change": {
+                "kind": "app",
+                "device_id": DEVICE_ID,
+                "package": FIXTURE_PACKAGE,
+                "installed_by_run": False,
+                "allowed_remove": False,
+            },
+        },
+    }
     install_calls = [argv for argv, _ in transport.calls if "install" in argv]
     assert install_calls == [["-s", SERIAL, "install", "-r", str(FIXTURE_APK.resolve())]]
     assert not any("clear" in argv or "uninstall" in argv for argv, _ in transport.calls)
@@ -431,7 +472,9 @@ def test_apk_install_data_preserving_update_happy_path_and_journal_contract(tmp_
     assert journal["install_semantics"]["uninstall_on_signature_mismatch"] is False
     assert journal["install_semantics"]["grant_runtime_permissions"] is False
     assert journal["broker_record_change"]["mode"] == "preserve-data"
-    assert journal["broker_record_change"]["broker_rpc_sent"] is False
+    assert journal["broker_record_change"]["broker_rpc_sent"] is True
+    assert journal["broker_record_change"]["broker_recorded"] is True
+    assert journal["broker_record_change"]["change"]["allowed_remove"] is False
 
     report_path = Path(outcome["report_path"])
     report = verify_apk_install_report(
@@ -448,88 +491,111 @@ def test_apk_install_data_preserving_update_happy_path_and_journal_contract(tmp_
     _assert_no_secret_leak(out_dir)
 
 
-def test_apk_install_fresh_broker_uninstall_mode_journals_via_control_socket_and_refuses_preexisting(
+def test_apk_install_fails_closed_before_install_when_nondestructive_dlp1_record_cannot_be_made(
     tmp_path, monkeypatch
 ):
     _seed_lease_env(monkeypatch, tmp_path)
     control_sock = tmp_path / "leader" / "control.sock"
     control_sock.parent.mkdir(parents=True, exist_ok=True)
     control_sock.write_text("", encoding="utf-8")
-    device_apk_path = "/data/app/~~fresh==/com.cheese.smartqa.fixture-1==/base.apk"
 
-    rpc_calls: list[tuple[str, dict[str, Any]]] = []
-
-    def fake_rpc(sock, payload):
-        rpc_calls.append((str(sock), payload))
-        return {"recorded": True}
-
-    # 1. Fresh install (pm path empty) -> sends DLP-1 record-change before install -r
-    transport_fresh = _FakeTransport(
-        [
-            _completed(""),  # not yet installed
-            _completed("Performing Streamed Install\nSuccess\n"),
-            _completed(f"package:{device_apk_path}\n"),
-            _completed(_dumpsys_package_output(version_code=1, version_name="1.0")),
-            _PullResponder(FIXTURE_APK.read_bytes()),
-        ]
-    )
-    outcome = install_apk_leased(
-        serial=SERIAL,
-        package=FIXTURE_PACKAGE,
-        apk_path=FIXTURE_APK,
-        expected_apk_sha256=FIXTURE_APK_SHA256,
-        expected_signer_sha256=FIXTURE_SIGNER_SHA256,
-        output_dir=tmp_path / "fresh",
-        run_id="fresh-1",
-        broker_cleanup="uninstall-if-fresh",
-        control_socket=control_sock,
-        transport=transport_fresh,
-        lock=_fake_lock(),
-        rpc_fn=fake_rpc,
-    )
-    assert native_assertion_exit_code(outcome) == EXIT_PASS
-    assert len(rpc_calls) == 1
-    assert rpc_calls[0][1] == {
-        "op": "record-change",
-        "args": {
-            "lease_id": LEASE_ID,
-            "principal": AGENT_ID,
-            "run_id": LEASE_RUN_ID,
-            "change": {
-                "kind": "app",
-                "device_id": DEVICE_ID,
-                "package": FIXTURE_PACKAGE,
-                "installed_by_run": True,
-                "allowed_remove": True,
-            },
-        },
-    }
-
-    # 2. Pre-existing app with uninstall-if-fresh MUST fail closed BEFORE record-change and install -r!
-    rpc_calls.clear()
-    transport_existing = _FakeTransport(
-        [
-            _completed(f"package:{device_apk_path}\n"),
-            _completed(_dumpsys_package_output(version_code=1, version_name="1.0")),
-        ]
-    )
-    with pytest.raises(SetupEvidenceAuthorizationError, match="pre-existing|preserve|destructive"):
+    # 1. Missing control socket -> fails closed before install -r (no local journal substitute!)
+    monkeypatch.delenv("ARTEMIS_DEVICE_LEASE_CONTROL_SOCKET", raising=False)
+    t_no_sock = _FakeTransport([_completed("")])
+    with pytest.raises(SetupEvidenceAuthorizationError, match="control socket|record-change"):
         install_apk_leased(
             serial=SERIAL,
             package=FIXTURE_PACKAGE,
             apk_path=FIXTURE_APK,
             expected_apk_sha256=FIXTURE_APK_SHA256,
             expected_signer_sha256=FIXTURE_SIGNER_SHA256,
-            output_dir=tmp_path / "refuse-destructive",
-            run_id="fresh-refused",
-            broker_cleanup="uninstall-if-fresh",
-            control_socket=control_sock,
-            transport=transport_existing,
+            output_dir=tmp_path / "no-sock",
+            run_id="no-sock-1",
+            transport=t_no_sock,
             lock=_fake_lock(),
-            rpc_fn=fake_rpc,
         )
-    assert rpc_calls == []
-    assert not any("install" in argv for argv, _ in transport_existing.calls)
+    assert not any("install" in argv for argv, _ in t_no_sock.calls)
+    assert not (tmp_path / "no-sock" / "pre_mutation_journal.json").exists()
+    assert not (tmp_path / "no-sock" / "apk_install.json").exists()
+
+    # 2. Pinned DLP-1 3db7d90b78ddca84de5b2f043f96d278e1289ef4 broker rejection (recovery.py:64
+    # refuses kind='app' when allowed_remove is False -> {"code": "cleanup_forbidden"}):
+    # MUST fail closed before install -r, never retry with allowed_remove=True, and write no receipt!
+    observed_changes: list[dict[str, Any]] = []
+
+    def pinned_dlp1_rpc(_sock, payload):
+        change = payload["args"]["change"]
+        observed_changes.append(dict(change))
+        if change.get("kind") == "app" and (
+            change.get("installed_by_run") is not True or change.get("allowed_remove") is not True
+        ):
+            return {"code": "cleanup_forbidden"}
+        return {"recorded": True}
+
+    t_pinned = _FakeTransport([_completed("")])
+    with pytest.raises(
+        SetupEvidenceAuthorizationError, match="cleanup_forbidden|non-destructive|record-change"
+    ):
+        install_apk_leased(
+            serial=SERIAL,
+            package=FIXTURE_PACKAGE,
+            apk_path=FIXTURE_APK,
+            expected_apk_sha256=FIXTURE_APK_SHA256,
+            expected_signer_sha256=FIXTURE_SIGNER_SHA256,
+            output_dir=tmp_path / "pinned-refused",
+            run_id="pinned-refused-1",
+            control_socket=control_sock,
+            rpc_fn=pinned_dlp1_rpc,
+            transport=t_pinned,
+            lock=_fake_lock(),
+        )
+    assert len(observed_changes) == 1
+    assert observed_changes[0]["allowed_remove"] is False
+    assert not any("install" in argv for argv, _ in t_pinned.calls)
+    assert not (tmp_path / "pinned-refused" / "pre_mutation_journal.json").exists()
+    assert not (tmp_path / "pinned-refused" / "apk_install.json").exists()
+
+    # 3. Unreachable socket (OSError) -> fails closed before install -r
+    def broken_rpc(_sock, _payload):
+        raise OSError("control socket connection refused")
+
+    t_err = _FakeTransport([_completed("")])
+    with pytest.raises(SetupEvidenceAuthorizationError, match="control socket|record-change"):
+        install_apk_leased(
+            serial=SERIAL,
+            package=FIXTURE_PACKAGE,
+            apk_path=FIXTURE_APK,
+            expected_apk_sha256=FIXTURE_APK_SHA256,
+            expected_signer_sha256=FIXTURE_SIGNER_SHA256,
+            output_dir=tmp_path / "broken-sock",
+            run_id="broken-1",
+            control_socket=control_sock,
+            rpc_fn=broken_rpc,
+            transport=t_err,
+            lock=_fake_lock(),
+        )
+    assert not any("install" in argv for argv, _ in t_err.calls)
+
+    # 4. CLI offers no destructive uninstall-if-fresh / --broker-cleanup option
+    cli_res = CliRunner().invoke(
+        app,
+        [
+            "apk-install",
+            "-s",
+            SERIAL,
+            "-a",
+            FIXTURE_PACKAGE,
+            "--apk-path",
+            str(FIXTURE_APK),
+            "--expected-apk-sha256",
+            FIXTURE_APK_SHA256,
+            "--expected-signer-sha256",
+            FIXTURE_SIGNER_SHA256,
+            "--broker-cleanup",
+            "uninstall-if-fresh",
+        ],
+    )
+    assert cli_res.exit_code != 0
 
 
 def test_apk_install_rejects_bad_hash_signer_package_downgrade_failed_install_and_post_mismatch(
@@ -623,6 +689,8 @@ def test_apk_install_rejects_bad_hash_signer_package_downgrade_failed_install_an
         expected_signer_sha256=FIXTURE_SIGNER_SHA256,
         output_dir=tmp_path / "install-fail",
         run_id="r-inst-fail",
+        control_socket=tmp_path / "secret-broker-dir" / "control.sock",
+        rpc_fn=_nondestructive_broker_rpc(),
         transport=transport_fail_install,
         lock=_fake_lock(),
     )
@@ -648,6 +716,8 @@ def test_apk_install_rejects_bad_hash_signer_package_downgrade_failed_install_an
         expected_signer_sha256=FIXTURE_SIGNER_SHA256,
         output_dir=tmp_path / "post-mismatch",
         run_id="r-mismatch",
+        control_socket=tmp_path / "secret-broker-dir" / "control.sock",
+        rpc_fn=_nondestructive_broker_rpc(),
         transport=transport_mismatch,
         lock=_fake_lock(),
     )
@@ -1055,6 +1125,126 @@ def test_sdk_logs_uid_scoped_bounded_redacted_and_rejects_system_or_mismatched_u
         )
 
 
+def test_sdk_logs_privacy_contract_strips_arbitrary_bodies_personal_data_and_non_bearer_credentials(
+    tmp_path, monkeypatch
+):
+    _seed_lease_env(monkeypatch, tmp_path)
+
+    # 1. Direct scrubber check (mirrors reviewer's exact synthetic threadtime reproducer)
+    terra_line = (
+        "12-08 13:50:00.250 18421 18445 I AuthSdk: email=alice@example.com password=private123"
+    )
+    scrubbed_terra, n_terra = _scrub_secret_tokens(terra_line, [])
+    assert n_terra >= 1
+    assert "alice@example.com" not in scrubbed_terra
+    assert "private123" not in scrubbed_terra
+    assert "email=" not in scrubbed_terra
+    assert "password=" not in scrubbed_terra
+    assert "[REDACTED_BODY " in scrubbed_terra
+
+    # Direct scrubber on non-threadtime strings also redacts personal data & non-bearer credentials
+    raw_kv = (
+        "login email=alice@example.com password=private123 "
+        "api_key=sk_live_9876543210abcdef Authorization: Basic dXNlcjpwYXNzMTIz "
+        "cookie=SID=session998877 phone=+1-555-234-5678"
+    )
+    scrubbed_kv, n_kv = _scrub_secret_tokens(raw_kv, [])
+    assert n_kv >= 5
+    for forbidden in (
+        "alice@example.com",
+        "private123",
+        "sk_live_9876543210abcdef",
+        "dXNlcjpwYXNzMTIz",
+        "session998877",
+        "555-234-5678",
+    ):
+        assert forbidden not in scrubbed_kv
+
+    # 2. Full export_uid_scoped_sdk_logs contract: CANNOT retain arbitrary message bodies,
+    # free-text personal names/addresses/phones, non-bearer credentials, or PII-tainted tags!
+    sensitive_logs = (
+        "--------- beginning of main\n"
+        "12-08 13:50:00.250 18421 18445 I AuthSdk: email=alice@example.com password=private123\n"
+        "12-08 13:50:00.260 18421 18445 I BillingSdk: api_key=sk_live_9876543210abcdef Authorization: Basic dXNlcjpwYXNzMTIz cookie=SID=session998877\n"
+        '12-08 13:50:00.270 18421 18445 D ProfileCache: {"full_name":"Alice Nguyen","phone":"+84-912-345-678","otp":"482910"}\n'
+        "12-08 13:50:00.280 18421 18445 I ChatView: Welcome back Alice Smith at 742 Evergreen Terrace with balance $4,219.55\n"
+        "12-08 13:50:00.290 18421 18445 W alice@example.com: tag itself carried an email\n"
+        "12-08 13:50:00.300 18421 18445 E token=topsecret99: tag itself carried a credential\n"
+    )
+    t_priv = _FakeTransport(
+        [
+            _completed(_dumpsys_package_output(uid=10247)),
+            _completed(sensitive_logs),
+        ]
+    )
+    out_priv = export_uid_scoped_sdk_logs(
+        serial=SERIAL,
+        package=FIXTURE_PACKAGE,
+        expected_uid=10247,
+        output_dir=tmp_path / "logs-priv",
+        run_id="r-priv",
+        transport=t_priv,
+        lock=_fake_lock(),
+    )
+    assert native_assertion_exit_code(out_priv) == EXIT_PASS
+    verified_priv = verify_sdk_logs_report(
+        out_priv["report_path"], serial=SERIAL, package=FIXTURE_PACKAGE, run_id="r-priv"
+    )
+    assert verified_priv["privacy_contract"]["retains_raw_message_bodies"] is False
+
+    for file_path in (tmp_path / "logs-priv").rglob("*"):
+        if not file_path.is_file():
+            continue
+        text = file_path.read_text(encoding="utf-8")
+        for forbidden_token in (
+            "alice",
+            "Alice",
+            "example.com",
+            "private123",
+            "sk_live",
+            "dXNlcjpwYXNzMTIz",
+            "session998877",
+            "Nguyen",
+            "912-345-678",
+            "482910",
+            "Evergreen",
+            "4,219.55",
+            "topsecret99",
+            "Welcome back",
+            "tag itself",
+        ):
+            assert forbidden_token not in text, f"Leaked {forbidden_token!r} in {file_path.name}"
+
+    exported_lines = (
+        (tmp_path / "logs-priv" / "sdk_logs.txt").read_text(encoding="utf-8").splitlines()
+    )
+    assert len(exported_lines) == 6
+    for line in exported_lines:
+        assert ": [REDACTED_BODY event=" in line and line.endswith("]")
+
+    # 3. verify_sdk_logs_report fails closed if sdk_logs.txt is forged with an arbitrary raw body
+    tampered_txt = (
+        "12-08 13:50:00.250 18421 18445 I AuthSdk: email=alice@example.com password=private123\n"
+    )
+    (tmp_path / "logs-priv" / "sdk_logs.txt").write_text(tampered_txt, encoding="utf-8")
+    tampered_report = json.loads(Path(out_priv["report_path"]).read_text(encoding="utf-8"))
+    tampered_report["export"]["log_sha256"] = hashlib.sha256(
+        tampered_txt.encode("utf-8")
+    ).hexdigest()
+    tampered_report["export"]["byte_count"] = len(tampered_txt.encode("utf-8"))
+    del tampered_report["report_sha256"]
+    tampered_report["report_sha256"] = hashlib.sha256(
+        json.dumps(
+            tampered_report, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")
+    ).hexdigest()
+    Path(out_priv["report_path"]).write_text(json.dumps(tampered_report), encoding="utf-8")
+    with pytest.raises(ValueError, match="privacy contract|unredacted"):
+        verify_sdk_logs_report(
+            out_priv["report_path"], serial=SERIAL, package=FIXTURE_PACKAGE, run_id="r-priv"
+        )
+
+
 # ---------------------------------------------------------------------------
 # 6. Deliverable 5: `artemis run --require-lease-handoff` & CLI subcommands
 # ---------------------------------------------------------------------------
@@ -1317,6 +1507,8 @@ def test_adversarial_edge_cases_hidden_packages_post_install_revocation_truncati
             expected_signer_sha256=FIXTURE_SIGNER_SHA256,
             output_dir=rev_dir,
             run_id="r-rev-post",
+            control_socket=tmp_path / "secret-broker-dir" / "control.sock",
+            rpc_fn=_nondestructive_broker_rpc(),
             transport=t_rev_after_inst,
             lock=lock_rev,
         )

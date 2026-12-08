@@ -21,6 +21,7 @@ The admitted executor run receives these environment variables from the broker/l
 | `MULTICA_RUN_BINDING_ID` | Managed run binding secret | **Never** |
 | `ARTEMIS_DEVICE_ADMISSION_GUARD` | Shared broker `flock` guard file | **Never** |
 | `ARTEMIS_DEVICE_CLAIMS_DB` | Broker `leases.sqlite3` database path | **Never** |
+| `ARTEMIS_DEVICE_LEASE_CONTROL_SOCKET` | DLP-1 control-plane socket for `apk-install` non-destructive `record-change` | **Never** |
 
 Mid-operation lease revocation or expiry is re-checked via `DeviceExecutionLock.validate_handoff()` immediately before **every** `EndpointTransport.run` call. Revocation during step `k` aborts before step `k+1` with zero post-revocation ADB commands, clears partial outputs, releases the lock, and exits `2` (`EXIT_INCONCLUSIVE`).
 
@@ -45,7 +46,7 @@ Versioned schemas:
   --expected-signer-sha256 "$EXPECTED_SIGNER_SHA256" \
   --expected-version-code "$EXPECTED_VERSION_CODE" \
   --expected-version-name "$EXPECTED_VERSION_NAME" \
-  --broker-cleanup preserve-data \
+  --control-socket "$DLP1_CONTROL_SOCKET" \
   --run-id "$RUN_ID-install" \
   --case-pin "$CASE_PIN" \
   --app-pin "$CANDIDATE_APK_SHA256" \
@@ -64,10 +65,10 @@ Machine-readable stdout lines:
 
 1. **Pre-device host validation:** verifies candidate APK SHA-256, `aapt2 dump badging` (`package`, `versionCode`, `versionName`, `minSdk`, `targetSdk`, ABIs), and `apksigner verify --verbose --print-certs` certificate SHA-256 before touching the device.
 2. **No clear, no downgrade, no uninstall, no permission grants:** executes only `["-s", "<serial>", "install", "-r", "<apk_path>"]`. Never runs `pm clear`, `-d`, `-g`, or `adb uninstall`. If the device already holds a higher `versionCode`, fails closed before mutation.
-3. **DLP-1 `3db7d90b78ddca84de5b2f043f96d278e1289ef4` journal behavior:**
-   - At DLP-1 `3db7d90b78ddca84de5b2f043f96d278e1289ef4`, `tools/device-lease/recovery.py:validate_change` accepts `kind="app"` only when `installed_by_run=True` and `allowed_remove=True`, which causes `OwnedRecovery.undo` (`owned_recovery.py:362`) to run destructive `adb uninstall <package>` on lease release.
-   - Default `--broker-cleanup preserve-data` therefore persists an atomic, fsynced `pre_mutation_journal.json` bound to `{issue_id, lease_id, lease_run_id, run_id, device_id, serial, dlp1_source_revision}` **before** `install -r` without registering destructive automatic `adb uninstall`.
-   - `--broker-cleanup uninstall-if-fresh` sends `record-change` over `--control-socket` (`ARTEMIS_DEVICE_LEASE_CONTROL_SOCKET`) **only** when pre-install `pm path` proves the package is not yet installed; if the package already exists on the device, `uninstall-if-fresh` fails closed before mutation.
+3. **DLP-1 `3db7d90b78ddca84de5b2f043f96d278e1289ef4` non-destructive `record-change` gate:**
+   - Before any `install -r` device write, `artemis apk-install` requires `--control-socket` (or `ARTEMIS_DEVICE_LEASE_CONTROL_SOCKET`) and sends a non-destructive `record-change` RPC (`{"kind": "app", "device_id": "<device_id>", "package": "<package>", "installed_by_run": <bool>, "allowed_remove": false}`) under the same `{lease_id, principal, run_id}`.
+   - Destructive automatic recovery (`allowed_remove: true` / `adb uninstall <package>`) is unconditionally prohibited and never requested. `artemis apk-install` never substitutes a local-only journal when the broker refuses or cannot record `allowed_remove: false`.
+   - At pinned DLP-1 `3db7d90b78ddca84de5b2f043f96d278e1289ef4`, `tools/device-lease/recovery.py:64` rejects `kind="app"` records unless `installed_by_run=True` and `allowed_remove=True` (`{"code": "cleanup_forbidden"}`), because `OwnedRecovery.undo` (`owned_recovery.py:362`) executes `adb uninstall <package>`. Until DLP-1 supports non-destructive app `record-change` (`allowed_remove: false`), `artemis apk-install` fails closed (`EXIT_INCONCLUSIVE = 2`) before any `install -r` command is sent to the device.
 4. **Failure / cleanup / undo obligations (no destructive automatic recovery):**
    - If `install -r` fails (e.g., `INSTALL_FAILED_UPDATE_INCOMPATIBLE`) or post-install pulled-bytes identity mismatches: do **not** run `adb uninstall` or `pm clear`. Retain `pre_mutation_journal.json` and `apk_install.json`, release the lease normally, and report the failure to `x99-codex-sol`.
    - When rolling back an in-place same-`versionCode` update (e.g., fix back to baseline with identical `versionCode` and signer), re-run `artemis apk-install` (`-r`) with the pinned baseline APK and verify with `artemis apk-identity`. If a higher `versionCode` was installed on a profile-bearing phone, hold for leader-directed quarantine disposition rather than uninstalling app data.
@@ -145,7 +146,8 @@ Versioned schema: `artemis.sdk_logs.v1` (`<output-dir>/sdk_logs.json` + `.sha256
 ```
 
 - Resolves `--locked-app` to a single verified application UID (`>= 10000`; root `0`, system `1000`, and shell `2000` are unconditionally refused so logs can never widen across apps or system UIDs).
-- Executes fixed argv `["-s", "<serial>", "shell", "logcat", "-b", "main", "-b", "crash", "-d", "-v", "threadtime", "--uid", "<resolved_uid>"]` with bounded `--max-lines` / `--max-bytes`, optional `--since-threadtime "MM-DD HH:MM:SS.mmm"`, and bearer/JWT/env-secret scrubbing.
+- Executes fixed argv `["-s", "<serial>", "shell", "logcat", "-b", "main", "-b", "crash", "-d", "-v", "threadtime", "--uid", "<resolved_uid>"]` with bounded `--max-lines` / `--max-bytes` and optional `--since-threadtime "MM-DD HH:MM:SS.mmm"`.
+- **Privacy-safe body-free export contract (`privacy_contract.retains_raw_message_bodies: false`):** arbitrary raw `logcat` message bodies are never retained in `sdk_logs.txt` or `sdk_logs.json`. Every retained `threadtime` entry replaces the message payload with a static allowlist token `[REDACTED_BODY event=<allowlisted_class> detected=<categories>]` and enforces a strict tag identifier allowlist (replacing tainted/unsafe tags with `REDACTED_TAG`), preventing personal data (`email=...`, names, phone numbers, addresses, URLs) and bearer or non-bearer credentials (`password=...`, `Basic`, `api_key=...`, cookies, JWTs, env secrets) from surviving into exported artifacts.
 - **SDK / network parity limit:** `sdk_logs.txt` records local device `logd` ring-buffer lines for the app's UID only. Neither the presence nor the absence of a logcat message is standalone proof that an outbound backend HTTP/gRPC request succeeded or reached remote servers.
 
 ---

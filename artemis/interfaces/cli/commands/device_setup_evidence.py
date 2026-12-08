@@ -100,24 +100,18 @@ def apk_install_command(
         str | None,
         typer.Option("--expected-version-name", help="Optional expected versionName string."),
     ] = None,
-    broker_cleanup: Annotated[
-        str,
-        typer.Option(
-            "--broker-cleanup",
-            help="Pre-mutation journal recovery policy: 'preserve-data' (default) or 'uninstall-if-fresh'.",
-        ),
-    ] = "preserve-data",
     control_socket: Annotated[
         Path | None,
         typer.Option(
             "--control-socket",
-            help="DLP-1 leader control socket path (required only for --broker-cleanup uninstall-if-fresh).",
+            help="DLP-1 leader control socket path (or ARTEMIS_DEVICE_LEASE_CONTROL_SOCKET; required for non-destructive pre-mutation record-change).",
         ),
     ] = None,
     principal: Annotated[
         str | None,
         typer.Option(
-            "--principal", help="DLP-1 principal for record-change when uninstall-if-fresh."
+            "--principal",
+            help="Optional DLP-1 principal override for non-destructive pre-mutation record-change.",
         ),
     ] = None,
     lease_id: Annotated[
@@ -205,7 +199,6 @@ def apk_install_command(
             issue_id=issue_id,
             device_id=device_id,
             lease_run_id=lease_run_id,
-            broker_cleanup=broker_cleanup,
             control_socket=control_socket,
             principal=principal,
             timeout_seconds=timeout,

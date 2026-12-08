@@ -117,7 +117,34 @@ _SIGNER_SCHEME_RE = re.compile(
 )
 
 _BEARER_SECRET_RE = re.compile(r"(?i)\b(Bearer)\s+[A-Za-z0-9._~+/=-]{8,}")
+_AUTH_SCHEME_RE = re.compile(r"(?i)\b(Bearer|Basic|Digest|Token|ApiKey)\s+[A-Za-z0-9._~+/=-]{4,}")
 _JWT_SECRET_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")
+_SAFE_EXPORT_TAG_RE = re.compile(r"^[A-Za-z][A-Za-z0-9._-]{0,47}$")
+_HEX_SECRET_TAG_RE = re.compile(r"^[0-9a-fA-F]{24,}$")
+_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_CREDENTIAL_KV_RE = re.compile(
+    r"""(?ix)
+    (?:["']?(password|passwd|pwd|secret|client[_-]?secret|api[_-]?key|access[_-]?key|
+    auth(?:orization)?|token|access[_-]?token|refresh[_-]?token|id[_-]?token|
+    session(?:[_-]?id)?|cookie|set-cookie|pin|otp|passcode|ssn|email|e-mail|
+    phone|mobile|tel|user(?:name)?|account|full[_-]?name|address)["']?)
+    \s*([:=])\s*
+    ("[^"]*"|'[^']*'|[^\s,;}]+)
+    """
+)
+_URL_RE = re.compile(r"(?i)\bhttps?://[^\s\"'<>]+")
+_PHONE_RE = re.compile(
+    r"(?<!\d)(?:\+\d{1,3}[-.\s]?)?(?:\(\d{2,4}\)|\d{2,4})[-.\s]\d{3,4}[-.\s]\d{3,4}(?!\d)"
+)
+_LONG_TOKEN_RE = re.compile(
+    r"\b(?:sk|pk|rk|ghp|ghs|glpat|xox[baprs]|AIza)[A-Za-z0-9_-]{10,}\b|\b[0-9a-fA-F]{32,}\b"
+)
+_EXPORTED_REDACTED_LINE_RE = re.compile(
+    r"^(\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d{3})\s+(\d+)\s+(\d+)\s+([VDIWEFA])\s+"
+    r"([A-Za-z][A-Za-z0-9._-]{0,47})\s*:\s"
+    r"\[REDACTED_BODY event=(crash|error|timeout|init_complete|init_start|config_loaded|lifecycle|unclassified) "
+    r"detected=([a-z_,]+)\]$"
+)
 
 _THERMAL_STATUS_NAMES = {
     0: "NONE",
@@ -885,7 +912,6 @@ def install_apk_leased(
     issue_id: str | None = None,
     device_id: str | None = None,
     lease_run_id: str | None = None,
-    broker_cleanup: str = "preserve-data",
     control_socket: Path | None = None,
     principal: str | None = None,
     timeout_seconds: float = DEFAULT_INSTALL_TIMEOUT_SECONDS,
@@ -920,10 +946,6 @@ def install_apk_leased(
         raise SetupEvidenceConfigError(
             "--app-pin must match --expected-apk-sha256 when both are set."
         )
-    if broker_cleanup not in {"preserve-data", "uninstall-if-fresh"}:
-        raise SetupEvidenceConfigError(
-            "broker_cleanup must be 'preserve-data' or 'uninstall-if-fresh'."
-        )
     if expected_version_code is not None and (
         type(expected_version_code) is not int or expected_version_code < 0
     ):
@@ -939,6 +961,17 @@ def install_apk_leased(
         expected_lease_run_id=lease_run_id,
     )
     assert handoff_meta is not None
+
+    raw_ctrl = (
+        str(control_socket)
+        if control_socket is not None
+        else os.getenv(LEASE_CONTROL_SOCKET_ENV, "").strip()
+    )
+    if not raw_ctrl or not Path(raw_ctrl).is_absolute() or not Path(raw_ctrl).exists():
+        raise SetupEvidenceAuthorizationError(
+            "DLP-1 control socket (--control-socket or ARTEMIS_DEVICE_LEASE_CONTROL_SOCKET) "
+            "is required for non-destructive pre-mutation record-change journaling."
+        )
 
     resolved_apk = Path(apk_path).resolve()
     host_apk = _inspect_apk_on_host(resolved_apk)
@@ -1052,78 +1085,55 @@ def install_apk_leased(
                     f"> candidate versionCode={host_apk['version_code']}."
                 )
 
-        # 2. DLP-1 pre-mutation change journal under the same issue/run/lease BEFORE install -r
+        # 2. Mandatory non-destructive DLP-1 pre-mutation change journal under the same issue/run/lease BEFORE install -r.
+        # Destructive automatic recovery (allowed_remove=True / adb uninstall) is unconditionally forbidden;
+        # if the broker refuses allowed_remove=False (e.g. pinned DLP-1 3db7d90b78ddca84de5b2f043f96d278e1289ef4
+        # recovery.py:64 cleanup_forbidden), fail closed before any device mutation.
         if not active_lock.validate_handoff():
             raise SetupEvidenceAuthorizationError(
                 "Broker execution lease handoff is no longer admitted."
             )
 
-        broker_journal_record: dict[str, Any]
-        if broker_cleanup == "uninstall-if-fresh":
-            if was_installed:
-                raise SetupEvidenceAuthorizationError(
-                    "Destructive uninstall-if-fresh recovery is forbidden for a pre-existing installed package; "
-                    "use preserve-data to protect existing app data."
-                )
-            raw_ctrl = (
-                str(control_socket)
-                if control_socket is not None
-                else os.getenv(LEASE_CONTROL_SOCKET_ENV, "").strip()
-            )
-            if not raw_ctrl or not Path(raw_ctrl).is_absolute() or not Path(raw_ctrl).exists():
-                raise SetupEvidenceAuthorizationError(
-                    "DLP-1 control socket is required for uninstall-if-fresh record-change journaling."
-                )
-            effective_principal = (principal or handoff_meta["agent_id"]).strip()
-            active_rpc = rpc_fn if rpc_fn is not None else rpc
-            change_payload = {
-                "kind": "app",
-                "device_id": handoff_meta["device_id"],
-                "package": clean_package,
-                "installed_by_run": True,
-                "allowed_remove": True,
-            }
-            try:
-                rpc_resp = active_rpc(
-                    raw_ctrl,
-                    {
-                        "op": "record-change",
-                        "args": {
-                            "lease_id": handoff_meta["lease_id"],
-                            "principal": effective_principal,
-                            "run_id": handoff_meta["lease_run_id"],
-                            "change": change_payload,
-                        },
+        effective_principal = (principal or handoff_meta["agent_id"]).strip()
+        active_rpc = rpc_fn if rpc_fn is not None else rpc
+        change_payload = {
+            "kind": "app",
+            "device_id": handoff_meta["device_id"],
+            "package": clean_package,
+            "installed_by_run": not was_installed,
+            "allowed_remove": False,
+        }
+        try:
+            rpc_resp = active_rpc(
+                raw_ctrl,
+                {
+                    "op": "record-change",
+                    "args": {
+                        "lease_id": handoff_meta["lease_id"],
+                        "principal": effective_principal,
+                        "run_id": handoff_meta["lease_run_id"],
+                        "change": change_payload,
                     },
-                )
-            except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
-                raise SetupEvidenceAuthorizationError(
-                    "Failed to record pre-mutation change with DLP-1 control socket."
-                ) from exc
-            if rpc_resp != {"recorded": True}:
-                raise SetupEvidenceAuthorizationError(
-                    "DLP-1 broker refused pre-mutation record-change request."
-                )
-            broker_journal_record = {
-                "mode": "uninstall-if-fresh",
-                "dlp1_source_revision": DLP1_JOURNAL_SOURCE_REVISION,
-                "broker_rpc_sent": True,
-                "broker_recorded": True,
-                "change": change_payload,
-            }
-        else:
-            broker_journal_record = {
-                "mode": "preserve-data",
-                "dlp1_source_revision": DLP1_JOURNAL_SOURCE_REVISION,
-                "broker_rpc_sent": False,
-                "broker_recorded": False,
-                "reason": (
-                    "DLP-1 recovery.validate_change at 3db7d90b78ddca84de5b2f043f96d278e1289ef4 "
-                    "accepts kind='app' only with installed_by_run=True and allowed_remove=True, "
-                    "which triggers automatic 'adb uninstall <package>' on lease release; "
-                    "data-preserving install journals pre-state locally without destructive automatic recovery."
-                ),
-            }
+                },
+            )
+        except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+            raise SetupEvidenceAuthorizationError(
+                "Failed to record non-destructive pre-mutation record-change with DLP-1 control socket."
+            ) from exc
+        if rpc_resp != {"recorded": True}:
+            err_code = rpc_resp.get("code") if isinstance(rpc_resp, dict) else None
+            code_suffix = f" ({err_code})" if isinstance(err_code, str) and err_code else ""
+            raise SetupEvidenceAuthorizationError(
+                f"DLP-1 broker refused non-destructive pre-mutation record-change{code_suffix}; "
+                "refusing APK install without a compatible non-destructive broker record."
+            )
+        broker_journal_record: dict[str, Any] = {
+            "mode": "preserve-data",
+            "dlp1_source_revision": DLP1_JOURNAL_SOURCE_REVISION,
+            "broker_rpc_sent": True,
+            "broker_recorded": True,
+            "change": change_payload,
+        }
 
         journal: dict[str, Any] = {
             "schema_version": PRE_MUTATION_JOURNAL_SCHEMA_VERSION,
@@ -1331,7 +1341,10 @@ def install_apk_leased(
             "pre_mutation_journal": {
                 "path": journal_path.name,
                 "journal_sha256": journal["journal_sha256"],
-                "broker_cleanup_mode": broker_cleanup,
+                "broker_cleanup_mode": "preserve-data",
+                "broker_rpc_sent": True,
+                "broker_recorded": True,
+                "allowed_remove": False,
             },
             "install_execution": {
                 "argv_flags": ["install", "-r"],
@@ -1418,6 +1431,16 @@ def verify_apk_install_report(
     )
     if report.get("summary", {}).get("status") != "passed":
         raise ValueError("APK install report summary status is not 'passed'.")
+    pmj = report.get("pre_mutation_journal")
+    if (
+        not isinstance(pmj, dict)
+        or pmj.get("broker_rpc_sent") is not True
+        or pmj.get("broker_recorded") is not True
+        or pmj.get("allowed_remove") is not False
+    ):
+        raise ValueError(
+            "APK install report lacks confirmed non-destructive DLP-1 broker record-change evidence."
+        )
     post = report.get("post_install_identity")
     if not isinstance(post, dict) or post.get("verified") is not True:
         raise ValueError("APK install report lacks verified post-install identity.")
@@ -2473,17 +2496,95 @@ def verify_device_diagnostics_report(
 # ---------------------------------------------------------------------------
 
 
-def _scrub_secret_tokens(line: str, env_secrets: Sequence[str]) -> tuple[str, int]:
+def _classify_sdk_event(raw_msg: str) -> str:
+    lower = raw_msg.lower()
+    if any(k in lower for k in ("fatal exception", "crash", "sigsegv", "sigabrt")):
+        return "crash"
+    if any(k in lower for k in ("timeout", "timed out")):
+        return "timeout"
+    if any(k in lower for k in ("error", "exception", "failed", "failure")):
+        return "error"
+    if any(k in lower for k in ("initialized", "init complete", "ready", "completed")):
+        return "init_complete"
+    if any(k in lower for k in ("initializing", "init start", "starting")):
+        return "init_start"
+    if "config" in lower:
+        return "config_loaded"
+    if any(k in lower for k in ("oncreate", "onstart", "onresume", "unlocked")):
+        return "lifecycle"
+    return "unclassified"
+
+
+def _detect_sensitive_categories(text: str, env_secrets: Sequence[str]) -> list[str]:
+    found: set[str] = set()
+    for secret in env_secrets:
+        if secret and secret in text:
+            found.add("env_secret")
+    if _AUTH_SCHEME_RE.search(text) or _BEARER_SECRET_RE.search(text):
+        found.add("bearer_token")
+    if _JWT_SECRET_RE.search(text):
+        found.add("jwt")
+    if _EMAIL_RE.search(text):
+        found.add("email")
+    if _CREDENTIAL_KV_RE.search(text):
+        found.add("credential")
+    if _URL_RE.search(text):
+        found.add("url")
+    if _PHONE_RE.search(text):
+        found.add("phone")
+    if _LONG_TOKEN_RE.search(text):
+        found.add("token")
+    return sorted(found)
+
+
+def _sanitize_log_tag(tag_name: str, env_secrets: Sequence[str]) -> tuple[str, bool]:
+    if (
+        not _SAFE_EXPORT_TAG_RE.fullmatch(tag_name)
+        or _HEX_SECRET_TAG_RE.fullmatch(tag_name) is not None
+        or bool(_detect_sensitive_categories(tag_name, env_secrets))
+    ):
+        return "REDACTED_TAG", True
+    return tag_name, False
+
+
+def _scrub_secret_tokens(line: str, env_secrets: Sequence[str] = ()) -> tuple[str, int]:
+    """Enforce privacy-safe log scrubbing that strips arbitrary threadtime message bodies and PII/credentials."""
+    match = _THREADTIME_LINE_RE.match(line)
+    if match is not None:
+        ts_str, pid_str, tid_str, lvl_str, raw_tag, raw_msg = match.groups()
+        safe_tag, tag_redacted = _sanitize_log_tag(raw_tag, env_secrets)
+        categories = _detect_sensitive_categories(raw_msg, env_secrets)
+        event_cls = _classify_sdk_event(raw_msg)
+        detected_str = ",".join(categories) if categories else "none"
+        sanitized_line = (
+            f"{ts_str} {pid_str} {tid_str} {lvl_str} {safe_tag}: "
+            f"[REDACTED_BODY event={event_cls} detected={detected_str}]"
+        )
+        redaction_count = (
+            (1 if tag_redacted else 0) + len(categories) + (1 if raw_msg.strip() else 0)
+        )
+        return sanitized_line, redaction_count
+
     redactions = 0
     cleaned = line
     for secret in env_secrets:
         if secret and secret in cleaned:
             cleaned = cleaned.replace(secret, "[REDACTED_ENV_SECRET]")
             redactions += 1
-    cleaned, n_bearer = _BEARER_SECRET_RE.subn(r"\1 [REDACTED_TOKEN]", cleaned)
-    redactions += n_bearer
+    cleaned, n_auth = _AUTH_SCHEME_RE.subn(r"\1 [REDACTED_TOKEN]", cleaned)
+    redactions += n_auth
     cleaned, n_jwt = _JWT_SECRET_RE.subn("[REDACTED_JWT]", cleaned)
     redactions += n_jwt
+    cleaned, n_kv = _CREDENTIAL_KV_RE.subn(r"\1\2[REDACTED]", cleaned)
+    redactions += n_kv
+    cleaned, n_email = _EMAIL_RE.subn("[REDACTED_EMAIL]", cleaned)
+    redactions += n_email
+    cleaned, n_url = _URL_RE.subn("[REDACTED_URL]", cleaned)
+    redactions += n_url
+    cleaned, n_phone = _PHONE_RE.subn("[REDACTED_PHONE]", cleaned)
+    redactions += n_phone
+    cleaned, n_tok = _LONG_TOKEN_RE.subn("[REDACTED_TOKEN]", cleaned)
+    redactions += n_tok
     return cleaned, redactions
 
 
@@ -2644,14 +2745,26 @@ def export_uid_scoped_sdk_logs(
             )
 
         raw_stdout = _decode_stream(log_done.stdout)
-        env_secrets = [
-            s
-            for s in (
-                os.getenv(LEASE_HANDOFF_ENV, "").strip(),
-                os.getenv("MULTICA_RUN_BINDING_ID", "").strip(),
-            )
-            if s
-        ]
+        env_secret_set = {
+            os.getenv(LEASE_HANDOFF_ENV, "").strip(),
+            os.getenv("MULTICA_RUN_BINDING_ID", "").strip(),
+        }
+        for env_key, env_val in os.environ.items():
+            stripped_val = env_val.strip()
+            if len(stripped_val) >= 6 and any(
+                marker in env_key.upper()
+                for marker in (
+                    "SECRET",
+                    "TOKEN",
+                    "PASSWORD",
+                    "PASSWD",
+                    "API_KEY",
+                    "HANDOFF",
+                    "BINDING",
+                )
+            ):
+                env_secret_set.add(stripped_val)
+        env_secrets = sorted(s for s in env_secret_set if s)
 
         total_entries_seen = 0
         filtered_before_since = 0
@@ -2676,11 +2789,12 @@ def export_uid_scoped_sdk_logs(
                 raise SetupEvidenceAuthorizationError(
                     "Malformed non-threadtime output returned by logcat."
                 )
-            ts_str, _pid, _tid, _lvl, tag_name, _msg = match.groups()
+            ts_str, _pid, _tid, _lvl, raw_tag, _msg = match.groups()
             total_entries_seen += 1
             if since_threadtime is not None and ts_str < since_threadtime:
                 filtered_before_since += 1
                 continue
+            safe_tag, _ = _sanitize_log_tag(raw_tag, env_secrets)
             scrubbed_line, n_red = _scrub_secret_tokens(raw_line, env_secrets)
             encoded_len = len((scrubbed_line + "\n").encode("utf-8"))
             if len(retained_lines) >= max_lines:
@@ -2692,7 +2806,7 @@ def export_uid_scoped_sdk_logs(
             retained_lines.append(scrubbed_line)
             retained_bytes += encoded_len
             redacted_count += n_red
-            observed_tags.add(tag_name)
+            observed_tags.add(safe_tag)
             if first_ts is None:
                 first_ts = ts_str
             last_ts = ts_str
@@ -2775,6 +2889,11 @@ def export_uid_scoped_sdk_logs(
                 "log_sha256": log_sha256,
                 "byte_count": len(rendered_logs.encode("utf-8")),
                 "redacted_tokens_count": redacted_count,
+            },
+            "privacy_contract": {
+                "mode": "metadata_and_allowlisted_event_class_only",
+                "retains_raw_message_bodies": False,
+                "tag_allowlist_enforced": True,
             },
             "sdk_network_parity_limit": SDK_NETWORK_PARITY_LIMIT,
             "summary": {
@@ -2874,6 +2993,16 @@ def verify_sdk_logs_report(
         report.get("summary", {}).get("retained_entries", 0) <= 0 or actual_size <= 0
     ):
         raise ValueError("Exported SDK log file contains zero retained entries.")
+    privacy = report.get("privacy_contract")
+    if not isinstance(privacy, dict) or privacy.get("retains_raw_message_bodies") is not False:
+        raise ValueError("SDK logs report lacks privacy_contract.retains_raw_message_bodies=false.")
+    for exported_line in log_file.read_text(encoding="utf-8").splitlines():
+        if not exported_line.strip():
+            continue
+        if _EXPORTED_REDACTED_LINE_RE.fullmatch(exported_line) is None:
+            raise ValueError(
+                "Exported SDK log file violates privacy contract (unredacted message body or unsafe tag)."
+            )
     return report
 
 
