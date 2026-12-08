@@ -744,9 +744,15 @@ def _verify_paired_baseline(
         raise ValueError(
             f"Baseline report state_pin mismatch: expected {state_pin!r}, got {base_state_pin!r}"
         )
-    if base_report["summary"].get("status") != "passed":
+    if (
+        base_report["summary"].get("status") != "passed"
+        or base_report["test_summary"].get("failed") != 0
+        or base_report["test_summary"].get("passed", 0) <= 0
+    ):
         raise ValueError(
-            f"Baseline report did not pass: status={base_report['summary'].get('status')!r}"
+            "Baseline report did not pass: "
+            f"status={base_report['summary'].get('status')!r}, "
+            f"failed_assertions={base_report['test_summary'].get('failed')!r}"
         )
     if base_report["summary"].get("median_ms") is None:
         raise ValueError("Baseline report is missing median_ms.")
@@ -981,7 +987,7 @@ def _verify_report_core(
         if summary.get(key) != expected_val:
             raise ValueError(f"Cold-start report summary field '{key}' disagrees with raw rows.")
 
-    _, expected_test_summary = _evaluate_assertions(
+    expected_assertions, expected_test_summary = _evaluate_assertions(
         requested_runs=requested_runs,
         valid_values=recomputed_valid,
         failed_rows=failed_rows,
@@ -989,6 +995,14 @@ def _verify_report_core(
         max_median_ms=params_max_median_ms,
         max_p90_ms=params_max_p90_ms,
     )
+    expected_summary_status = "passed" if expected_test_summary["failed"] == 0 else "failed"
+    if summary.get("status") != expected_summary_status:
+        raise ValueError(
+            "Cold-start report summary.status disagrees with verified assertions: "
+            f"expected {expected_summary_status!r}, got {summary.get('status')!r}"
+        )
+    if report.get("assertions") != expected_assertions:
+        raise ValueError("Cold-start report assertions disagree with verified evidence.")
     if report.get("test_summary") != expected_test_summary:
         raise ValueError("Cold-start report test_summary disagrees with verified evidence.")
 

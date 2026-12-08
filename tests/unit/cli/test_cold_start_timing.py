@@ -1191,13 +1191,23 @@ def test_baseline_mismatches_substitution_and_bad_derived_threshold_fail_closed(
             max_median_ratio=0.8,
         )
 
-    # Counterfeit derived ceiling (re-hashed report with inflated max_median_ms) fails closed
+    # Counterfeit derived ceiling (re-hashed report with inflated max_median_ms and matching assertions) fails closed
     inflated = tmp_path / "inflated_fix.json"
     inflated.write_text(fix_path.read_text(encoding="utf-8"), encoding="utf-8")
 
     def _inflate(doc):
+        from artemis.runtime.cold_start_timing import _evaluate_assertions
+
         doc["parameters"]["max_median_ms"] = 999.0
         doc["baseline_binding"]["derived_max_median_ms"] = 999.0
+        doc["assertions"], doc["test_summary"] = _evaluate_assertions(
+            requested_runs=10,
+            valid_values=fix_samples,
+            failed_rows=0,
+            stats=doc["summary"],
+            max_median_ms=999.0,
+            max_p90_ms=None,
+        )
 
     _rehash_report(inflated, _inflate)
     with pytest.raises(ValueError, match="derived_max_median_ms|max_median_ms"):
@@ -1208,6 +1218,160 @@ def test_baseline_mismatches_substitution_and_bad_derived_threshold_fail_closed(
             run_id="run-fix-ok",
             baseline_report_path=base["report_path"],
             max_median_ratio=0.8,
+        )
+
+
+def test_contradictory_rehashed_status_and_failed_baseline_fail_closed(tmp_path):
+    # Produce a genuinely failed baseline report (valid rows, but fails max_median_ms).
+    failed_samples = [1000, 1000]
+    with patch(
+        "artemis.runtime.cold_start_timing._resolve_runner_sha",
+        return_value="28204260fa582579db3835dbb17541077734d5e8",
+    ):
+        failed_base = measure_cold_start(
+            serial=SERIAL,
+            package=PACKAGE,
+            component=COMPONENT,
+            runs=2,
+            timeout_seconds=10.0,
+            output_dir=tmp_path / "failed-base",
+            run_id="run-failed-base",
+            session_id="sid-failed-base",
+            case_pin="sha256:case-r2",
+            app_pin="sha256:base-apk",
+            state_pin="s9-api28-clean-install",
+            max_median_ms=1.0,
+            transport=_FakeTransport([_completed(_ok_am_stdout(v)) for v in failed_samples]),
+            lock=_fake_lock(),
+        )
+    failed_base_path = Path(failed_base["report_path"])
+    assert failed_base["report"]["summary"]["status"] == "failed"
+    assert failed_base["report"]["test_summary"]["failed"] == 1
+
+    # Legitimately failed report still verifies as a completed assertion FAIL (exit 1).
+    verified_failed = verify_cold_start_report(
+        failed_base_path,
+        serial=SERIAL,
+        package=PACKAGE,
+        run_id="run-failed-base",
+    )
+    assert native_assertion_exit_code({"test_summary": verified_failed["test_summary"]}) == (
+        EXIT_ASSERTION_FAIL
+    )
+
+    # Legitimately failed baseline is rejected before ADB.
+    transport_failed = _FakeTransport([])
+    with patch(
+        "artemis.runtime.cold_start_timing._resolve_runner_sha",
+        return_value="28204260fa582579db3835dbb17541077734d5e8",
+    ):
+        with pytest.raises(ColdStartConfigError, match="did not pass"):
+            measure_cold_start(
+                serial=SERIAL,
+                package=PACKAGE,
+                component=COMPONENT,
+                runs=2,
+                timeout_seconds=10.0,
+                output_dir=tmp_path / "fix-from-failed",
+                run_id="run-fix-from-failed",
+                case_pin="sha256:case-r2",
+                state_pin="s9-api28-clean-install",
+                baseline_report=failed_base_path,
+                max_median_ratio=0.8,
+                transport=transport_failed,
+                lock=_fake_lock(),
+            )
+    assert transport_failed.calls == []
+
+    # Rehashed contradictory report (summary.status="passed" with recomputed failed=1)
+    # must be rejected everywhere: direct verifier, merge_timing_test_summary, and baseline pairing.
+    contradictory = tmp_path / "contradictory_base.json"
+    contradictory.write_text(failed_base_path.read_text(encoding="utf-8"), encoding="utf-8")
+    _rehash_report(contradictory, lambda doc: doc["summary"].__setitem__("status", "passed"))
+
+    with pytest.raises(ValueError, match="summary\\.status|status"):
+        verify_cold_start_report(
+            contradictory,
+            serial=SERIAL,
+            package=PACKAGE,
+            run_id="run-failed-base",
+        )
+
+    base_ui_pass = {
+        "test_summary": {
+            "task_status": "completed",
+            "passed": 1,
+            "failed": 0,
+            "inconclusive": 0,
+            "unchecked": 0,
+            "retired": 0,
+            "failed_items": [],
+            "retired_items": [],
+        }
+    }
+    assert (
+        native_assertion_exit_code(
+            merge_timing_test_summary(
+                base_ui_pass,
+                contradictory,
+                serial=SERIAL,
+                package=PACKAGE,
+                run_id="run-failed-base",
+            )
+        )
+        == EXIT_INCONCLUSIVE
+    )
+
+    transport_contradictory = _FakeTransport([])
+    with patch(
+        "artemis.runtime.cold_start_timing._resolve_runner_sha",
+        return_value="28204260fa582579db3835dbb17541077734d5e8",
+    ):
+        with pytest.raises(ColdStartConfigError, match="summary\\.status|status"):
+            measure_cold_start(
+                serial=SERIAL,
+                package=PACKAGE,
+                component=COMPONENT,
+                runs=2,
+                timeout_seconds=10.0,
+                output_dir=tmp_path / "fix-from-contradictory",
+                run_id="run-fix-from-contradictory",
+                case_pin="sha256:case-r2",
+                state_pin="s9-api28-clean-install",
+                baseline_report=contradictory,
+                max_median_ratio=0.8,
+                transport=transport_contradictory,
+                lock=_fake_lock(),
+            )
+    assert transport_contradictory.calls == []
+
+    # Rehashed contradictory assertions list must also fail closed.
+    bad_assertions = tmp_path / "bad_assertions.json"
+    bad_assertions.write_text(failed_base_path.read_text(encoding="utf-8"), encoding="utf-8")
+    _rehash_report(
+        bad_assertions, lambda doc: doc["assertions"][-1].__setitem__("status", "passed")
+    )
+    with pytest.raises(ValueError, match="assertions"):
+        verify_cold_start_report(
+            bad_assertions,
+            serial=SERIAL,
+            package=PACKAGE,
+            run_id="run-failed-base",
+        )
+
+    # Reverse contradiction (passing assertions with summary.status="failed") also fails closed.
+    passing_base = _make_base_report(tmp_path / "passing-base", samples=[1000, 1000])
+    flipped_pass = tmp_path / "flipped_pass.json"
+    flipped_pass.write_text(
+        Path(passing_base["report_path"]).read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    _rehash_report(flipped_pass, lambda doc: doc["summary"].__setitem__("status", "failed"))
+    with pytest.raises(ValueError, match="summary\\.status"):
+        verify_cold_start_report(
+            flipped_pass,
+            serial=SERIAL,
+            package=PACKAGE,
+            run_id="run-base-1",
         )
 
 
