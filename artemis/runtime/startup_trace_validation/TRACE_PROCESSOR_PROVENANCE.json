@@ -1,0 +1,26 @@
+{
+  "architecture": "linux-amd64",
+  "binary_filename": "trace_processor_shell",
+  "distribution_contract": {
+    "archive_bundle_path": "/mnt/ssd2/multica-artifacts/che-11395-startup-trace-v2/trace_processor_shell",
+    "enforce_before_execution": true,
+    "fetch_command": "python3 -B startup_trace_tool.py fetch-trace-processor --out ./trace_processor_shell",
+    "git_repository_policy": "Binary is pinned by SHA-256 and byte length in TRACE_PROCESSOR_PROVENANCE.json and distributed in the immutable artifact bundle or fetched via fetch-trace-processor with fail-closed SHA-256 verification before atomic placement.",
+    "require_no_symlink": true,
+    "require_single_hardlink": true,
+    "upstream_urls": [
+      "https://commondatastorage.googleapis.com/perfetto-luci-artifacts/v59.1/linux-amd64/trace_processor_shell",
+      "https://github.com/google/perfetto/releases/download/v59.1/linux-amd64.zip"
+    ],
+    "verify_command": "python3 -B startup_trace_tool.py verify-trace-processor --bin ./trace_processor_shell"
+  },
+  "elf_build_id_sha1": "e939b99fef33899c9aec56dff8072363ce20241c",
+  "license": "Apache-2.0",
+  "perfetto_git_revision": "1e9c61e9844affd7dccd3d42d9ea9f3a3d10cf6d",
+  "perfetto_version": "v59.1",
+  "perfetto_version_banner": "Perfetto v59.1-1e9c61e98 (1e9c61e9844affd7dccd3d42d9ea9f3a3d10cf6d)",
+  "rpc_api_version": 14,
+  "schema_version": "artemis.trace_processor_provenance.v1",
+  "sha256": "2434129a3af4dc9e2034a476f7b76447b490975213e301769310d3bd0d5d6458",
+  "size_bytes": 15885448
+}
