@@ -18,7 +18,9 @@ class MergeGroupTriggerTest(unittest.TestCase):
             with self.subTest(workflow=name):
                 text = Path(".github/workflows", name).read_text()
                 self.assertNotRegex(
-                    trigger_block(text), r"(?m)^  merge_group:", f"{name}: retired merge_group trigger still present"
+                    trigger_block(text),
+                    r"(?m)^  merge_group:",
+                    f"{name}: retired merge_group trigger still present",
                 )
 
 
