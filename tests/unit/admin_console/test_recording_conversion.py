@@ -386,7 +386,10 @@ def test_nonzero_remux_succeeds_on_reencode_fallback(tmp_path: Path) -> None:
     ).read_bytes() == b"reencoded-mp4"
 
 
-@pytest.mark.parametrize("failure_mode", ["free_check", "write_enospc", "replace_enospc"])
+@pytest.mark.parametrize(
+    "failure_mode",
+    ["free_check", "write_enospc", "replace_enospc", "remux_enospc_exit", "reencode_enospc_exit"],
+)
 def test_full_disk_sets_disk_full_and_recovers_on_launch_when_space_returns(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_mode: str
 ) -> None:
@@ -399,11 +402,26 @@ def test_full_disk_sets_disk_full_and_recovers_on_launch_when_space_returns(
 
     disk = SimpleNamespace(free=119 if failure_mode == "free_check" else 10_000_000)
     fail_once = {"active": True}
+    calls: list[list[str]] = []
 
     def runner(cmd: list[str], _timeout: float) -> subprocess.CompletedProcess[bytes]:
-        if failure_mode == "write_enospc" and fail_once["active"]:
-            _output_arg(cmd).write_bytes(b"partial")
-            raise OSError(errno.ENOSPC, "No space left on device")
+        calls.append(cmd)
+        if fail_once["active"]:
+            if failure_mode == "write_enospc":
+                _output_arg(cmd).write_bytes(b"partial")
+                raise OSError(errno.ENOSPC, "No space left on device")
+            if failure_mode == "remux_enospc_exit":
+                _output_arg(cmd).write_bytes(b"partial")
+                return subprocess.CompletedProcess(
+                    cmd, 228, b"", b"av_interleaved_write_frame(): No space left on device\n"
+                )
+            if failure_mode == "reencode_enospc_exit":
+                if "-c" in cmd and "copy" in cmd:
+                    return subprocess.CompletedProcess(cmd, 1, b"", b"remux error\n")
+                _output_arg(cmd).write_bytes(b"partial")
+                return subprocess.CompletedProcess(
+                    cmd, 228, b"", b"Error closing file: No space left on device\n"
+                )
         _output_arg(cmd).write_bytes(b"full-mp4")
         return subprocess.CompletedProcess(cmd, 0, b"", b"")
 
@@ -423,6 +441,11 @@ def test_full_disk_sets_disk_full_and_recovers_on_launch_when_space_returns(
     try:
         service.enqueue(recording_id)
         assert service.wait_for_idle(5.0)
+
+        if failure_mode == "remux_enospc_exit":
+            assert len(calls) == 1  # disk_full on remux does not fall through to re-encode
+        elif failure_mode == "reencode_enospc_exit":
+            assert len(calls) == 2
 
         row = _video_row(db_path, recording_id)
         assert row is not None

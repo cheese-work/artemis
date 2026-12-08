@@ -49,12 +49,24 @@ def _default_ffmpeg_runner(cmd: list[str], timeout: float) -> subprocess.Complet
     return subprocess.run(cmd, capture_output=True, timeout=timeout, check=False)
 
 
-def _stderr_tail(stderr: bytes | str | None) -> str:
+_ENOSPC_MESSAGES = tuple(
+    dict.fromkeys(
+        msg for msg in ("no space left on device", os.strerror(errno.ENOSPC).lower()) if msg
+    )
+)
+
+
+def _decode_stderr(stderr: bytes | str | None) -> str:
     if stderr is None:
         return ""
     if isinstance(stderr, bytes):
-        return stderr.decode(errors="replace")[-_ERROR_TAIL_CHARS:]
-    return str(stderr)[-_ERROR_TAIL_CHARS:]
+        return stderr.decode(errors="replace")
+    return str(stderr)
+
+
+def _is_disk_full_stderr(stderr_text: str) -> bool:
+    lowered = stderr_text.lower()
+    return any(marker in lowered for marker in _ENOSPC_MESSAGES)
 
 
 def _concat_line(path: Path) -> str:
@@ -568,6 +580,16 @@ class RecordingConversionService:
                 str(temp_path),
             ]
             result = runner(remux_cmd, REMUX_TIMEOUT_SECONDS)
+            remux_stderr = _decode_stderr(getattr(result, "stderr", None))
+            if result.returncode != 0 and _is_disk_full_stderr(remux_stderr):
+                temp_path.unlink(missing_ok=True)
+                self._mark_failed(
+                    recording_id,
+                    "disk_full",
+                    remux_stderr[-_ERROR_TAIL_CHARS:]
+                    or f"ffmpeg exited with code {result.returncode} and no output",
+                )
+                return
             if result.returncode != 0:
                 temp_path.unlink(missing_ok=True)
                 reencode_cmd = [
@@ -595,12 +617,14 @@ class RecordingConversionService:
                 ]
                 result = runner(reencode_cmd, REENCODE_TIMEOUT_SECONDS)
 
+            stderr_text = _decode_stderr(getattr(result, "stderr", None))
             if result.returncode != 0 or not self._non_empty_file(temp_path):
                 temp_path.unlink(missing_ok=True)
+                reason = "disk_full" if _is_disk_full_stderr(stderr_text) else "conversion_failed"
                 self._mark_failed(
                     recording_id,
-                    "conversion_failed",
-                    _stderr_tail(getattr(result, "stderr", None))
+                    reason,
+                    stderr_text[-_ERROR_TAIL_CHARS:]
                     or f"ffmpeg exited with code {result.returncode} and no output",
                 )
                 return
@@ -615,10 +639,11 @@ class RecordingConversionService:
             _fsync_directory(target_dir)
         except subprocess.TimeoutExpired as exc:
             temp_path.unlink(missing_ok=True)
+            stderr_text = _decode_stderr(exc.stderr)
             self._mark_failed(
                 recording_id,
-                "conversion_failed",
-                _stderr_tail(exc.stderr) or str(exc),
+                "disk_full" if _is_disk_full_stderr(stderr_text) else "conversion_failed",
+                stderr_text[-_ERROR_TAIL_CHARS:] or str(exc),
             )
             return
         except (OSError, subprocess.SubprocessError) as exc:
