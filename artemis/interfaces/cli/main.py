@@ -20,6 +20,7 @@ from artemis._version import __version__
 from artemis.interfaces.cli.commands.batch import batch_command
 from artemis.interfaces.cli.commands.catalog import catalog_app
 from artemis.interfaces.cli.commands.cold_start import cold_start_command
+from artemis.interfaces.cli.commands.perfetto_startup import perfetto_startup_command
 from artemis.interfaces.cli.commands.doctor import doctor_command
 from artemis.interfaces.cli.commands.helper import helper_app
 from artemis.interfaces.cli.commands.jev import jev_app
@@ -61,6 +62,10 @@ app.command(
     name="cold-start",
     help="Measure exact-serial Android cold-start TotalTime rows with native assertion reporting.",
 )(cold_start_command)
+app.command(
+    name="perfetto-startup",
+    help="Capture a lease-bound, synchronized Android cold-start Perfetto trace and export its manifest.",
+)(perfetto_startup_command)
 app.command(name="init", help="Interactive quickstart wizard to configure API keys & device.")(
     init_command
 )
