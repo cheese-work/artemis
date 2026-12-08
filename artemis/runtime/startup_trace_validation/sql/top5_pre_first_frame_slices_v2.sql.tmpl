@@ -160,25 +160,28 @@ WITH
       rs.name AS raster_slice_name,
       rs.ts AS raster_ts,
       rs.ts + rs.dur AS raster_end_ts,
-      COALESCE(
-        (
-          SELECT MIN(us.ts)
-          FROM slice us
-          JOIN flutter_ui_tracks futk ON us.track_id = futk.track_id
-          WHERE us.dur > 0
-            AND us.ts >= COALESCE((SELECT bind_ts FROM bind_app), (SELECT startup_ts FROM startup_window), 0)
-            AND us.ts <= rs.ts + rs.dur
-            AND rs.ts - (us.ts + us.dur) <= 250000000
-        ),
-        (
-          SELECT MIN(ss.ts)
-          FROM sched_slice ss
-          JOIN flutter_ui_threads fut ON ss.utid = fut.utid
-          WHERE ss.dur > 0
-            AND ss.ts >= COALESCE((SELECT bind_ts FROM bind_app), (SELECT startup_ts FROM startup_window), 0)
-            AND ss.ts <= rs.ts
-            AND rs.ts - (ss.ts + ss.dur) <= 100000000
-        )
+      (
+        SELECT MAX(us.ts)
+        FROM slice us
+        JOIN flutter_ui_tracks futk ON us.track_id = futk.track_id
+        WHERE us.dur > 0
+          AND us.name IN (
+            'VsyncProcessCallback',
+            'Animator::BeginFrame',
+            'Animator::Render',
+            'Animator::Draw',
+            'Engine::BeginFrame',
+            'SceneBuilder::build'
+          )
+          AND us.ts >= COALESCE(
+            (SELECT act_ts FROM first_activity_lifecycle),
+            (SELECT bind_end_ts FROM bind_app),
+            (SELECT bind_ts FROM bind_app),
+            0
+          )
+          AND us.ts <= rs.ts
+          AND (us.ts + us.dur) <= (rs.ts + rs.dur) + 5000000
+          AND rs.ts - (us.ts + us.dur) <= 250000000
       ) AS paired_ui_ts
     FROM slice rs
     JOIN flutter_raster_tracks frtk ON rs.track_id = frtk.track_id
@@ -189,13 +192,13 @@ WITH
         (SELECT bind_ts FROM bind_app),
         0
       )
-      AND (
-        rs.name LIKE '%Rasterizer%Draw%'
-        OR rs.name LIKE '%GPURasterizer%'
-        OR rs.name LIKE 'PipelineConsume%'
-        OR rs.name LIKE 'queueBuffer%'
-        OR rs.name LIKE '%BLASTBufferQueue%'
-        OR rs.name LIKE 'eglSwapBuffers%'
+      AND rs.name IN (
+        'GPURasterizer::Draw',
+        'Rasterizer::Draw',
+        'Rasterizer::DoDraw',
+        'Rasterizer::DrawToSurface',
+        'Rasterizer::DrawToSurfaces',
+        'PipelineConsume'
       )
   ),
   flutter_first_frame AS (
@@ -208,19 +211,21 @@ WITH
         SELECT MIN(ncd.doframe_end_ts)
         FROM native_candidate_doframes ncd
         WHERE (ncd.has_actual_view_draw = 1 OR ncd.paired_render_end_ts IS NOT NULL)
-          AND ncd.doframe_end_ts >= frc.raster_ts
+          AND ncd.doframe_ts >= frc.raster_ts
+          AND ncd.doframe_end_ts >= frc.raster_end_ts
           AND ncd.doframe_ts <= frc.raster_end_ts + 50000000
       ) AS paired_post_flutter_doframe_end_ts,
       (
         SELECT MIN(ncd.paired_render_end_ts)
         FROM native_candidate_doframes ncd
         WHERE (ncd.has_actual_view_draw = 1 OR ncd.paired_render_end_ts IS NOT NULL)
-          AND ncd.doframe_end_ts >= frc.raster_ts
+          AND ncd.doframe_ts >= frc.raster_ts
+          AND ncd.doframe_end_ts >= frc.raster_end_ts
           AND ncd.doframe_ts <= frc.raster_end_ts + 50000000
       ) AS paired_post_flutter_render_end_ts
     FROM flutter_raster_candidates frc
     WHERE frc.paired_ui_ts IS NOT NULL
-    ORDER BY frc.raster_ts ASC
+    ORDER BY frc.raster_ts ASC, frc.raster_end_ts DESC, frc.raster_slice_id ASC
     LIMIT 1
   ),
   resolved AS (
@@ -523,27 +528,31 @@ WITH
   ),
   flutter_raster_candidates AS (
     SELECT
+      rs.id AS raster_slice_id,
       rs.ts AS raster_ts,
       rs.ts + rs.dur AS raster_end_ts,
-      COALESCE(
-        (
-          SELECT MIN(us.ts)
-          FROM slice us
-          JOIN flutter_ui_tracks futk ON us.track_id = futk.track_id
-          WHERE us.dur > 0
-            AND us.ts >= COALESCE((SELECT bind_ts FROM bind_app), (SELECT startup_ts FROM startup_window), 0)
-            AND us.ts <= rs.ts + rs.dur
-            AND rs.ts - (us.ts + us.dur) <= 250000000
-        ),
-        (
-          SELECT MIN(ss.ts)
-          FROM sched_slice ss
-          JOIN flutter_ui_threads fut ON ss.utid = fut.utid
-          WHERE ss.dur > 0
-            AND ss.ts >= COALESCE((SELECT bind_ts FROM bind_app), (SELECT startup_ts FROM startup_window), 0)
-            AND ss.ts <= rs.ts
-            AND rs.ts - (ss.ts + ss.dur) <= 100000000
-        )
+      (
+        SELECT MAX(us.ts)
+        FROM slice us
+        JOIN flutter_ui_tracks futk ON us.track_id = futk.track_id
+        WHERE us.dur > 0
+          AND us.name IN (
+            'VsyncProcessCallback',
+            'Animator::BeginFrame',
+            'Animator::Render',
+            'Animator::Draw',
+            'Engine::BeginFrame',
+            'SceneBuilder::build'
+          )
+          AND us.ts >= COALESCE(
+            (SELECT act_ts FROM first_activity_lifecycle),
+            (SELECT bind_end_ts FROM bind_app),
+            (SELECT bind_ts FROM bind_app),
+            0
+          )
+          AND us.ts <= rs.ts
+          AND (us.ts + us.dur) <= (rs.ts + rs.dur) + 5000000
+          AND rs.ts - (us.ts + us.dur) <= 250000000
       ) AS paired_ui_ts
     FROM slice rs
     JOIN flutter_raster_tracks frtk ON rs.track_id = frtk.track_id
@@ -554,13 +563,13 @@ WITH
         (SELECT bind_ts FROM bind_app),
         0
       )
-      AND (
-        rs.name LIKE '%Rasterizer%Draw%'
-        OR rs.name LIKE '%GPURasterizer%'
-        OR rs.name LIKE 'PipelineConsume%'
-        OR rs.name LIKE 'queueBuffer%'
-        OR rs.name LIKE '%BLASTBufferQueue%'
-        OR rs.name LIKE 'eglSwapBuffers%'
+      AND rs.name IN (
+        'GPURasterizer::Draw',
+        'Rasterizer::Draw',
+        'Rasterizer::DoDraw',
+        'Rasterizer::DrawToSurface',
+        'Rasterizer::DrawToSurfaces',
+        'PipelineConsume'
       )
   ),
   flutter_first_frame AS (
@@ -571,19 +580,21 @@ WITH
         SELECT MIN(ncd.doframe_end_ts)
         FROM native_candidate_doframes ncd
         WHERE (ncd.has_actual_view_draw = 1 OR ncd.paired_render_end_ts IS NOT NULL)
-          AND ncd.doframe_end_ts >= frc.raster_ts
+          AND ncd.doframe_ts >= frc.raster_ts
+          AND ncd.doframe_end_ts >= frc.raster_end_ts
           AND ncd.doframe_ts <= frc.raster_end_ts + 50000000
       ) AS paired_post_flutter_doframe_end_ts,
       (
         SELECT MIN(ncd.paired_render_end_ts)
         FROM native_candidate_doframes ncd
         WHERE (ncd.has_actual_view_draw = 1 OR ncd.paired_render_end_ts IS NOT NULL)
-          AND ncd.doframe_end_ts >= frc.raster_ts
+          AND ncd.doframe_ts >= frc.raster_ts
+          AND ncd.doframe_end_ts >= frc.raster_end_ts
           AND ncd.doframe_ts <= frc.raster_end_ts + 50000000
       ) AS paired_post_flutter_render_end_ts
     FROM flutter_raster_candidates frc
     WHERE frc.paired_ui_ts IS NOT NULL
-    ORDER BY frc.raster_ts ASC
+    ORDER BY frc.raster_ts ASC, frc.raster_end_ts DESC, frc.raster_slice_id ASC
     LIMIT 1
   ),
   valid_window AS (

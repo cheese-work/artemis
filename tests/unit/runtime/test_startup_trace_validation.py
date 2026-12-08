@@ -147,6 +147,7 @@ def _make_ftrace_print_bundle_packet(events: list[tuple[int, int, str]]) -> byte
 def _find_pinned_host_trace_processor() -> Path | None:
     candidates = [
         Path(os.environ.get("ARTEMIS_TRACE_PROCESSOR_BIN", "")),
+        Path("/mnt/ssd2/multica-artifacts/che-11395-startup-trace-v2-r3/trace_processor_shell"),
         Path("/mnt/ssd2/multica-artifacts/che-11395-startup-trace-v2-r2/trace_processor_shell"),
         Path("/mnt/ssd2/multica-artifacts/che-11395-startup-trace-v2/trace_processor_shell"),
         Path("/mnt/ssd2/multica-artifacts/che-11395-startup-trace-v1/trace_processor_shell"),
@@ -2928,3 +2929,395 @@ def test_d2_observed_at_missing_and_lease_capture_bounds_in_fixture_self_test(
     assert rc_late == 2
     assert rec_late["verdict"] == "BLOCKED"
     assert "LEASE_STARTED_AFTER_CAPTURE_START" in rec_late["errors"]
+
+
+def _run_rendered_sql_via_sqlite3(
+    rendered_sql: str,
+    *,
+    ui_slices: list[tuple[str, int, int]],
+    raster_slices: list[tuple[str, int, int]],
+    ui_sched_slices: list[tuple[int, int]] | None = None,
+    startup_end_ms: int = 315,
+) -> tuple[int, dict[str, Any]]:
+    """Execute rendered PerfettoSQL Statements 1 & 2 via stdlib sqlite3 (runs in CI without host binary)."""
+    import csv
+    import io
+    import sqlite3
+
+    ms = 1_000_000
+    sql_body = "\n".join(
+        line
+        for line in rendered_sql.splitlines()
+        if not line.strip().startswith("INCLUDE PERFETTO MODULE ")
+        and not line.strip().startswith("--")
+    )
+    stmts: list[str] = []
+    acc: list[str] = []
+    for line in sql_body.splitlines():
+        acc.append(line)
+        candidate = "\n".join(acc)
+        if sqlite3.complete_statement(candidate) and candidate.strip():
+            stmts.append(candidate.strip())
+            acc = []
+    assert len(stmts) == 2, f"Expected 2 SQL statements, got {len(stmts)}"
+
+    conn = sqlite3.connect(":memory:")
+    conn.executescript(
+        """
+        CREATE TABLE stats (name TEXT, severity TEXT, value INTEGER);
+        CREATE TABLE process (upid INTEGER PRIMARY KEY, pid INTEGER, name TEXT);
+        CREATE TABLE thread (utid INTEGER PRIMARY KEY, tid INTEGER, name TEXT, upid INTEGER, is_main_thread INTEGER);
+        CREATE TABLE thread_track (id INTEGER PRIMARY KEY, utid INTEGER);
+        CREATE TABLE android_startups (startup_id INTEGER, package TEXT, ts INTEGER, ts_end INTEGER, startup_type TEXT);
+        CREATE TABLE slice (id INTEGER PRIMARY KEY, track_id INTEGER, ts INTEGER, dur INTEGER, name TEXT, depth INTEGER, parent_id INTEGER);
+        CREATE TABLE sched_slice (id INTEGER PRIMARY KEY, utid INTEGER, ts INTEGER, dur INTEGER);
+        """
+    )
+    conn.execute("INSERT INTO process VALUES (1, 6100, ?)", (TEST_PKG,))
+    conn.executemany(
+        "INSERT INTO thread VALUES (?, ?, ?, 1, ?)",
+        [
+            (1, 6100, TEST_PKG, 1),
+            (2, 6118, "1.ui", 0),
+            (3, 6119, "1.raster", 0),
+            (4, 6125, "RenderThread", 0),
+        ],
+    )
+    conn.executemany(
+        "INSERT INTO thread_track VALUES (?, ?)",
+        [(10, 1), (20, 2), (30, 3), (40, 4)],
+    )
+    conn.execute(
+        "INSERT INTO android_startups VALUES (1, ?, ?, ?, 'cold')",
+        (TEST_PKG, 100 * ms, startup_end_ms * ms),
+    )
+    # Main-thread lifecycle + early native splash (290..312 ms) + 3-level nested startup work (580..1530 ms)
+    base_slices = [
+        (1, 10, 120 * ms, 100 * ms, "bindApplication", 0, None),
+        (2, 10, 130 * ms, 75 * ms, "ContentProvider#FirebaseInitProvider", 1, 1),
+        (3, 10, 225 * ms, 60 * ms, "activityStart", 0, None),
+        (4, 10, 230 * ms, 50 * ms, "GeneratedPluginRegistrant.registerWith", 1, 3),
+        (5, 10, 290 * ms, 15 * ms, "Choreographer#doFrame 101", 0, None),
+        (6, 10, 294 * ms, 8 * ms, "draw", 1, 5),
+        (7, 40, 300 * ms, 12 * ms, "DrawFrame", 0, None),
+        (8, 10, 580 * ms, 950 * ms, "MethodChannel#RemoteConfig.fetchAndActivate", 0, None),
+        (9, 10, 600 * ms, 910 * ms, "FirebaseRemoteConfig.fetchAndActivate", 1, 8),
+        (10, 10, 615 * ms, 880 * ms, "OkHttp.executeCall", 2, 9),
+    ]
+    next_id = 100
+    for name, start_ms, end_ms in ui_slices:
+        base_slices.append((next_id, 20, start_ms * ms, (end_ms - start_ms) * ms, name, 0, None))
+        next_id += 1
+    for name, start_ms, end_ms in raster_slices:
+        base_slices.append((next_id, 30, start_ms * ms, (end_ms - start_ms) * ms, name, 0, None))
+        next_id += 1
+    conn.executemany("INSERT INTO slice VALUES (?, ?, ?, ?, ?, ?, ?)", base_slices)
+    for idx, (start_ms, end_ms) in enumerate(ui_sched_slices or [], start=1):
+        conn.execute(
+            "INSERT INTO sched_slice VALUES (?, 2, ?, ?)",
+            (idx, start_ms * ms, (end_ms - start_ms) * ms),
+        )
+
+    csv_blocks: list[str] = []
+    for stmt in stmts:
+        cur = conn.execute(stmt)
+        headers = [d[0] for d in cur.description]
+        rows = cur.fetchall()
+        buf = io.StringIO()
+        writer = csv.writer(buf, lineterminator="\n")
+        writer.writerow(headers)
+        for row in rows:
+            writer.writerow(["[NULL]" if v is None else v for v in row])
+        csv_blocks.append(buf.getvalue().rstrip("\n"))
+    conn.close()
+
+    csv_text = "\n\n".join(csv_blocks) + "\n"
+    return startup_trace_parser.parse_perfetto_csv_output(
+        csv_text,
+        package=TEST_PKG,
+        component=TEST_COMPONENT,
+        tp_exit_code=0,
+    )
+
+
+def test_terra_p1_flutter_first_frame_requires_proven_ui_and_raster_flutter_frame_slices(
+    tmp_path: Path,
+) -> None:
+    """Verify Terra P1 (`01a2562c-9011-77f7-b9c0-5d64a70fac52`): unproven UI/buffer slices never pass as Flutter first frame.
+
+    Covers both real Perfetto `trace_processor_shell` `.pftrace` execution (when host binary is present)
+    and unconditional stdlib `sqlite3` execution of the rendered SQL template (active in CI containers):
+    1) Terra's exact reproducer: splash-only trace + `UnrelatedInitialization` on `1.ui` + `queueBuffer`
+       on `1.raster` must fail closed as `BLOCKED` (`BLOCKED_MISSING_FLUTTER_FIRST_FRAME_BOUNDARY`), never
+       truncating the window at the native splash (`205.0 ms`).
+    2) Unproven UI slice (`UnrelatedInitialization`) or `sched_slice`-only wakeup on `1.ui` +
+       `GPURasterizer::Draw` on `1.raster` must fail closed as `BLOCKED`.
+    3) Proven UI slice (`VsyncProcessCallback`) on `1.ui` + generic buffer/EGL slice (`queueBuffer`,
+       `BLASTBufferQueue`, `eglSwapBuffers`) or setup slice (`GPURasterizer::Setup`) on `1.raster`
+       must fail closed as `BLOCKED`.
+    4) Out-of-order raster draw starting before UI frame slice must fail closed as `BLOCKED`.
+    5) Early unproven `VsyncProcessCallback` + `GPURasterizer::Setup`/`queueBuffer` at native splash
+       followed by 950 ms main-thread startup work and genuine `Animator::BeginFrame` + `Rasterizer::Draw`
+       at `1815..1846 ms` skips the early splash/buffer activity and attributes the full `1746.0 ms` window.
+    """
+    sql_tmpl = MODULE_ROOT / "sql" / "top5_pre_first_frame_slices_v2.sql.tmpl"
+    rendered_sql, _ = startup_trace_parser.render_perfetto_sql(
+        sql_tmpl,
+        package=TEST_PKG,
+        component=TEST_COMPONENT,
+        ui_framework="flutter",
+    )
+
+    # Part A: Unconditional stdlib sqlite3 execution of the actual rendered SQL (runs in CI & on X99)
+    for case_label, ui_slices, raster_slices, ui_sched in (
+        (
+            "terra_repro_unrelated_ui_plus_queuebuffer",
+            [("UnrelatedInitialization", 290, 295)],
+            [("queueBuffer", 300, 305)],
+            [],
+        ),
+        (
+            "unrelated_ui_plus_gpu_rasterizer_draw",
+            [("UnrelatedInitialization", 290, 295)],
+            [("GPURasterizer::Draw", 300, 305)],
+            [],
+        ),
+        (
+            "sched_slice_only_ui_plus_gpu_rasterizer_draw",
+            [],
+            [("GPURasterizer::Draw", 300, 305)],
+            [(290, 295)],
+        ),
+        (
+            "vsync_ui_plus_generic_buffer_or_setup",
+            [("VsyncProcessCallback", 290, 295)],
+            [
+                ("GPURasterizer::Setup", 296, 298),
+                ("queueBuffer", 298, 301),
+                ("BLASTBufferQueue", 301, 303),
+                ("eglSwapBuffersWithDamageKHR", 303, 305),
+            ],
+            [],
+        ),
+        (
+            "out_of_order_raster_before_ui",
+            [("VsyncProcessCallback", 300, 305)],
+            [("GPURasterizer::Draw", 290, 295)],
+            [],
+        ),
+    ):
+        rc_sql, rep_sql = _run_rendered_sql_via_sqlite3(
+            rendered_sql,
+            ui_slices=ui_slices,
+            raster_slices=raster_slices,
+            ui_sched_slices=ui_sched,
+            startup_end_ms=315,
+        )
+        assert rc_sql == 2, f"{case_label}: {rep_sql}"
+        assert rep_sql["verdict"] == "BLOCKED", f"{case_label}: {rep_sql}"
+        assert rep_sql["boundary_status"] == "BLOCKED_MISSING_FLUTTER_FIRST_FRAME_BOUNDARY", (
+            f"{case_label}: {rep_sql}"
+        )
+
+    rc_late_ok, rep_late_ok = _run_rendered_sql_via_sqlite3(
+        rendered_sql,
+        ui_slices=[("VsyncProcessCallback", 290, 295), ("Animator::BeginFrame", 1815, 1828)],
+        raster_slices=[
+            ("GPURasterizer::Setup", 296, 299),
+            ("queueBuffer", 300, 305),
+            ("Rasterizer::Draw", 1829, 1846),
+        ],
+        startup_end_ms=1850,
+    )
+    assert rc_late_ok == 0, rep_late_ok
+    assert rep_late_ok["verdict"] == "VALID"
+    assert rep_late_ok["pre_first_frame_window_ms"] == pytest.approx(1746.0, abs=1.0)
+    assert rep_late_ok["frame_attribution_evidence"] == "flutter_ui_and_raster:Rasterizer::Draw"
+    assert rep_late_ok["top_nested_slices"][0]["name"] == "OkHttp.executeCall"
+    assert rep_late_ok["top_nested_slices"][0]["exclusive_dur_ms"] == pytest.approx(880.0)
+
+    # Part B: Real pinned Perfetto v59.1 trace_processor_shell execution on .pftrace + validate_trace_export_bundle
+    tp_bin = _find_pinned_host_trace_processor()
+    if tp_bin is not None:
+        ms = 1_000_000
+        sql_path = tmp_path / "terra_p1.sql"
+        sql_path.write_text(rendered_sql, encoding="utf-8")
+
+        base_splash_trace = _build_valid_flutter_cold_trace(
+            include_flutter_raster_draw=False,
+            include_cold_startup_row=True,
+        )
+        for case_label, extra_events in (
+            (
+                "terra_exact_repro",
+                [
+                    (290 * ms, 6118, "B|6100|UnrelatedInitialization"),
+                    (295 * ms, 6118, "E|6100"),
+                    (300 * ms, 6119, "B|6100|queueBuffer"),
+                    (305 * ms, 6119, "E|6100"),
+                ],
+            ),
+            (
+                "unrelated_ui_with_real_raster_draw",
+                [
+                    (290 * ms, 6118, "B|6100|UnrelatedInitialization"),
+                    (295 * ms, 6118, "E|6100"),
+                    (300 * ms, 6119, "B|6100|GPURasterizer::Draw"),
+                    (305 * ms, 6119, "E|6100"),
+                ],
+            ),
+            (
+                "real_ui_with_generic_buffers_and_setup",
+                [
+                    (290 * ms, 6118, "B|6100|VsyncProcessCallback"),
+                    (295 * ms, 6118, "E|6100"),
+                    (296 * ms, 6119, "B|6100|GPURasterizer::Setup"),
+                    (298 * ms, 6119, "E|6100"),
+                    (299 * ms, 6119, "B|6100|queueBuffer"),
+                    (302 * ms, 6119, "E|6100"),
+                    (302 * ms, 6119, "B|6100|eglSwapBuffers"),
+                    (305 * ms, 6119, "E|6100"),
+                ],
+            ),
+            (
+                "out_of_order_raster_before_ui",
+                [
+                    (290 * ms, 6119, "B|6100|GPURasterizer::Draw"),
+                    (295 * ms, 6119, "E|6100"),
+                    (300 * ms, 6118, "B|6100|VsyncProcessCallback"),
+                    (305 * ms, 6118, "E|6100"),
+                ],
+            ),
+        ):
+            cand_trace = tmp_path / f"{case_label}.pftrace"
+            cand_trace.write_bytes(
+                base_splash_trace + _make_ftrace_print_bundle_packet(extra_events)
+            )
+            proc = subprocess.run(
+                [str(tp_bin), "--no-ftrace-raw", "-q", str(sql_path), str(cand_trace)],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            rc_tp, rep_tp = startup_trace_parser.parse_perfetto_csv_output(
+                proc.stdout,
+                package=TEST_PKG,
+                component=TEST_COMPONENT,
+                tp_exit_code=proc.returncode,
+            )
+            assert rc_tp == 2, f"TP {case_label}: {rep_tp}"
+            assert rep_tp["verdict"] == "BLOCKED", f"TP {case_label}: {rep_tp}"
+            assert rep_tp["boundary_status"] == "BLOCKED_MISSING_FLUTTER_FIRST_FRAME_BOUNDARY", (
+                f"TP {case_label}: {rep_tp}"
+            )
+
+        # End-to-end validate_trace_export_bundle on Terra's exact reproducer trace returns BLOCKED
+        ctx_repro = _stage_bundle(tmp_path / "repro_bundle")
+        shutil.copy2(tp_bin, ctx_repro["pkg_dir"] / "trace_processor_shell")
+        (ctx_repro["pkg_dir"] / "trace_processor_shell").chmod(0o555)
+        repro_bytes = base_splash_trace + _make_ftrace_print_bundle_packet(
+            [
+                (290 * ms, 6118, "B|6100|UnrelatedInitialization"),
+                (295 * ms, 6118, "E|6100"),
+                (300 * ms, 6119, "B|6100|queueBuffer"),
+                (305 * ms, 6119, "E|6100"),
+            ]
+        )
+        ctx_repro["trace_path"].write_bytes(repro_bytes)
+        repro_sha = _sha256_bytes(repro_bytes)
+        (ctx_repro["trace_path"].parent / "startup.pftrace.sha256").write_text(
+            f"{repro_sha}  startup.pftrace\n",
+            encoding="utf-8",
+        )
+        repro_manifest = copy.deepcopy(ctx_repro["manifest"])
+        repro_manifest["export"]["trace_sha256"] = repro_sha
+        repro_manifest["export"]["size_bytes"] = len(repro_bytes)
+        del repro_manifest["report_sha256"]
+        repro_manifest["report_sha256"] = _sha256_bytes(
+            json.dumps(
+                repro_manifest, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+            ).encode("utf-8")
+        )
+        ctx_repro["manifest_path"].write_text(
+            json.dumps(repro_manifest, indent=2), encoding="utf-8"
+        )
+        os.utime(
+            ctx_repro["manifest_path"], (ctx_repro["now_epoch"] - 5.0, ctx_repro["now_epoch"] - 5.0)
+        )
+
+        rc_bundle_blk, rep_bundle_blk = startup_trace_validator.validate_trace_export_bundle(
+            package_root=ctx_repro["pkg_dir"],
+            mode="fixture-self-test",
+            issue_id=TEST_ISSUE_ID,
+            issue_key=TEST_ISSUE_KEY,
+            serial=TEST_SERIAL,
+            package=TEST_PKG,
+            component=TEST_COMPONENT,
+            executor_agent_id=TEST_EXEC_AGENT_ID,
+            executor_run_id=TEST_RUN_ID,
+            window_id=TEST_WINDOW_ID,
+            expected_apk_sha256=TEST_APK_SHA256,
+            expected_signer_sha256=TEST_SIGNER_SHA256,
+            expected_runner_sha=TEST_RUNNER_SHA,
+            expected_config_sha256=ctx_repro["cfg_sha"],
+            trace_path=ctx_repro["trace_path"],
+            config_pb_path=ctx_repro["cfg_path"],
+            export_receipt_path=ctx_repro["manifest_path"],
+            lease_json_path=ctx_repro["lease_path"],
+            active_runs_json_path=ctx_repro["runs_path"],
+            authority_json_path=ctx_repro["auth_path"],
+            device_state_json_path=ctx_repro["dev_path"],
+            observed_now_epoch=ctx_repro["now_epoch"],
+        )
+        assert rc_bundle_blk == 2
+        assert rep_bundle_blk["verdict"] == "BLOCKED"
+        assert (
+            "TRACE_CAPABILITY_BLOCKED:BLOCKED_MISSING_FLUTTER_FIRST_FRAME_BOUNDARY"
+            in rep_bundle_blk["errors"]
+        )
+        assert (
+            rep_bundle_blk["analysis"]["rejected_analysis"]["boundary_status"]
+            == "BLOCKED_MISSING_FLUTTER_FIRST_FRAME_BOUNDARY"
+        )
+
+        # Positive control on real trace_processor_shell: early splash + queueBuffer is skipped in favor of late Animator::BeginFrame + Rasterizer::Draw
+        late_real_trace = tmp_path / "late_real_flutter.pftrace"
+        late_real_bytes = _build_valid_flutter_cold_trace(
+            include_flutter_raster_draw=False,
+            include_cold_startup_row=False,
+        ) + _make_ftrace_print_bundle_packet(
+            [
+                (100 * ms, 1000, "S|1000|launchingActivity#1|1"),
+                (290 * ms, 6118, "B|6100|VsyncProcessCallback"),
+                (295 * ms, 6118, "E|6100"),
+                (296 * ms, 6119, "B|6100|GPURasterizer::Setup"),
+                (299 * ms, 6119, "E|6100"),
+                (300 * ms, 6119, "B|6100|queueBuffer"),
+                (305 * ms, 6119, "E|6100"),
+                (1815 * ms, 6118, "B|6100|Animator::BeginFrame"),
+                (1828 * ms, 6118, "E|6100"),
+                (1829 * ms, 6119, "B|6100|Rasterizer::Draw"),
+                (1846 * ms, 6119, "E|6100"),
+                (1850 * ms, 1000, "F|1000|launchingActivity#1|1"),
+                (1851 * ms, 1000, f"I|1000|launchingActivity#1:completed-cold:{TEST_PKG}"),
+            ]
+        )
+        late_real_trace.write_bytes(late_real_bytes)
+        proc_late = subprocess.run(
+            [str(tp_bin), "--no-ftrace-raw", "-q", str(sql_path), str(late_real_trace)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        rc_tp_ok, rep_tp_ok = startup_trace_parser.parse_perfetto_csv_output(
+            proc_late.stdout,
+            package=TEST_PKG,
+            component=TEST_COMPONENT,
+            tp_exit_code=proc_late.returncode,
+        )
+        assert rc_tp_ok == 0, rep_tp_ok
+        assert rep_tp_ok["verdict"] == "VALID"
+        assert rep_tp_ok["pre_first_frame_window_ms"] == pytest.approx(1746.0, abs=1.0)
+        assert rep_tp_ok["frame_attribution_evidence"] == "flutter_ui_and_raster:Rasterizer::Draw"
+        assert rep_tp_ok["top_nested_slices"][0]["name"] == "OkHttp.executeCall"
+        assert rep_tp_ok["top_nested_slices"][0]["exclusive_dur_ms"] == pytest.approx(880.0)
