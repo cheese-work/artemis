@@ -33,8 +33,10 @@ from starlette.types import ExceptionHandler
 from starlette.websockets import WebSocketDisconnect
 
 from apps.admin_console.core import agent_auth
-from apps.admin_console.routers import agent as agent_router
 from apps.admin_console.core.access_control import AdminAPIError, admin_api_error_handler
+from apps.admin_console.database.connection import db_session
+from apps.admin_console.database.repositories.run_catalog_repository import run_catalog_repo
+from apps.admin_console.routers import agent as agent_router
 from apps.admin_console.server import proxy_aware_app
 from apps.admin_console.services import host_registry as hr
 from apps.admin_console.services import recording_conversion as rc_module
@@ -148,6 +150,8 @@ def _pub(key: Ed25519PrivateKey) -> str:
 def registry(tmp_path, monkeypatch):
     monkeypatch.setenv("ARTEMIS_HOST_AGENT", "enabled")
     monkeypatch.setattr(host_registry, "db_path", tmp_path / "hosts.db")
+    monkeypatch.setattr(run_catalog_repo, "db_path", tmp_path / "hosts.db")
+    monkeypatch.setattr(run_catalog_repo, "traces_dir", tmp_path / "traces")
     clock = {"now": 1_800_000_000.0}
     monkeypatch.setattr(host_registry, "clock", lambda: clock["now"])
     host_registry.reset_memory()
@@ -2078,3 +2082,317 @@ def test_upload_route_enqueues_conversion_only_on_complete_and_is_noop_when_read
     assert enqueued == [(recording_id, True), (recording_id, True)]
     assert service.wait_for_idle(5.0)
     assert len(ffmpeg_calls) == 1
+
+
+def _seed_catalog_run(
+    session_id: str = SESSION,
+    *,
+    status: str = "completed",
+    capture: str | None = None,
+    recording_id: str | None = None,
+) -> str:
+    now = host_registry.clock()
+    with db_session(host_registry.db_path) as conn:
+        conn.execute(
+            "INSERT INTO sessions (session_id, initial_goal, start_time, end_time, status) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (session_id, "host recording run", now - 60.0, now, status),
+        )
+        conn.commit()
+    if capture is not None and recording_id is not None:
+        assert run_catalog_repo.set_recording_state(session_id, recording_id, capture=capture)
+    return session_id
+
+
+def _recording_state(session_id: str, recording_id: str) -> tuple[str | None, str | None] | None:
+    with db_session(host_registry.db_path) as conn:
+        row = conn.execute(
+            "SELECT capture, transfer FROM run_recording_state "
+            "WHERE session_id = ? AND recording_id = ?",
+            (session_id, recording_id),
+        ).fetchone()
+    return (row["capture"], row["transfer"]) if row is not None else None
+
+
+def _stub_ffmpeg(monkeypatch) -> None:
+    import subprocess
+
+    service = agent_router._conversion_service()
+    monkeypatch.setattr(
+        service,
+        "_ffmpeg_runner",
+        lambda cmd, _timeout: subprocess.CompletedProcess(cmd, 0, b"", b""),
+    )
+
+
+def test_upload_create_records_uploading_transfer_state(admin, recording_store):
+    host_id, headers = _agent_headers(admin)
+    recording_id = recording_store.assign(host_id, SESSION, 1).recording_id
+    _seed_catalog_run(SESSION, capture="recording", recording_id=recording_id)
+
+    created = _create_upload(admin, headers, recording_id, b"segment-1")
+    assert created.status_code == 200 and created.json()["complete"] is False
+    assert _recording_state(SESSION, recording_id) == ("recording", "uploading")
+    assert run_catalog_repo.get_run(SESSION).run["recordings"] == [
+        {"recording_id": recording_id, "capture": "recording", "transfer": "uploading"}
+    ]
+
+
+def test_upload_two_segments_stays_uploading_until_last_then_uploaded_and_stopped(
+    admin, recording_store, monkeypatch
+):
+    _stub_ffmpeg(monkeypatch)
+    host_id, headers = _agent_headers(admin)
+    recording_id = recording_store.assign(host_id, SESSION, 1).recording_id
+    _seed_catalog_run(SESSION, capture="recording", recording_id=recording_id)
+
+    seg1, seg2 = b"first-segment", b"second-segment"
+    first = _create_upload(admin, headers, recording_id, seg1, segment=1, last=False)
+    assert first.status_code == 200 and first.json()["complete"] is False
+    assert _recording_state(SESSION, recording_id) == ("recording", "uploading")
+
+    done1 = _patch(admin, headers, first.json()["upload_id"], 0, seg1)
+    assert done1.status_code == 200 and done1.json()["complete"] is True
+    assert _recording_state(SESSION, recording_id) == ("recording", "uploading")
+
+    second = _create_upload(admin, headers, recording_id, seg2, segment=2, last=True)
+    assert second.status_code == 200 and second.json()["complete"] is False
+    assert _recording_state(SESSION, recording_id) == ("recording", "uploading")
+
+    done2 = _patch(admin, headers, second.json()["upload_id"], 0, seg2)
+    assert done2.status_code == 200 and done2.json()["complete"] is True
+    assert _recording_state(SESSION, recording_id) == ("stopped", "uploaded")
+
+
+@pytest.mark.parametrize("initial_capture", ["partial", "missing:not_ready"])
+def test_upload_complete_preserves_partial_and_missing_capture_states(
+    admin, recording_store, monkeypatch, initial_capture
+):
+    _stub_ffmpeg(monkeypatch)
+    host_id, headers = _agent_headers(admin)
+    recording_id = recording_store.assign(host_id, SESSION, 1).recording_id
+    _seed_catalog_run(SESSION, capture=initial_capture, recording_id=recording_id)
+
+    payload = b"only-segment"
+    created = _create_upload(admin, headers, recording_id, payload, segment=1, last=True)
+    assert created.status_code == 200
+    done = _patch(admin, headers, created.json()["upload_id"], 0, payload)
+    assert done.status_code == 200 and done.json()["complete"] is True
+    assert _recording_state(SESSION, recording_id) == (initial_capture, "uploaded")
+
+
+def test_upload_delete_unfinished_marks_failed_and_new_post_marks_uploading_again(
+    admin, recording_store
+):
+    host_id, headers = _agent_headers(admin)
+    recording_id = recording_store.assign(host_id, SESSION, 1).recording_id
+    _seed_catalog_run(SESSION, capture="recording", recording_id=recording_id)
+
+    payload = b"part-a-part-b"
+    created = _create_upload(admin, headers, recording_id, payload, segment=1, last=True)
+    upload_id = created.json()["upload_id"]
+    assert _patch(admin, headers, upload_id, 0, b"part-a-").json()["complete"] is False
+    assert _recording_state(SESSION, recording_id) == ("recording", "uploading")
+
+    assert admin.delete(f"/api/agent/uploads/{upload_id}", headers=headers).status_code == 204
+    assert _recording_state(SESSION, recording_id) == ("recording", "failed")
+
+    recreated = _create_upload(admin, headers, recording_id, payload, segment=1, last=True)
+    assert recreated.status_code == 200 and recreated.json()["complete"] is False
+    assert _recording_state(SESSION, recording_id) == ("recording", "uploading")
+
+
+def test_upload_abandoned_sweep_marks_unfinished_failed_and_preserves_completed_or_uploaded(
+    admin, clock, recording_store, monkeypatch
+):
+    _stub_ffmpeg(monkeypatch)
+    host_id, headers = _agent_headers(admin)
+    s_unfinished = "11111111-1111-4111-8111-111111111111"
+    s_completed_seg = "22222222-2222-4222-8222-222222222222"
+    s_uploaded = "33333333-3333-4333-8333-333333333333"
+
+    rec_unfinished = recording_store.assign(host_id, s_unfinished, 1).recording_id
+    rec_completed_seg = recording_store.assign(host_id, s_completed_seg, 1).recording_id
+    rec_uploaded = recording_store.assign(host_id, s_uploaded, 1).recording_id
+    _seed_catalog_run(s_unfinished, capture="recording", recording_id=rec_unfinished)
+    _seed_catalog_run(s_completed_seg, capture="recording", recording_id=rec_completed_seg)
+    _seed_catalog_run(s_uploaded, capture="recording", recording_id=rec_uploaded)
+
+    # 1. Unfinished upload.
+    u_unfinished = _create_upload(
+        admin, headers, rec_unfinished, b"abcdef", session_id=s_unfinished, segment=1, last=True
+    ).json()["upload_id"]
+    assert _patch(admin, headers, u_unfinished, 0, b"abc").json()["complete"] is False
+
+    # 2. Completed segment 1 (not last -> recording still uploading, staging record complete=True).
+    u_completed_seg = _create_upload(
+        admin,
+        headers,
+        rec_completed_seg,
+        b"seg1",
+        session_id=s_completed_seg,
+        segment=1,
+        last=False,
+    ).json()["upload_id"]
+    assert _patch(admin, headers, u_completed_seg, 0, b"seg1").json()["complete"] is True
+    assert _recording_state(s_completed_seg, rec_completed_seg) == ("recording", "uploading")
+
+    # 3. Recording already uploaded (plus a stray unfinished segment upload).
+    u_uploaded = _create_upload(
+        admin, headers, rec_uploaded, b"done", session_id=s_uploaded, segment=1, last=True
+    ).json()["upload_id"]
+    assert _patch(admin, headers, u_uploaded, 0, b"done").json()["complete"] is True
+    assert _recording_state(s_uploaded, rec_uploaded) == ("stopped", "uploaded")
+    u_stray = _create_upload(
+        admin, headers, rec_uploaded, b"extra", session_id=s_uploaded, segment=2, last=False
+    ).json()["upload_id"]
+    assert _recording_state(s_uploaded, rec_uploaded) == ("stopped", "uploaded")
+
+    clock["now"] += 24 * 3600 + 1
+    swept = set(agent_router._upload_store().sweep_abandoned())
+    assert swept == {u_unfinished, u_completed_seg, u_uploaded, u_stray}
+    assert _recording_state(s_unfinished, rec_unfinished) == ("recording", "failed")
+    assert _recording_state(s_completed_seg, rec_completed_seg) == ("recording", "uploading")
+    assert _recording_state(s_uploaded, rec_uploaded) == ("stopped", "uploaded")
+
+
+def test_upload_uploaded_state_is_final_across_repeated_post_and_abort(
+    admin, recording_store, monkeypatch
+):
+    _stub_ffmpeg(monkeypatch)
+    host_id, headers = _agent_headers(admin)
+    recording_id = recording_store.assign(host_id, SESSION, 1).recording_id
+    _seed_catalog_run(SESSION, capture="recording", recording_id=recording_id)
+
+    payload = b"complete-mkv"
+    created = _create_upload(admin, headers, recording_id, payload, segment=1, last=True)
+    upload_id = created.json()["upload_id"]
+    assert _patch(admin, headers, upload_id, 0, payload).json()["complete"] is True
+    assert _recording_state(SESSION, recording_id) == ("stopped", "uploaded")
+
+    # Repeated POST for the published segment stays uploaded.
+    repeated = _create_upload(admin, headers, recording_id, payload, segment=1, last=True)
+    assert repeated.status_code == 200 and repeated.json()["complete"] is True
+    assert _recording_state(SESSION, recording_id) == ("stopped", "uploaded")
+
+    # Abort of the completed staging upload stays uploaded.
+    assert admin.delete(f"/api/agent/uploads/{upload_id}", headers=headers).status_code == 204
+    assert _recording_state(SESSION, recording_id) == ("stopped", "uploaded")
+
+    # Even creating and aborting an unfinished extra segment upload never moves uploaded back.
+    extra = _create_upload(admin, headers, recording_id, b"extra", segment=2, last=False)
+    assert extra.status_code == 200 and extra.json()["complete"] is False
+    assert _recording_state(SESSION, recording_id) == ("stopped", "uploaded")
+    assert (
+        admin.delete(f"/api/agent/uploads/{extra.json()['upload_id']}", headers=headers).status_code
+        == 204
+    )
+    assert _recording_state(SESSION, recording_id) == ("stopped", "uploaded")
+
+
+def test_upload_post_for_deleted_run_returns_410_without_staging_or_state_change(
+    admin, recording_store, upload_staging
+):
+    host_id, headers = _agent_headers(admin)
+    recording_id = recording_store.assign(host_id, SESSION, 1).recording_id
+    _seed_catalog_run(SESSION, capture="recording", recording_id=recording_id)
+    assert run_catalog_repo.tombstone(SESSION, "admin_delete")
+
+    response = _create_upload(admin, headers, recording_id, b"late-bytes", segment=1, last=True)
+    assert response.status_code == 410
+    assert response.json() == {
+        "detail": "The run was deleted.",
+        "code": "run_deleted",
+        "fix": "The run was deleted. Delete the local copy.",
+    }
+    assert not upload_staging.exists() or list(upload_staging.iterdir()) == []
+    assert _recording_state(SESSION, recording_id) == ("recording", None)
+
+
+def test_upload_deletion_during_upload_rejects_patch_and_get_with_410_and_releases_space(
+    admin, recording_store, upload_staging, monkeypatch
+):
+    host_id, headers = _agent_headers(admin)
+    s_first = "44444444-4444-4444-8444-444444444444"
+    s_second = "55555555-5555-4555-8555-555555555555"
+    s_live = "66666666-6666-4666-8666-666666666666"
+    rec_first = recording_store.assign(host_id, s_first, 1).recording_id
+    rec_second = recording_store.assign(host_id, s_second, 1).recording_id
+    rec_live = recording_store.assign(host_id, s_live, 1).recording_id
+    _seed_catalog_run(s_first, capture="recording", recording_id=rec_first)
+    _seed_catalog_run(s_second, capture="recording", recording_id=rec_second)
+    _seed_catalog_run(s_live, capture="recording", recording_id=rec_live)
+
+    # 100-byte upload needs 120 reserved bytes; 150 free fits at most one active upload.
+    payload = b"x" * 100
+    monkeypatch.setattr(run_storage, "disk_usage", lambda _path: SimpleNamespace(free=150))
+
+    first_id = _create_upload(admin, headers, rec_first, payload, session_id=s_first).json()[
+        "upload_id"
+    ]
+    assert (upload_staging / f"{first_id}.json").is_file()
+    assert (upload_staging / f"{first_id}.part").is_file()
+    assert _create_upload(admin, headers, rec_live, payload, session_id=s_live).status_code == 507
+
+    assert run_catalog_repo.tombstone(s_first, "admin_delete")
+    expected_410 = {
+        "detail": "The run was deleted.",
+        "code": "run_deleted",
+        "fix": "The run was deleted. Delete the local copy.",
+    }
+
+    patched = _patch(admin, headers, first_id, 0, payload)
+    assert patched.status_code == 410 and patched.json() == expected_410
+    assert not (upload_staging / f"{first_id}.json").exists()
+    assert not (upload_staging / f"{first_id}.part").exists()
+
+    fetched = admin.get(f"/api/agent/uploads/{first_id}", headers=headers)
+    assert fetched.status_code == 410 and fetched.json() == expected_410
+
+    # Also verify GET first on a live staging file removes .json/.part and releases space.
+    second_id = _create_upload(admin, headers, rec_second, payload, session_id=s_second).json()[
+        "upload_id"
+    ]
+    assert (upload_staging / f"{second_id}.json").is_file()
+    assert (upload_staging / f"{second_id}.part").is_file()
+    assert run_catalog_repo.tombstone(s_second, "admin_delete")
+
+    fetched_first = admin.get(f"/api/agent/uploads/{second_id}", headers=headers)
+    assert fetched_first.status_code == 410 and fetched_first.json() == expected_410
+    assert not (upload_staging / f"{second_id}.json").exists()
+    assert not (upload_staging / f"{second_id}.part").exists()
+
+    patched_second = _patch(admin, headers, second_id, 0, payload)
+    assert patched_second.status_code == 410 and patched_second.json() == expected_410
+
+    # New upload needing the released space is now accepted.
+    accepted = _create_upload(admin, headers, rec_live, payload, session_id=s_live)
+    assert accepted.status_code == 200 and accepted.json()["complete"] is False
+
+
+def test_upload_state_write_catalog_not_ready_logs_and_keeps_upload_response(
+    admin, recording_store, monkeypatch, caplog
+):
+    _stub_ffmpeg(monkeypatch)
+    caplog.set_level("WARNING", logger=agent_router.__name__)
+    host_id, headers = _agent_headers(admin)
+    recording_id = recording_store.assign(host_id, SESSION, 1).recording_id
+
+    # Drop run_meta so RunCatalogRepository._require_ready raises CatalogNotReady on the real path.
+    with closing(sqlite3.connect(host_registry.db_path)) as conn, conn:
+        conn.execute("DROP TABLE run_meta")
+
+    payload = b"resilient-mkv"
+    created = _create_upload(admin, headers, recording_id, payload, segment=1, last=True)
+    assert created.status_code == 200
+    upload_id = created.json()["upload_id"]
+    assert created.json() == {"upload_id": upload_id, "offset": 0, "complete": False}
+
+    done = _patch(admin, headers, upload_id, 0, payload)
+    assert done.status_code == 200
+    assert done.json() == {"offset": len(payload), "complete": True}
+
+    failed_logs = [msg for msg in caplog.messages if "event=recording_state_write_failed" in msg]
+    assert len(failed_logs) == 2
+    assert "transfer=uploading" in failed_logs[0]
+    assert "transfer=uploaded" in failed_logs[1]

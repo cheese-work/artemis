@@ -1,5 +1,6 @@
 """Durable staging and atomic artifact publish for resumable host recording segments."""
 
+from collections import deque
 from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass, replace
 import errno
@@ -116,6 +117,7 @@ class RecordingUploadStore:
         clock: Callable[[], float] = time.time,
         disk_usage: Callable[[Path], Any] | None = None,
         abandoned_after_seconds: float = 24 * 3600,
+        on_abandoned: Callable[[str, str], None] | None = None,
     ) -> None:
         self.clock = clock
         self._root = staging_root
@@ -133,6 +135,8 @@ class RecordingUploadStore:
         self._max_declared_bytes = max_declared_bytes
         self._disk_usage = disk_usage
         self._abandoned_after_seconds = abandoned_after_seconds
+        self._on_abandoned = on_abandoned
+        self._deleted_run_uploads: deque[tuple[str, str]] = deque(maxlen=256)
         self._lock = Lock()
         self._pending_directory_syncs: dict[Path, None] = {}
         self._root.mkdir(mode=0o700, exist_ok=True)
@@ -173,83 +177,110 @@ class RecordingUploadStore:
                 "invalid recording identifiers, segment, checksum, or declared length"
             )
 
-        with self._lock:
-            self._sync_pending_directories()
-            now = self.clock()
-            retained_uploads, _ = self._sweep_abandoned(now)
-            for upload in retained_uploads:
-                if (upload.host_id, upload.recording_id, upload.segment) != (
-                    host_id,
-                    recording_id,
-                    segment,
+        abandoned_unfinished: list[tuple[str, str]] = []
+        skip_recording_id: str | None = None
+        try:
+            with self._lock:
+                self._sync_pending_directories()
+                now = self.clock()
+                retained_uploads, _, abandoned_unfinished = self._sweep_abandoned(now)
+                for upload in retained_uploads:
+                    if (upload.host_id, upload.recording_id, upload.segment) != (
+                        host_id,
+                        recording_id,
+                        segment,
+                    ):
+                        continue
+                    if (upload.declared_length, upload.sha256) != (declared_length, sha256):
+                        raise UploadConflict
+                    if not upload.complete:
+                        skip_recording_id = recording_id
+                    return upload.upload_id, upload.offset, upload.complete
+
+                published = self._read_published_record(recording_id, segment)
+                if published is not None:
+                    if published.get("host_id") != host_id or (
+                        published.get("length"),
+                        published.get("sha256"),
+                    ) != (declared_length, sha256):
+                        raise UploadConflict
+                    return uuid4().hex, declared_length, True
+
+                active_uploads = [upload for upload in retained_uploads if not upload.complete]
+                if (
+                    sum(upload.host_id == host_id for upload in active_uploads)
+                    >= _MAX_UPLOADS_PER_HOST
                 ):
-                    continue
-                if (upload.declared_length, upload.sha256) != (declared_length, sha256):
-                    raise UploadConflict
-                return upload.upload_id, upload.offset, upload.complete
+                    raise TooManyUploads
 
-            published = self._read_published_record(recording_id, segment)
-            if published is not None:
-                if published.get("host_id") != host_id or (
-                    published.get("length"),
-                    published.get("sha256"),
-                ) != (declared_length, sha256):
-                    raise UploadConflict
-                return uuid4().hex, declared_length, True
+                outstanding_bytes = declared_length + sum(
+                    upload.declared_length - upload.offset for upload in active_uploads
+                )
+                required_bytes = outstanding_bytes + (outstanding_bytes + 4) // 5
+                disk_usage = (
+                    self._disk_usage if self._disk_usage is not None else run_storage.disk_usage
+                )
+                if disk_usage(self._root).free < required_bytes:
+                    raise InsufficientStorage
 
-            active_uploads = [upload for upload in retained_uploads if not upload.complete]
-            if sum(upload.host_id == host_id for upload in active_uploads) >= _MAX_UPLOADS_PER_HOST:
-                raise TooManyUploads
-
-            outstanding_bytes = declared_length + sum(
-                upload.declared_length - upload.offset for upload in active_uploads
-            )
-            required_bytes = outstanding_bytes + (outstanding_bytes + 4) // 5
-            disk_usage = (
-                self._disk_usage if self._disk_usage is not None else run_storage.disk_usage
-            )
-            if disk_usage(self._root).free < required_bytes:
-                raise InsufficientStorage
-
-            upload_id = uuid4().hex
-            upload = _Upload(
-                upload_id=upload_id,
-                host_id=host_id,
-                session_id=session_id,
-                recording_id=recording_id,
-                declared_length=declared_length,
-                sha256=sha256,
-                offset=0,
-                created_at=now,
-                updated_at=now,
-                segment=segment,
-                last=last,
-                complete=False,
-            )
-            part_path = self._root / f"{upload_id}.part"
-            self._mark_directory_dirty(self._root)
-            descriptor = os.open(part_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            try:
-                os.fsync(descriptor)
-            finally:
-                os.close(descriptor)
-            self._write_metadata(upload)
-            return upload_id, 0, False
+                upload_id = uuid4().hex
+                upload = _Upload(
+                    upload_id=upload_id,
+                    host_id=host_id,
+                    session_id=session_id,
+                    recording_id=recording_id,
+                    declared_length=declared_length,
+                    sha256=sha256,
+                    offset=0,
+                    created_at=now,
+                    updated_at=now,
+                    segment=segment,
+                    last=last,
+                    complete=False,
+                )
+                part_path = self._root / f"{upload_id}.part"
+                self._mark_directory_dirty(self._root)
+                descriptor = os.open(part_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                try:
+                    os.fsync(descriptor)
+                finally:
+                    os.close(descriptor)
+                self._write_metadata(upload)
+                skip_recording_id = recording_id
+                return upload_id, 0, False
+        finally:
+            self._notify_abandoned(abandoned_unfinished, skip_recording_id=skip_recording_id)
 
     def sweep_abandoned(self) -> list[str]:
         """Remove expired staging records and return their upload IDs."""
         with self._lock:
             self._sync_pending_directories()
-            _, deleted_ids = self._sweep_abandoned(self.clock())
-            return deleted_ids
+            _, deleted_ids, abandoned_unfinished = self._sweep_abandoned(self.clock())
+        self._notify_abandoned(abandoned_unfinished)
+        return deleted_ids
+
+    def _notify_abandoned(
+        self,
+        abandoned: list[tuple[str, str]],
+        *,
+        skip_recording_id: str | None = None,
+    ) -> None:
+        if self._on_abandoned is None:
+            return
+        seen: set[tuple[str, str]] = set()
+        for session_id, recording_id in abandoned:
+            if recording_id == skip_recording_id or (session_id, recording_id) in seen:
+                continue
+            seen.add((session_id, recording_id))
+            self._on_abandoned(session_id, recording_id)
 
     def offset(self, host_id: str, upload_id: str) -> tuple[int, bool]:
         with self._lock:
             upload = self._owned_upload(host_id, upload_id)
             return upload.offset, upload.complete
 
-    def recording_id_for(self, host_id: str, upload_id: str) -> str | None:
-        """Return the recording ID for an upload owned by ``host_id``, if present."""
+    def upload_info_for(self, host_id: str, upload_id: str) -> tuple[str, str] | None:
+        """Return ``(session_id, recording_id)`` for an upload owned by ``host_id``, if present."""
         if not isinstance(upload_id, str) or not _UPLOAD_ID.fullmatch(upload_id):
             return None
         with self._lock:
@@ -259,7 +290,34 @@ class RecordingUploadStore:
                 return None
             if upload.host_id != host_id:
                 return None
-            return upload.recording_id
+            return upload.session_id, upload.recording_id
+
+    def recording_id_for(self, host_id: str, upload_id: str) -> str | None:
+        """Return the recording ID for an upload owned by ``host_id``, if present."""
+        info = self.upload_info_for(host_id, upload_id)
+        return info[1] if info is not None else None
+
+    def was_aborted_for_deleted_run(self, host_id: str, upload_id: str) -> bool:
+        if not isinstance(upload_id, str) or not _UPLOAD_ID.fullmatch(upload_id):
+            return False
+        with self._lock:
+            return (host_id, upload_id) in self._deleted_run_uploads
+
+    def abort_for_deleted_run(self, host_id: str, upload_id: str) -> bool:
+        """Remove a staging upload whose run was tombstoned; False if missing or foreign."""
+        if not isinstance(upload_id, str) or not _UPLOAD_ID.fullmatch(upload_id):
+            return False
+        with self._lock:
+            try:
+                upload = self._read_metadata(self._root / f"{upload_id}.json")
+            except FileNotFoundError:
+                return (host_id, upload_id) in self._deleted_run_uploads
+            if upload.host_id != host_id:
+                return False
+            self._delete_upload(upload_id)
+            if (host_id, upload_id) not in self._deleted_run_uploads:
+                self._deleted_run_uploads.append((host_id, upload_id))
+            return True
 
     def append(
         self, host_id: str, upload_id: str, offset: int, chunk: bytes, chunk_sha256: str
@@ -313,10 +371,11 @@ class RecordingUploadStore:
             self._write_metadata(replace(upload, offset=end, updated_at=self.clock()))
             return end, False
 
-    def abort(self, host_id: str, upload_id: str) -> None:
+    def abort(self, host_id: str, upload_id: str) -> tuple[str, str, bool]:
         with self._lock:
-            self._owned_upload(host_id, upload_id)
+            upload = self._owned_upload(host_id, upload_id)
             self._delete_upload(upload_id)
+            return upload.session_id, upload.recording_id, upload.complete
 
     def _artifact_file_path(self, recording_id: str, segment: int) -> Path:
         return self._artifact_root / recording_id / f"{segment:04d}.mkv"
@@ -396,18 +455,23 @@ class RecordingUploadStore:
         self._write_metadata(completed)
         return completed
 
-    def _sweep_abandoned(self, now: float) -> tuple[list[_Upload], list[str]]:
+    def _sweep_abandoned(
+        self, now: float
+    ) -> tuple[list[_Upload], list[str], list[tuple[str, str]]]:
         retained_uploads: list[_Upload] = []
         deleted_ids: list[str] = []
+        abandoned_unfinished: list[tuple[str, str]] = []
         for upload in self._uploads():
             if not upload.complete and upload.offset == upload.declared_length:
                 upload = self._publish(upload)
             if now - upload.updated_at >= self._abandoned_after_seconds:
                 self._delete_upload(upload.upload_id)
                 deleted_ids.append(upload.upload_id)
+                if not upload.complete:
+                    abandoned_unfinished.append((upload.session_id, upload.recording_id))
             else:
                 retained_uploads.append(upload)
-        return retained_uploads, deleted_ids
+        return retained_uploads, deleted_ids, abandoned_unfinished
 
     def _delete_upload(self, upload_id: str) -> None:
         self._mark_directory_dirty(self._root)

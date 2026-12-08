@@ -36,13 +36,16 @@ _ERROR_TAIL_CHARS = 2000
 
 
 @dataclass(frozen=True)
-class _ReadyRecording:
+class ReadyRecording:
     recording_id: str
     session_id: str
     host_id: str
     segments: tuple[Path, ...]
     total_bytes: int
     published_at: float | None
+
+
+_ReadyRecording = ReadyRecording
 
 
 def _default_ffmpeg_runner(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[bytes]:
@@ -273,7 +276,7 @@ class RecordingConversionService:
                     self._running = None
                     self._cond.notify_all()
 
-    def _read_ready_recording(self, recording_id: str) -> _ReadyRecording | None:
+    def read_ready_recording(self, recording_id: str) -> ReadyRecording | None:
         if not _UUID.fullmatch(recording_id):
             return None
         recording_dir = self._resolve_artifact_root() / recording_id
@@ -342,7 +345,7 @@ class RecordingConversionService:
 
         if session_id is None or host_id is None:
             return None
-        return _ReadyRecording(
+        return ReadyRecording(
             recording_id=recording_id,
             session_id=session_id,
             host_id=host_id,
@@ -350,6 +353,8 @@ class RecordingConversionService:
             total_bytes=total_bytes,
             published_at=published_at,
         )
+
+    _read_ready_recording = read_ready_recording
 
     @staticmethod
     def _is_tombstoned(conn: sqlite3.Connection, session_id: str) -> bool:
