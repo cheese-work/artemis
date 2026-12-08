@@ -98,6 +98,10 @@ def cold_start_command(
         str | None,
         typer.Option("--app-pin", help="Immutable APK/source digest pin."),
     ] = None,
+    state_pin: Annotated[
+        str | None,
+        typer.Option("--state-pin", help="Predeclared device/app state pin for paired runs."),
+    ] = None,
     max_median_ms: Annotated[
         float | None,
         typer.Option(
@@ -107,6 +111,34 @@ def cold_start_command(
     max_p90_ms: Annotated[
         float | None,
         typer.Option("--max-p90-ms", help="Optional assertion threshold on p90 TotalTime (ms)."),
+    ] = None,
+    baseline_report: Annotated[
+        Path | None,
+        typer.Option(
+            "--baseline-report",
+            help="Verified baseline cold_start_timing.json used to derive the median ceiling.",
+        ),
+    ] = None,
+    max_median_ratio: Annotated[
+        float | None,
+        typer.Option(
+            "--max-median-ratio",
+            help="Multiplier applied to verified baseline median_ms (e.g. 0.8 for >=20% lower).",
+        ),
+    ] = None,
+    baseline_sha256: Annotated[
+        str | None,
+        typer.Option(
+            "--baseline-sha256",
+            help="Expected canonical report_sha256 of --baseline-report.",
+        ),
+    ] = None,
+    baseline_app_pin: Annotated[
+        str | None,
+        typer.Option(
+            "--baseline-app-pin",
+            help="Expected pins.app_pin of --baseline-report.",
+        ),
     ] = None,
     require_lease_handoff: Annotated[
         bool,
@@ -137,8 +169,13 @@ def cold_start_command(
             session_id=session_id,
             case_pin=case_pin,
             app_pin=app_pin,
+            state_pin=state_pin,
             max_median_ms=max_median_ms,
             max_p90_ms=max_p90_ms,
+            baseline_report=baseline_report,
+            max_median_ratio=max_median_ratio,
+            baseline_sha256=baseline_sha256,
+            baseline_app_pin=baseline_app_pin,
             require_lease_handoff=require_lease_handoff,
         )
     except ColdStartConfigError as exc:

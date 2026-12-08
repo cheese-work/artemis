@@ -875,3 +875,517 @@ def test_cli_run_with_timing_report_requires_valid_verified_evidence(tmp_path, m
         )
         assert res_no_assert.exit_code != 0
         assert "assertion-exit" in unstyle(res_no_assert.output)
+
+
+# ---------------------------------------------------------------------------
+# Caller-expected identity pins & baseline-derived threshold binding (CHE-11709)
+# ---------------------------------------------------------------------------
+
+
+def _rehash_report(report_path: Path, mutate) -> dict:
+    from artemis.runtime.cold_start_timing import _canonical_report_sha256
+
+    data = json.loads(report_path.read_text(encoding="utf-8"))
+    mutate(data)
+    data["report_sha256"] = _canonical_report_sha256(data)
+    report_path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return data
+
+
+def _make_base_report(
+    tmp_path: Path,
+    *,
+    samples: list[int] | None = None,
+    serial: str = SERIAL,
+    run_id: str = "run-base-1",
+    case_pin: str = "sha256:case-r2",
+    app_pin: str = "sha256:base-apk",
+    state_pin: str | None = "s9-api28-clean-install",
+    runner_sha: str = "28204260fa582579db3835dbb17541077734d5e8",
+    endpoint: AdbEndpoint | None = None,
+) -> dict:
+    rows = samples if samples is not None else [955 + i * 10 for i in range(10)]  # median 1000.0
+    transport = _FakeTransport([_completed(_ok_am_stdout(v)) for v in rows])
+    if endpoint is not None:
+        transport.endpoint = endpoint
+    with patch(
+        "artemis.runtime.cold_start_timing._resolve_runner_sha",
+        return_value=runner_sha,
+    ):
+        return measure_cold_start(
+            serial=serial,
+            package=PACKAGE,
+            component=COMPONENT,
+            runs=len(rows),
+            timeout_seconds=10.0,
+            output_dir=tmp_path,
+            run_id=run_id,
+            session_id=f"sid-{run_id}",
+            case_pin=case_pin,
+            app_pin=app_pin,
+            state_pin=state_pin,
+            transport=transport,
+            lock=_fake_lock(),
+        )
+
+
+def test_verify_enforces_caller_expected_identity_and_method(tmp_path):
+    base = _make_base_report(tmp_path / "base")
+    report_path = Path(base["report_path"])
+    expected_sha = base["report_sha256"]
+
+    verified = verify_cold_start_report(
+        report_path,
+        serial=SERIAL,
+        package=PACKAGE,
+        run_id="run-base-1",
+        component=COMPONENT,
+        endpoint_identity=AdbEndpoint.local().identity,
+        runner_sha="28204260fa582579db3835dbb17541077734d5e8",
+        case_pin="sha256:case-r2",
+        app_pin="sha256:base-apk",
+        state_pin="s9-api28-clean-install",
+        expected_sha256=expected_sha,
+        expected_runs=10,
+    )
+    assert verified["report_sha256"] == expected_sha
+
+    for kwargs, match_text in (
+        ({"component": f"{PACKAGE}/com.other.OtherActivity"}, "component"),
+        ({"endpoint_identity": "tcp:127.0.0.1:5038"}, "endpoint_identity"),
+        ({"runner_sha": "0000000000000000000000000000000000000000"}, "runner_sha"),
+        ({"case_pin": "sha256:wrong-case"}, "case_pin"),
+        ({"app_pin": "sha256:wrong-apk"}, "app_pin"),
+        ({"state_pin": "wrong-state"}, "state_pin"),
+        ({"expected_sha256": "0" * 64}, "report_sha256"),
+        ({"expected_runs": 5}, "requested_runs"),
+        ({"expected_max_median_ms": 500.0}, "max_median_ms"),
+    ):
+        with pytest.raises(ValueError, match=match_text):
+            verify_cold_start_report(
+                report_path,
+                serial=SERIAL,
+                package=PACKAGE,
+                run_id="run-base-1",
+                **kwargs,
+            )
+
+    # Counterfeit method change (even with recomputed SHA-256) must fail closed
+    tampered = tmp_path / "bad_method.json"
+    tampered.write_text(report_path.read_text(encoding="utf-8"), encoding="utf-8")
+    _rehash_report(tampered, lambda d: d.__setitem__("median_method", "mean"))
+    with pytest.raises(ValueError, match="median_method"):
+        verify_cold_start_report(tampered, serial=SERIAL, package=PACKAGE, run_id="run-base-1")
+
+
+def test_paired_base_and_fix_derive_median_ceiling_pass_and_fail(tmp_path):
+    base = _make_base_report(
+        tmp_path / "base",
+        samples=[880, 890, 900, 910, 920, 930, 940, 950, 960, 970],  # median = 925.0
+    )
+    assert base["report"]["summary"]["median_ms"] == 925.0
+
+    # Fix median = 735.0 <= 0.8 * 925.0 = 740.0 -> PASS
+    fix_pass_samples = [700, 710, 720, 730, 730, 740, 750, 760, 770, 780]
+    with patch(
+        "artemis.runtime.cold_start_timing._resolve_runner_sha",
+        return_value="28204260fa582579db3835dbb17541077734d5e8",
+    ):
+        fix_pass = measure_cold_start(
+            serial=SERIAL,
+            package=PACKAGE,
+            component=COMPONENT,
+            runs=10,
+            timeout_seconds=10.0,
+            output_dir=tmp_path / "fix-pass",
+            run_id="run-fix-pass",
+            session_id="sid-fix-pass",
+            case_pin="sha256:case-r2",
+            app_pin="sha256:fix-apk",
+            state_pin="s9-api28-clean-install",
+            baseline_report=base["report_path"],
+            max_median_ratio=0.8,
+            baseline_sha256=base["report_sha256"],
+            baseline_app_pin="sha256:base-apk",
+            transport=_FakeTransport([_completed(_ok_am_stdout(v)) for v in fix_pass_samples]),
+            lock=_fake_lock(),
+        )
+    assert fix_pass["report"]["parameters"]["max_median_ms"] == 740.0
+    assert fix_pass["report"]["baseline_binding"] == {
+        "baseline_report_sha256": base["report_sha256"],
+        "baseline_run_id": "run-base-1",
+        "baseline_app_pin": "sha256:base-apk",
+        "baseline_median_ms": 925.0,
+        "max_median_ratio": 0.8,
+        "derived_max_median_ms": 740.0,
+        "units": "ms",
+        "median_method": "standard_midpoint",
+        "p90_method": "nearest_rank",
+        "requested_runs": 10,
+    }
+    assert native_assertion_exit_code(fix_pass) == EXIT_PASS
+
+    # Paired verification succeeds with exact expected identity & baseline
+    verify_cold_start_report(
+        fix_pass["report_path"],
+        serial=SERIAL,
+        package=PACKAGE,
+        run_id="run-fix-pass",
+        component=COMPONENT,
+        endpoint_identity=AdbEndpoint.local().identity,
+        runner_sha="28204260fa582579db3835dbb17541077734d5e8",
+        case_pin="sha256:case-r2",
+        app_pin="sha256:fix-apk",
+        state_pin="s9-api28-clean-install",
+        expected_runs=10,
+        baseline_report_path=base["report_path"],
+        baseline_sha256=base["report_sha256"],
+        baseline_app_pin="sha256:base-apk",
+        max_median_ratio=0.8,
+    )
+
+    # Fix median = 750.0 > 740.0 -> completed assertion FAIL (exit 1)
+    fix_fail_samples = [710, 720, 730, 740, 745, 755, 760, 770, 780, 790]
+    with patch(
+        "artemis.runtime.cold_start_timing._resolve_runner_sha",
+        return_value="28204260fa582579db3835dbb17541077734d5e8",
+    ):
+        fix_fail = measure_cold_start(
+            serial=SERIAL,
+            package=PACKAGE,
+            component=COMPONENT,
+            runs=10,
+            timeout_seconds=10.0,
+            output_dir=tmp_path / "fix-fail",
+            run_id="run-fix-fail",
+            session_id="sid-fix-fail",
+            case_pin="sha256:case-r2",
+            app_pin="sha256:fix-apk",
+            state_pin="s9-api28-clean-install",
+            baseline_report=base["report_path"],
+            max_median_ratio=0.8,
+            baseline_sha256=base["report_sha256"],
+            baseline_app_pin="sha256:base-apk",
+            transport=_FakeTransport([_completed(_ok_am_stdout(v)) for v in fix_fail_samples]),
+            lock=_fake_lock(),
+        )
+    assert fix_fail["report"]["summary"]["status"] == "failed"
+    assert native_assertion_exit_code(fix_fail) == EXIT_ASSERTION_FAIL
+
+
+def test_baseline_mismatches_substitution_and_bad_derived_threshold_fail_closed(tmp_path):
+    base = _make_base_report(tmp_path / "base")
+    other_base = _make_base_report(
+        tmp_path / "other_base",
+        samples=[1400 + i * 10 for i in range(10)],
+        run_id="run-base-other",
+        app_pin="sha256:other-base-apk",
+    )
+
+    # 1. Conflicting flags rejected before ADB
+    transport = _FakeTransport([])
+    with pytest.raises(ColdStartConfigError, match="max_median_ratio"):
+        measure_cold_start(
+            serial=SERIAL,
+            package=PACKAGE,
+            component=COMPONENT,
+            output_dir=tmp_path / "bad1",
+            run_id="run-bad1",
+            baseline_report=base["report_path"],
+            transport=transport,
+            lock=_fake_lock(),
+        )
+    with pytest.raises(ColdStartConfigError, match="max_median_ms"):
+        measure_cold_start(
+            serial=SERIAL,
+            package=PACKAGE,
+            component=COMPONENT,
+            output_dir=tmp_path / "bad2",
+            run_id="run-bad2",
+            baseline_report=base["report_path"],
+            max_median_ratio=0.8,
+            max_median_ms=800.0,
+            transport=transport,
+            lock=_fake_lock(),
+        )
+
+    # 2. Mismatched phone / state / runner / self-run / substituted baseline refused BEFORE ADB
+    for label, overrides, match_text in (
+        ("wrong_phone", {"serial": "other-phone-serial"}, "serial"),
+        ("wrong_state", {"state_pin": "different-state"}, "state_pin"),
+        ("self_run", {"run_id": "run-base-1"}, "run_id"),
+        ("substituted_sha", {"baseline_sha256": other_base["report_sha256"]}, "report_sha256"),
+        ("substituted_app", {"baseline_app_pin": "sha256:other-base-apk"}, "app_pin"),
+    ):
+        call_transport = _FakeTransport([])
+        kwargs = {
+            "serial": SERIAL,
+            "package": PACKAGE,
+            "component": COMPONENT,
+            "runs": 10,
+            "timeout_seconds": 10.0,
+            "output_dir": tmp_path / label,
+            "run_id": f"run-{label}",
+            "session_id": f"sid-{label}",
+            "case_pin": "sha256:case-r2",
+            "app_pin": "sha256:fix-apk",
+            "state_pin": "s9-api28-clean-install",
+            "baseline_report": base["report_path"],
+            "max_median_ratio": 0.8,
+            "transport": call_transport,
+            "lock": _fake_lock(),
+        }
+        kwargs.update(overrides)
+        with patch(
+            "artemis.runtime.cold_start_timing._resolve_runner_sha",
+            return_value="28204260fa582579db3835dbb17541077734d5e8",
+        ):
+            with pytest.raises(ColdStartConfigError, match=match_text):
+                measure_cold_start(**kwargs)
+        assert call_transport.calls == []
+
+    # 3. Consumer verifier rejects substituted baseline, missing binding, and wrong derived ceiling
+    fix_samples = [700 + i * 5 for i in range(10)]
+    with patch(
+        "artemis.runtime.cold_start_timing._resolve_runner_sha",
+        return_value="28204260fa582579db3835dbb17541077734d5e8",
+    ):
+        fix_ok = measure_cold_start(
+            serial=SERIAL,
+            package=PACKAGE,
+            component=COMPONENT,
+            runs=10,
+            timeout_seconds=10.0,
+            output_dir=tmp_path / "fix-ok",
+            run_id="run-fix-ok",
+            session_id="sid-fix-ok",
+            case_pin="sha256:case-r2",
+            app_pin="sha256:fix-apk",
+            state_pin="s9-api28-clean-install",
+            baseline_report=base["report_path"],
+            max_median_ratio=0.8,
+            transport=_FakeTransport([_completed(_ok_am_stdout(v)) for v in fix_samples]),
+            lock=_fake_lock(),
+        )
+    fix_path = Path(fix_ok["report_path"])
+
+    # Substituted baseline file passed to consumer verifier
+    with pytest.raises(ValueError, match="baseline"):
+        verify_cold_start_report(
+            fix_path,
+            serial=SERIAL,
+            package=PACKAGE,
+            run_id="run-fix-ok",
+            baseline_report_path=other_base["report_path"],
+            max_median_ratio=0.8,
+        )
+
+    # Report without baseline_binding fails closed when caller requires baseline verification
+    with pytest.raises(ValueError, match="baseline_binding"):
+        verify_cold_start_report(
+            base["report_path"],
+            serial=SERIAL,
+            package=PACKAGE,
+            run_id="run-base-1",
+            baseline_report_path=other_base["report_path"],
+            max_median_ratio=0.8,
+        )
+
+    # Counterfeit derived ceiling (re-hashed report with inflated max_median_ms) fails closed
+    inflated = tmp_path / "inflated_fix.json"
+    inflated.write_text(fix_path.read_text(encoding="utf-8"), encoding="utf-8")
+
+    def _inflate(doc):
+        doc["parameters"]["max_median_ms"] = 999.0
+        doc["baseline_binding"]["derived_max_median_ms"] = 999.0
+
+    _rehash_report(inflated, _inflate)
+    with pytest.raises(ValueError, match="derived_max_median_ms|max_median_ms"):
+        verify_cold_start_report(
+            inflated,
+            serial=SERIAL,
+            package=PACKAGE,
+            run_id="run-fix-ok",
+            baseline_report_path=base["report_path"],
+            max_median_ratio=0.8,
+        )
+
+
+def test_cli_run_enforces_expected_identity_and_paired_baseline_flags(tmp_path, monkeypatch):
+    monkeypatch.setattr(run_module.settings, "GOOGLE_API_KEY", "fake-test-key")
+    base = _make_base_report(tmp_path / "base")
+    fix_samples = [700 + i * 5 for i in range(10)]
+    with patch(
+        "artemis.runtime.cold_start_timing._resolve_runner_sha",
+        return_value="28204260fa582579db3835dbb17541077734d5e8",
+    ):
+        fix = measure_cold_start(
+            serial=SERIAL,
+            package=PACKAGE,
+            component=COMPONENT,
+            runs=10,
+            timeout_seconds=10.0,
+            output_dir=tmp_path / "fix",
+            run_id="run-fix-cli",
+            session_id="sid-fix-cli",
+            case_pin="sha256:case-r2",
+            app_pin="sha256:fix-apk",
+            state_pin="s9-api28-clean-install",
+            baseline_report=base["report_path"],
+            max_median_ratio=0.8,
+            baseline_sha256=base["report_sha256"],
+            baseline_app_pin="sha256:base-apk",
+            transport=_FakeTransport([_completed(_ok_am_stdout(v)) for v in fix_samples]),
+            lock=_fake_lock(),
+        )
+
+    agent = MagicMock()
+    agent.init = AsyncMock()
+    agent.run_task = AsyncMock(
+        return_value={
+            "test_summary": {
+                "task_status": "completed",
+                "passed": 1,
+                "failed": 0,
+                "inconclusive": 0,
+                "unchecked": 0,
+                "retired": 0,
+                "failed_items": [],
+                "retired_items": [],
+            }
+        }
+    )
+    agent.clean = AsyncMock()
+
+    common_args = [
+        "run",
+        "verify first screen",
+        "--standalone",
+        "--assertion-exit",
+        "-s",
+        SERIAL,
+        "-a",
+        PACKAGE,
+        "--run-id",
+        "run-fix-cli",
+        "--timing-report",
+        str(fix["report_path"]),
+        "--timing-component",
+        COMPONENT,
+        "--timing-endpoint",
+        AdbEndpoint.local().identity,
+        "--timing-runner-sha",
+        "28204260fa582579db3835dbb17541077734d5e8",
+        "--timing-case-pin",
+        "sha256:case-r2",
+        "--timing-app-pin",
+        "sha256:fix-apk",
+        "--timing-state-pin",
+        "s9-api28-clean-install",
+        "--timing-sha256",
+        fix["report_sha256"],
+        "--timing-runs",
+        "10",
+        "--timing-baseline-report",
+        str(base["report_path"]),
+        "--timing-baseline-sha256",
+        base["report_sha256"],
+        "--timing-baseline-app-pin",
+        "sha256:base-apk",
+        "--timing-max-median-ratio",
+        "0.8",
+    ]
+
+    with (
+        patch.object(run_module, "initialize_llm_config", return_value=_fake_llm_config()),
+        patch.object(run_module, "Agent", return_value=agent),
+        patch.object(run_module, "record_attempt_manifest"),
+        patch.object(run_module, "reconcile_and_store_verdict"),
+        patch.object(run_module, "display_device_status"),
+    ):
+        res_ok = CliRunner().invoke(app, common_args)
+        assert res_ok.exit_code == EXIT_PASS
+
+        # Wrong expected app_pin fails closed (exit 2)
+        bad_app_args = list(common_args)
+        bad_app_args[bad_app_args.index("sha256:fix-apk")] = "sha256:wrong-fix-apk"
+        res_bad_app = CliRunner().invoke(app, bad_app_args)
+        assert res_bad_app.exit_code == EXIT_INCONCLUSIVE
+
+        # Timing expectation flag without --timing-report rejected before Agent
+        agent.run_task.reset_mock()
+        res_orphan = CliRunner().invoke(
+            app,
+            [
+                "run",
+                "verify first screen",
+                "--standalone",
+                "--assertion-exit",
+                "-s",
+                SERIAL,
+                "-a",
+                PACKAGE,
+                "--run-id",
+                "run-fix-cli",
+                "--timing-case-pin",
+                "sha256:case-r2",
+            ],
+        )
+        assert res_orphan.exit_code != 0
+        agent.run_task.assert_not_called()
+
+
+def test_cli_cold_start_baseline_report_flag_derives_threshold(tmp_path):
+    base = _make_base_report(tmp_path / "base")  # median = 1000.0 -> 0.8 * 1000 = 800.0
+    fix_samples = [720 + i * 5 for i in range(10)]  # median = 742.5 <= 800.0
+    transport = _FakeTransport([_completed(_ok_am_stdout(v)) for v in fix_samples])
+
+    with (
+        patch(
+            "artemis.runtime.cold_start_timing.EndpointTransport.current", return_value=transport
+        ),
+        patch("artemis.runtime.cold_start_timing.DeviceExecutionLock", return_value=_fake_lock()),
+        patch(
+            "artemis.runtime.cold_start_timing._resolve_runner_sha",
+            return_value="28204260fa582579db3835dbb17541077734d5e8",
+        ),
+    ):
+        res = CliRunner().invoke(
+            app,
+            [
+                "cold-start",
+                "-s",
+                SERIAL,
+                "-a",
+                PACKAGE,
+                "-c",
+                COMPONENT,
+                "--runs",
+                "10",
+                "--run-id",
+                "run-cli-fix-paired",
+                "--case-pin",
+                "sha256:case-r2",
+                "--app-pin",
+                "sha256:fix-apk",
+                "--state-pin",
+                "s9-api28-clean-install",
+                "--baseline-report",
+                str(base["report_path"]),
+                "--baseline-sha256",
+                base["report_sha256"],
+                "--baseline-app-pin",
+                "sha256:base-apk",
+                "--max-median-ratio",
+                "0.8",
+                "--output-dir",
+                str(tmp_path / "fix-cli"),
+            ],
+        )
+    assert res.exit_code == EXIT_PASS
+    assert "ARTEMIS_ASSERTION_EXIT=0" in unstyle(res.output)
+    saved = json.loads(
+        (tmp_path / "fix-cli" / "cold_start_timing.json").read_text(encoding="utf-8")
+    )
+    assert saved["baseline_binding"]["derived_max_median_ms"] == 800.0
+    assert saved["parameters"]["max_median_ms"] == 800.0
