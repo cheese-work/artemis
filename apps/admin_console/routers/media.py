@@ -41,10 +41,10 @@ from apps.admin_console.services.run_artifacts import goal_image_session, untrac
 
 try:
     from admin_console.database.repositories.session_repository import session_repo
-    from admin_console.services.media_service import media_service
+    from admin_console.services.media_service import media_service, private_recording_roots
 except ImportError:
     from apps.admin_console.database.repositories.session_repository import session_repo
-    from apps.admin_console.services.media_service import media_service
+    from apps.admin_console.services.media_service import media_service, private_recording_roots
 
 router = APIRouter(tags=["media"])
 
@@ -120,6 +120,7 @@ def _resolve_media_path(raw_path: str, allowed_suffixes: set[str]) -> Path:
     crafted URL can never address source code, databases, or dotfiles.
     """
     roots = _allowed_media_roots()
+    excluded = private_recording_roots()
     candidate = Path(raw_path)
     attempts = [candidate] if candidate.is_absolute() else [root / candidate for root in roots]
     for attempt in attempts:
@@ -128,6 +129,8 @@ def _resolve_media_path(raw_path: str, allowed_suffixes: set[str]) -> Path:
         except (OSError, ValueError):
             continue
         if not resolved.is_file():
+            continue
+        if any(resolved.is_relative_to(root) for root in excluded):
             continue
         if not any(resolved.is_relative_to(root) for root in roots):
             continue
