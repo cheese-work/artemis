@@ -534,7 +534,10 @@ command, ADB server reset or policy change is performed by the hermetic tests.
    `record_change(lease_id=..., principal=..., run_id=..., change=...)` before each
    allowed device mutation. A change names a canonical `device_id` in the lease.
    Supported typed intents are setting (`name`, `before`, `after`), app (`package`,
-   `installed_by_run=true`, `allowed_remove=true`) and HOME (`allowed=true`).
+   `installed_by_run=true`, `allowed_remove=true`), data-preserving `app_preserve`
+   (`package`, `was_installed`, `before_version_code`, `target_version_code`,
+   `target_sha256`, `allowed_remove=false`; quiesces with `am force-stop` and verifies
+   `versionCode` without uninstalling or clearing app data) and HOME (`allowed=true`).
    Each includes `kind` and `device_id`. The journal is append-only and cleanup
    walks it in reverse order. No arbitrary shell command is accepted. Only a
    trusted grant/execution adapter may assert app provenance and HOME permission;

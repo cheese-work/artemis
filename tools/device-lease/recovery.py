@@ -12,6 +12,16 @@ def validate_change(change):
     fields = {
         "setting": {"kind", "device_id", "name", "before", "after"},
         "app": {"kind", "device_id", "package", "installed_by_run", "allowed_remove"},
+        "app_preserve": {
+            "kind",
+            "device_id",
+            "package",
+            "was_installed",
+            "before_version_code",
+            "target_version_code",
+            "target_sha256",
+            "allowed_remove",
+        },
         "home": {"kind", "device_id", "allowed"},
         "work": {"kind", "device_id", "complete", "processes", "forwards"},
     }
@@ -65,6 +75,33 @@ def validate_change(change):
         change["installed_by_run"] is not True or change["allowed_remove"] is not True
     ):
         raise Refused("cleanup_forbidden")
+    if kind == "app_preserve":
+        import re
+
+        if change["allowed_remove"] is not False:
+            raise Refused("cleanup_forbidden")
+        if type(change["was_installed"]) is not bool:
+            raise Refused("invalid_change")
+        if type(change["target_version_code"]) is not int or change["target_version_code"] < 0:
+            raise Refused("invalid_change")
+        if change["was_installed"]:
+            if type(change["before_version_code"]) is not int or change["before_version_code"] < 0:
+                raise Refused("invalid_change")
+            if change["target_version_code"] < change["before_version_code"]:
+                raise Refused("cleanup_forbidden")
+        elif change["before_version_code"] is not None:
+            raise Refused("invalid_change")
+        pkg = change["package"]
+        if (
+            not isinstance(pkg, str)
+            or not pkg.strip()
+            or len(pkg) > 200
+            or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+", pkg)
+        ):
+            raise Refused("invalid_change")
+        sha = change["target_sha256"]
+        if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha):
+            raise Refused("invalid_change")
     if kind == "home" and change["allowed"] is not True:
         raise Refused("cleanup_forbidden")
     if kind in {"setting", "app"}:
@@ -75,6 +112,35 @@ def validate_change(change):
         v is not None and not isinstance(v, str) for v in (change["before"], change["after"])
     ):
         raise Refused("invalid_change")
+
+
+def validate_app_change_sequence(existing_changes, new_change):
+    """Enforce per-(device_id, package) non-removal and monotonic version invariants."""
+    from broker import Refused
+
+    validate_change(new_change)
+    if new_change["kind"] not in {"app", "app_preserve"}:
+        return
+    same_pkg = [
+        item
+        for item in existing_changes
+        if isinstance(item, dict)
+        and item.get("kind") in {"app", "app_preserve"}
+        and item.get("device_id") == new_change["device_id"]
+        and item.get("package") == new_change["package"]
+    ]
+    if any(item["kind"] != new_change["kind"] for item in same_pkg):
+        raise Refused("cleanup_forbidden")
+    if new_change["kind"] == "app_preserve" and same_pkg:
+        prev = same_pkg[-1]
+        if prev["was_installed"] and not new_change["was_installed"]:
+            raise Refused("cleanup_forbidden")
+        if new_change["was_installed"]:
+            allowed_before = {prev["target_version_code"]}
+            if prev["was_installed"] and prev["before_version_code"] is not None:
+                allowed_before.add(prev["before_version_code"])
+            if new_change["before_version_code"] not in allowed_before:
+                raise Refused("cleanup_forbidden")
 
 
 def recover_pending(broker):

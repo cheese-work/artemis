@@ -32,6 +32,7 @@ from artemis.runtime.device_lock import DeviceBusyError
 from artemis.runtime.device_setup_evidence import (
     APK_IDENTITY_SCHEMA_VERSION,
     APK_INSTALL_SCHEMA_VERSION,
+    APPROVED_SDK_LOG_TAGS,
     DEVICE_DIAGNOSTICS_SCHEMA_VERSION,
     DLP1_JOURNAL_SOURCE_REVISION,
     FIXED_LOGCAT_SUBCOMMAND,
@@ -39,6 +40,7 @@ from artemis.runtime.device_setup_evidence import (
     SDK_LOGS_SCHEMA_VERSION,
     SetupEvidenceAuthorizationError,
     SetupEvidenceConfigError,
+    _sanitize_log_tag,
     _scrub_secret_tokens,
     collect_device_diagnostics,
     export_uid_scoped_sdk_logs,
@@ -383,7 +385,7 @@ def _nondestructive_broker_rpc(
             recorded_calls.append((str(sock), payload))
         assert payload["op"] == "record-change"
         change = payload["args"]["change"]
-        assert change["kind"] == "app"
+        assert change["kind"] == "app_preserve"
         assert change["allowed_remove"] is False, (
             "Destructive allowed_remove=True must never be sent"
         )
@@ -443,10 +445,13 @@ def test_apk_install_data_preserving_update_happy_path_and_journal_contract(tmp_
             "principal": AGENT_ID,
             "run_id": LEASE_RUN_ID,
             "change": {
-                "kind": "app",
+                "kind": "app_preserve",
                 "device_id": DEVICE_ID,
                 "package": FIXTURE_PACKAGE,
-                "installed_by_run": False,
+                "was_installed": True,
+                "before_version_code": 1,
+                "target_version_code": 1,
+                "target_sha256": FIXTURE_APK_SHA256,
                 "allowed_remove": False,
             },
         },
@@ -518,14 +523,17 @@ def test_apk_install_fails_closed_before_install_when_nondestructive_dlp1_record
     assert not (tmp_path / "no-sock" / "pre_mutation_journal.json").exists()
     assert not (tmp_path / "no-sock" / "apk_install.json").exists()
 
-    # 2. Pinned DLP-1 3db7d90b78ddca84de5b2f043f96d278e1289ef4 broker rejection (recovery.py:64
-    # refuses kind='app' when allowed_remove is False -> {"code": "cleanup_forbidden"}):
+    # 2. Pre-app_preserve DLP-1 3db7d90b78ddca84de5b2f043f96d278e1289ef4 broker rejection
+    # (recovery.py:55/64 accepted only {"setting", "app", "home"} -> invalid_change on
+    # app_preserve, and cleanup_forbidden on app with allowed_remove=False):
     # MUST fail closed before install -r, never retry with allowed_remove=True, and write no receipt!
     observed_changes: list[dict[str, Any]] = []
 
     def pinned_dlp1_rpc(_sock, payload):
         change = payload["args"]["change"]
         observed_changes.append(dict(change))
+        if change.get("kind") not in {"setting", "app", "home"}:
+            return {"code": "invalid_change"}
         if change.get("kind") == "app" and (
             change.get("installed_by_run") is not True or change.get("allowed_remove") is not True
         ):
@@ -534,7 +542,8 @@ def test_apk_install_fails_closed_before_install_when_nondestructive_dlp1_record
 
     t_pinned = _FakeTransport([_completed("")])
     with pytest.raises(
-        SetupEvidenceAuthorizationError, match="cleanup_forbidden|non-destructive|record-change"
+        SetupEvidenceAuthorizationError,
+        match="invalid_change|cleanup_forbidden|non-destructive|record-change",
     ):
         install_apk_leased(
             serial=SERIAL,
@@ -596,6 +605,206 @@ def test_apk_install_fails_closed_before_install_when_nondestructive_dlp1_record
         ],
     )
     assert cli_res.exit_code != 0
+
+
+def test_apk_install_end_to_end_with_real_dlp1_broker_control_server_execution_lock_and_owned_recovery(
+    tmp_path, monkeypatch
+):
+    """Real end-to-end integration across BrokerServer + ControlServer + DeviceExecutionLock + OwnedRecovery."""
+    import sqlite3
+    import sys
+    import threading
+    import time
+
+    runtime_test_dir = str(REPO_ROOT / "tests" / "unit" / "runtime")
+    dlp1_dir = str(REPO_ROOT / "tools" / "device-lease")
+    for entry in (dlp1_dir, runtime_test_dir):
+        if entry not in sys.path:
+            sys.path.insert(0, entry)
+
+    from daemon import BrokerServer, ControlServer
+    from owned_recovery import OwnedRecovery
+    from test_device_lease_physical import PhysicalTransferTests
+
+    case = PhysicalTransferTests("test_sdk_lock_under_the_physical_lease_and_fencing")
+    case.setUp()
+    holder_server = None
+    ctrl_server = None
+    try:
+        recovery_adb_calls: list[list[str]] = []
+
+        def fake_recovery_adb(_group, _device_id, args, _left):
+            recovery_adb_calls.append(list(args))
+            if args[:4] == ["shell", "pm", "list", "packages"]:
+                return f"package:{FIXTURE_PACKAGE}\n"
+            if args[:3] == ["shell", "am", "force-stop"]:
+                return ""
+            if args[:3] == ["shell", "dumpsys", "package"]:
+                return _dumpsys_package_output(version_code=1, version_name="1.0")
+            raise AssertionError(f"Unexpected OwnedRecovery adb command: {args}")
+
+        owned_rec = OwnedRecovery(case.path, registry=case.registry)
+        case.broker.recovery_io = owned_rec
+        case.broker.recovery_owner = "ops-fixture"
+        case.broker.ops_issue = "CHE-ops"
+
+        holder_server = BrokerServer(Path(case.temp.name) / "holder.sock", case.broker)
+        ctrl_dir = Path(case.temp.name) / "ctrl"
+        ctrl_dir.mkdir(mode=0o700)
+        ctrl_server = ControlServer(ctrl_dir / "control.sock", case.broker)
+
+        t_holder = threading.Thread(
+            target=holder_server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
+        t_ctrl = threading.Thread(
+            target=ctrl_server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
+        t_holder.start()
+        t_ctrl.start()
+
+        group = case.transfer()
+        handoff = {
+            "socket": str(holder_server.socket_path),
+            "lease_id": group["lease_id"],
+            "device_id": "a",
+            "issue_id": "CHE-fixture",
+            "generation": 7,
+            "phase": "work",
+        }
+        monkeypatch.setenv("ARTEMIS_DEVICE_LEASE_HANDOFF", json.dumps(handoff))
+        monkeypatch.setenv("ARTEMIS_DEVICE_ADMISSION_GUARD", str(case.guard.path))
+        monkeypatch.setenv("ARTEMIS_DEVICE_CLAIMS_DB", str(case.path))
+        monkeypatch.setenv("ARTEMIS_DEVICE_LEASE_CONTROL_SOCKET", str(ctrl_server.socket_path))
+        monkeypatch.setenv("MULTICA_AGENT_ID", "agent")
+        monkeypatch.setenv("MULTICA_TASK_ID", "run-1")
+        monkeypatch.setenv("MULTICA_RUN_BINDING_ID", case.binding_id)
+        monkeypatch.delenv("ARTEMIS_CHAT_SESSION_ID", raising=False)
+        monkeypatch.delenv("ARTEMIS_CLOUD_MODE", raising=False)
+
+        device_apk_path = "/data/app/~~real==/com.cheese.smartqa.fixture-1==/base.apk"
+        transport = _FakeTransport(
+            [
+                _completed(f"package:{device_apk_path}\n"),
+                _completed(_dumpsys_package_output(version_code=1, version_name="1.0")),
+                _completed("Performing Streamed Install\nSuccess\n"),
+                _completed(f"package:{device_apk_path}\n"),
+                _completed(_dumpsys_package_output(version_code=1, version_name="1.0")),
+                _PullResponder(FIXTURE_APK.read_bytes()),
+            ]
+        )
+
+        with patch("artemis.runtime.device_lock.get_temp_dir", return_value=case.locks):
+            outcome = install_apk_leased(
+                serial="usb-a",
+                package=FIXTURE_PACKAGE,
+                apk_path=FIXTURE_APK,
+                expected_apk_sha256=FIXTURE_APK_SHA256,
+                expected_signer_sha256=FIXTURE_SIGNER_SHA256,
+                expected_version_code=1,
+                expected_version_name="1.0",
+                output_dir=tmp_path / "real-broker-e2e",
+                run_id="real-e2e-run",
+                transport=transport,
+            )
+
+        assert native_assertion_exit_code(outcome) == EXIT_PASS
+        verify_apk_install_report(
+            outcome["report_path"],
+            serial="usb-a",
+            package=FIXTURE_PACKAGE,
+            run_id="real-e2e-run",
+            expected_apk_sha256=FIXTURE_APK_SHA256,
+            expected_signer_sha256=FIXTURE_SIGNER_SHA256,
+        )
+
+        with sqlite3.connect(case.path) as conn:
+            recorded_changes = [
+                json.loads(r[0])
+                for r in conn.execute(
+                    "SELECT change FROM broker_changes WHERE lease_id=? ORDER BY seq",
+                    (group["lease_id"],),
+                ).fetchall()
+            ]
+        app_preserve_rows = [c for c in recorded_changes if c["kind"] == "app_preserve"]
+        assert app_preserve_rows == [
+            {
+                "kind": "app_preserve",
+                "device_id": "a",
+                "package": FIXTURE_PACKAGE,
+                "was_installed": True,
+                "before_version_code": 1,
+                "target_version_code": 1,
+                "target_sha256": FIXTURE_APK_SHA256,
+                "allowed_remove": False,
+            }
+        ]
+
+        from device_lease.transport import rpc
+
+        def fence_current_test_process(grp, *, timeout):
+            assert timeout > 0
+            owned_rec._fenced.add(grp["lease_id"])
+            return True
+
+        with (
+            patch.object(owned_rec, "fence", side_effect=fence_current_test_process),
+            patch.object(owned_rec, "_adb", side_effect=fake_recovery_adb),
+        ):
+            rel = rpc(
+                holder_server.socket_path,
+                {
+                    "op": "release",
+                    "args": {
+                        "lease_id": group["lease_id"],
+                        "principal": "agent",
+                        "run_id": "run-1",
+                    },
+                },
+            )
+            assert rel["state"] == "fencing"
+            deadline = time.monotonic() + 2.0
+            status_resp = rel
+            while time.monotonic() < deadline:
+                status_resp = rpc(
+                    holder_server.socket_path,
+                    {
+                        "op": "status",
+                        "args": {
+                            "lease_id": group["lease_id"],
+                            "principal": "agent",
+                            "run_id": "run-1",
+                        },
+                    },
+                )
+                if status_resp.get("state") in {"verifying", "quarantine"}:
+                    break
+                time.sleep(0.01)
+
+        assert status_resp["state"] == "verifying"
+        assert not any("uninstall" in c or "clear" in c for c in recovery_adb_calls)
+        assert ["shell", "am", "force-stop", FIXTURE_PACKAGE] in recovery_adb_calls
+
+        verify_req = {
+            "op": "verify-release",
+            "args": {
+                "lease_id": group["lease_id"],
+                "verifier": case.broker.leader_id,
+                "evidence": "app_preserve post-run check passed",
+                "passed": True,
+            },
+        }
+        assert rpc(ctrl_server.socket_path, verify_req)["code"] == "execution_lock_busy"
+        with patch("broker.process_identity", side_effect=ProcessLookupError):
+            verified = rpc(ctrl_server.socket_path, verify_req)
+        assert verified["state"] == "released"
+    finally:
+        if ctrl_server is not None:
+            ctrl_server.shutdown()
+            ctrl_server.server_close()
+        if holder_server is not None:
+            holder_server.shutdown()
+            holder_server.server_close()
+        case.doCleanups()
 
 
 def test_apk_install_rejects_bad_hash_signer_package_downgrade_failed_install_and_post_mismatch(
@@ -1130,12 +1339,26 @@ def test_sdk_logs_privacy_contract_strips_arbitrary_bodies_personal_data_and_non
 ):
     _seed_lease_env(monkeypatch, tmp_path)
 
-    # 1. Direct scrubber check (mirrors reviewer's exact synthetic threadtime reproducer)
+    # 1. Direct tag sanitizer & scrubber checks (including reviewer's synthetic tag 'AliceSmith'
+    # and unrecognized secret tags!)
+    assert "FirebaseApp" in APPROVED_SDK_LOG_TAGS
+    assert "AliceSmith" not in APPROVED_SDK_LOG_TAGS
+    assert _sanitize_log_tag("AliceSmith", []) == ("REDACTED_TAG", True)
+    assert _sanitize_log_tag("UnrecognizedSecretKey99", []) == ("REDACTED_TAG", True)
+    assert _sanitize_log_tag("FirebaseApp", []) == ("FirebaseApp", False)
+
+    terra_tag_line = "12-08 13:50:00.240 18421 18445 I AliceSmith: normal startup message"
+    scrubbed_tag_line, n_tag = _scrub_secret_tokens(terra_tag_line, [])
+    assert n_tag >= 2
+    assert "AliceSmith" not in scrubbed_tag_line
+    assert " REDACTED_TAG: [REDACTED_BODY " in scrubbed_tag_line
+
     terra_line = (
         "12-08 13:50:00.250 18421 18445 I AuthSdk: email=alice@example.com password=private123"
     )
     scrubbed_terra, n_terra = _scrub_secret_tokens(terra_line, [])
     assert n_terra >= 1
+    assert "AuthSdk" not in scrubbed_terra
     assert "alice@example.com" not in scrubbed_terra
     assert "private123" not in scrubbed_terra
     assert "email=" not in scrubbed_terra
@@ -1164,8 +1387,10 @@ def test_sdk_logs_privacy_contract_strips_arbitrary_bodies_personal_data_and_non
     # free-text personal names/addresses/phones, non-bearer credentials, or PII-tainted tags!
     sensitive_logs = (
         "--------- beginning of main\n"
+        "12-08 13:50:00.240 18421 18445 I AliceSmith: personal name in logcat tag\n"
+        "12-08 13:50:00.245 18421 18445 I UnrecognizedSecretKey99: opaque secret in logcat tag\n"
         "12-08 13:50:00.250 18421 18445 I AuthSdk: email=alice@example.com password=private123\n"
-        "12-08 13:50:00.260 18421 18445 I BillingSdk: api_key=sk_live_9876543210abcdef Authorization: Basic dXNlcjpwYXNzMTIz cookie=SID=session998877\n"
+        "12-08 13:50:00.260 18421 18445 I BillingClient: api_key=sk_live_9876543210abcdef Authorization: Basic dXNlcjpwYXNzMTIz cookie=SID=session998877\n"
         '12-08 13:50:00.270 18421 18445 D ProfileCache: {"full_name":"Alice Nguyen","phone":"+84-912-345-678","otp":"482910"}\n'
         "12-08 13:50:00.280 18421 18445 I ChatView: Welcome back Alice Smith at 742 Evergreen Terrace with balance $4,219.55\n"
         "12-08 13:50:00.290 18421 18445 W alice@example.com: tag itself carried an email\n"
@@ -1197,6 +1422,11 @@ def test_sdk_logs_privacy_contract_strips_arbitrary_bodies_personal_data_and_non
             continue
         text = file_path.read_text(encoding="utf-8")
         for forbidden_token in (
+            "AliceSmith",
+            "UnrecognizedSecretKey99",
+            "AuthSdk",
+            "ProfileCache",
+            "ChatView",
             "alice",
             "Alice",
             "example.com",
@@ -1215,12 +1445,27 @@ def test_sdk_logs_privacy_contract_strips_arbitrary_bodies_personal_data_and_non
         ):
             assert forbidden_token not in text, f"Leaked {forbidden_token!r} in {file_path.name}"
 
+    assert set(verified_priv["summary"]["observed_tags"]) == {"BillingClient", "REDACTED_TAG"}
+
     exported_lines = (
         (tmp_path / "logs-priv" / "sdk_logs.txt").read_text(encoding="utf-8").splitlines()
     )
-    assert len(exported_lines) == 6
+    assert len(exported_lines) == 8
     for line in exported_lines:
         assert ": [REDACTED_BODY event=" in line and line.endswith("]")
+
+    # Unapproved --tag in required_tags is rejected before device use so unapproved tag names
+    # cannot enter assertions or sdk_logs.json receipts!
+    with pytest.raises(SetupEvidenceConfigError, match="approved|AliceSmith"):
+        export_uid_scoped_sdk_logs(
+            serial=SERIAL,
+            package=FIXTURE_PACKAGE,
+            required_tags=("AliceSmith",),
+            output_dir=tmp_path / "logs-bad-req-tag",
+            run_id="r-bad-req-tag",
+            transport=_FakeTransport([]),
+            lock=_fake_lock(),
+        )
 
     # 3. verify_sdk_logs_report fails closed if sdk_logs.txt is forged with an arbitrary raw body
     tampered_txt = (
@@ -1240,6 +1485,28 @@ def test_sdk_logs_privacy_contract_strips_arbitrary_bodies_personal_data_and_non
     ).hexdigest()
     Path(out_priv["report_path"]).write_text(json.dumps(tampered_report), encoding="utf-8")
     with pytest.raises(ValueError, match="privacy contract|unredacted"):
+        verify_sdk_logs_report(
+            out_priv["report_path"], serial=SERIAL, package=FIXTURE_PACKAGE, run_id="r-priv"
+        )
+
+    # 4. verify_sdk_logs_report also fails closed if sdk_logs.txt or observed_tags contains an unapproved tag like AliceSmith
+    tampered_tag_txt = (
+        "12-08 13:50:00.250 18421 18445 I AliceSmith: "
+        "[REDACTED_BODY event=unclassified detected=none]\n"
+    )
+    (tmp_path / "logs-priv" / "sdk_logs.txt").write_text(tampered_tag_txt, encoding="utf-8")
+    tampered_report["export"]["log_sha256"] = hashlib.sha256(
+        tampered_tag_txt.encode("utf-8")
+    ).hexdigest()
+    tampered_report["export"]["byte_count"] = len(tampered_tag_txt.encode("utf-8"))
+    tampered_report.pop("report_sha256", None)
+    tampered_report["report_sha256"] = hashlib.sha256(
+        json.dumps(
+            tampered_report, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")
+    ).hexdigest()
+    Path(out_priv["report_path"]).write_text(json.dumps(tampered_report), encoding="utf-8")
+    with pytest.raises(ValueError, match="privacy contract|unapproved"):
         verify_sdk_logs_report(
             out_priv["report_path"], serial=SERIAL, package=FIXTURE_PACKAGE, run_id="r-priv"
         )

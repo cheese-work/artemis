@@ -315,6 +315,81 @@ class OwnedRecoveryTests(unittest.TestCase):
         ):
             self.assertTrue(adapter.undo(group, change, timeout=2))
 
+    def test_app_preserve_quiesces_and_compares_version_without_uninstall_or_clear(self):
+        adapter = self.adapter()
+        group = self.group()
+        step1 = {
+            "kind": "app_preserve",
+            "device_id": "a",
+            "package": "org.example.fixture",
+            "was_installed": True,
+            "before_version_code": 10,
+            "target_version_code": 11,
+            "target_sha256": "b" * 64,
+            "allowed_remove": False,
+        }
+        step2 = {
+            "kind": "app_preserve",
+            "device_id": "a",
+            "package": "org.example.fixture",
+            "was_installed": True,
+            "before_version_code": 11,
+            "target_version_code": 12,
+            "target_sha256": "c" * 64,
+            "allowed_remove": False,
+        }
+        self.record(group, step1)
+        self.record(group, step2)
+        adb_calls = []
+
+        def fake_adb(_group, _device_id, args, _left):
+            adb_calls.append(list(args))
+            if args[:4] == ["shell", "pm", "list", "packages"]:
+                return "package:org.example.fixture\n"
+            if args[:3] == ["shell", "am", "force-stop"]:
+                return ""
+            if args[:3] == ["shell", "dumpsys", "package"]:
+                return (
+                    "Packages:\n"
+                    "  Package [org.example.fixture] (deadbeef):\n"
+                    "    versionCode=12 minSdk=24 targetSdk=35\n"
+                    "Hidden system packages:\n"
+                    "  Package [org.example.fixture] (factory):\n"
+                    "    versionCode=1 minSdk=24 targetSdk=35\n"
+                )
+            raise AssertionError(f"Unexpected adb command: {args}")
+
+        with patch.object(adapter, "_adb", side_effect=fake_adb):
+            self.assertTrue(adapter.undo(group, step2, timeout=2))
+            self.assertTrue(adapter.undo(group, step1, timeout=2))
+        self.assertFalse(any("uninstall" in c or "clear" in c for c in adb_calls))
+        self.assertIn(["shell", "am", "force-stop", "org.example.fixture"], adb_calls)
+
+        # Missing pre-existing package or unexpected versionCode fails closed (quarantines)
+        with patch.object(adapter, "_adb", return_value=""):
+            self.assertFalse(adapter.undo(group, step2, timeout=2))
+        with patch.object(
+            adapter,
+            "_adb",
+            side_effect=[
+                "package:org.example.fixture\n",
+                "",
+                "Packages:\n  Package [org.example.fixture] (x):\n    versionCode=999 minSdk=24\n",
+            ],
+        ):
+            self.assertFalse(adapter.undo(group, step2, timeout=2))
+        # Superseded versionCode=10 after step2 observed before_version_code=11 also fails closed
+        with patch.object(
+            adapter,
+            "_adb",
+            side_effect=[
+                "package:org.example.fixture\n",
+                "",
+                "Packages:\n  Package [org.example.fixture] (x):\n    versionCode=10 minSdk=24\n",
+            ],
+        ):
+            self.assertFalse(adapter.undo(group, step2, timeout=2))
+
     def test_missing_root_cannot_prove_no_orphaned_work(self):
         adapter = self.adapter()
         with patch.object(adapter, "_identity", return_value=None):

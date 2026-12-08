@@ -146,6 +146,65 @@ _EXPORTED_REDACTED_LINE_RE = re.compile(
     r"detected=([a-z_,]+)\]$"
 )
 
+APPROVED_SDK_LOG_TAGS: frozenset[str] = frozenset(
+    {
+        "ActivityManager",
+        "ActivityTaskManager",
+        "Adjust",
+        "Ads",
+        "AndroidRuntime",
+        "AppCompatDelegate",
+        "AppLovinSdk",
+        "AppsFlyer",
+        "BillingClient",
+        "BillingHelper",
+        "Choreographer",
+        "CrashlyticsCore",
+        "FA",
+        "FA-SVC",
+        "FacebookSdk",
+        "FirebaseAbt",
+        "FirebaseAnalytics",
+        "FirebaseApp",
+        "FirebaseAuth",
+        "FirebaseCrashlytics",
+        "FirebaseInitProvider",
+        "FirebaseInstallations",
+        "FirebaseMessaging",
+        "FirebasePerf",
+        "FirebaseRemoteConfig",
+        "FirebaseSessions",
+        "FlutterActivityAndFragmentDelegate",
+        "FlutterEngine",
+        "FlutterEngineCxx",
+        "FlutterJNI",
+        "FlutterLoader",
+        "FlutterRenderer",
+        "FlutterView",
+        "GmsClient",
+        "GoogleApiActivity",
+        "GoogleApiAvailability",
+        "GoogleApiManager",
+        "GooglePlayServicesUtil",
+        "IronSource",
+        "MaxSdk",
+        "MobileAds",
+        "OkHttp",
+        "OpenGLRenderer",
+        "PackageManager",
+        "PlayCore",
+        "ProfileInstaller",
+        "RevenueCat",
+        "Sentry",
+        "System.err",
+        "UnityAds",
+        "UserMessagingPlatform",
+        "Vungle",
+        "WebViewFactory",
+        "WorkManager",
+    }
+)
+
 _THERMAL_STATUS_NAMES = {
     0: "NONE",
     1: "LIGHT",
@@ -1075,20 +1134,28 @@ def install_apk_leased(
             parsed_pre = _parse_dumpsys_package(_decode_stream(dumpsys_pre.stdout), clean_package)
             pre_pkg_info["version_code"] = parsed_pre["version_code"]
             pre_pkg_info["version_name"] = parsed_pre["version_name"]
+            if parsed_pre["version_code"] is None:
+                raise SetupEvidenceAuthorizationError(
+                    f"Could not determine installed integer versionCode for '{clean_package}' "
+                    "required by DLP-1 app_preserve pre-mutation journal."
+                )
             if (
-                parsed_pre["version_code"] is not None
-                and host_apk["version_code"] is not None
+                host_apk["version_code"] is not None
                 and host_apk["version_code"] < parsed_pre["version_code"]
             ):
                 raise SetupEvidenceAuthorizationError(
                     f"Version downgrade refused: installed versionCode={parsed_pre['version_code']} "
                     f"> candidate versionCode={host_apk['version_code']}."
                 )
+        if type(host_apk["version_code"]) is not int or host_apk["version_code"] < 0:
+            raise SetupEvidenceAuthorizationError(
+                "Candidate APK lacks a valid non-negative integer versionCode for DLP-1 app_preserve journal."
+            )
 
-        # 2. Mandatory non-destructive DLP-1 pre-mutation change journal under the same issue/run/lease BEFORE install -r.
+        # 2. Mandatory non-destructive DLP-1 pre-mutation change journal (kind='app_preserve',
+        # allowed_remove=False) under the same issue/run/lease BEFORE install -r.
         # Destructive automatic recovery (allowed_remove=True / adb uninstall) is unconditionally forbidden;
-        # if the broker refuses allowed_remove=False (e.g. pinned DLP-1 3db7d90b78ddca84de5b2f043f96d278e1289ef4
-        # recovery.py:64 cleanup_forbidden), fail closed before any device mutation.
+        # if an un-repinned broker refuses app_preserve, fail closed before any device mutation.
         if not active_lock.validate_handoff():
             raise SetupEvidenceAuthorizationError(
                 "Broker execution lease handoff is no longer admitted."
@@ -1097,10 +1164,13 @@ def install_apk_leased(
         effective_principal = (principal or handoff_meta["agent_id"]).strip()
         active_rpc = rpc_fn if rpc_fn is not None else rpc
         change_payload = {
-            "kind": "app",
+            "kind": "app_preserve",
             "device_id": handoff_meta["device_id"],
             "package": clean_package,
-            "installed_by_run": not was_installed,
+            "was_installed": was_installed,
+            "before_version_code": pre_pkg_info["version_code"] if was_installed else None,
+            "target_version_code": host_apk["version_code"],
+            "target_sha256": host_apk["sha256"],
             "allowed_remove": False,
         }
         try:
@@ -1342,6 +1412,7 @@ def install_apk_leased(
                 "path": journal_path.name,
                 "journal_sha256": journal["journal_sha256"],
                 "broker_cleanup_mode": "preserve-data",
+                "broker_change_kind": "app_preserve",
                 "broker_rpc_sent": True,
                 "broker_recorded": True,
                 "allowed_remove": False,
@@ -1434,12 +1505,13 @@ def verify_apk_install_report(
     pmj = report.get("pre_mutation_journal")
     if (
         not isinstance(pmj, dict)
+        or pmj.get("broker_change_kind") != "app_preserve"
         or pmj.get("broker_rpc_sent") is not True
         or pmj.get("broker_recorded") is not True
         or pmj.get("allowed_remove") is not False
     ):
         raise ValueError(
-            "APK install report lacks confirmed non-destructive DLP-1 broker record-change evidence."
+            "APK install report lacks confirmed non-destructive DLP-1 app_preserve record-change evidence."
         )
     post = report.get("post_install_identity")
     if not isinstance(post, dict) or post.get("verified") is not True:
@@ -2537,14 +2609,12 @@ def _detect_sensitive_categories(text: str, env_secrets: Sequence[str]) -> list[
     return sorted(found)
 
 
-def _sanitize_log_tag(tag_name: str, env_secrets: Sequence[str]) -> tuple[str, bool]:
-    if (
-        not _SAFE_EXPORT_TAG_RE.fullmatch(tag_name)
-        or _HEX_SECRET_TAG_RE.fullmatch(tag_name) is not None
-        or bool(_detect_sensitive_categories(tag_name, env_secrets))
-    ):
-        return "REDACTED_TAG", True
-    return tag_name, False
+def _sanitize_log_tag(tag_name: str, env_secrets: Sequence[str] = ()) -> tuple[str, bool]:
+    """Retain only fixed approved SDK/framework tag literals; redact every unapproved tag."""
+    _ = env_secrets
+    if tag_name in APPROVED_SDK_LOG_TAGS:
+        return tag_name, False
+    return "REDACTED_TAG", True
 
 
 def _scrub_secret_tokens(line: str, env_secrets: Sequence[str] = ()) -> tuple[str, int]:
@@ -2646,8 +2716,10 @@ def export_uid_scoped_sdk_logs(
         )
     clean_tags: list[str] = []
     for tag in required_tags:
-        if not isinstance(tag, str) or not _TAG_NAME_RE.fullmatch(tag.strip()):
-            raise SetupEvidenceConfigError(f"Invalid required logcat tag name: {tag!r}")
+        if not isinstance(tag, str) or tag.strip() not in APPROVED_SDK_LOG_TAGS:
+            raise SetupEvidenceConfigError(
+                f"Unapproved required logcat tag {tag!r}; tag must belong to APPROVED_SDK_LOG_TAGS."
+            )
         clean_tags.append(tag.strip())
 
     handoff_meta = validate_run_lease_handoff(
@@ -2894,6 +2966,7 @@ def export_uid_scoped_sdk_logs(
                 "mode": "metadata_and_allowlisted_event_class_only",
                 "retains_raw_message_bodies": False,
                 "tag_allowlist_enforced": True,
+                "tag_allowlist_mode": "fixed_approved_sdk_tags",
             },
             "sdk_network_parity_limit": SDK_NETWORK_PARITY_LIMIT,
             "summary": {
@@ -2994,14 +3067,27 @@ def verify_sdk_logs_report(
     ):
         raise ValueError("Exported SDK log file contains zero retained entries.")
     privacy = report.get("privacy_contract")
-    if not isinstance(privacy, dict) or privacy.get("retains_raw_message_bodies") is not False:
-        raise ValueError("SDK logs report lacks privacy_contract.retains_raw_message_bodies=false.")
+    if (
+        not isinstance(privacy, dict)
+        or privacy.get("retains_raw_message_bodies") is not False
+        or privacy.get("tag_allowlist_mode") != "fixed_approved_sdk_tags"
+    ):
+        raise ValueError(
+            "SDK logs report lacks privacy_contract.retains_raw_message_bodies=false or fixed_approved_sdk_tags."
+        )
+    allowed_exported_tags = APPROVED_SDK_LOG_TAGS | {"REDACTED_TAG"}
+    observed_list = report.get("summary", {}).get("observed_tags")
+    if not isinstance(observed_list, list) or any(
+        not isinstance(t, str) or t not in allowed_exported_tags for t in observed_list
+    ):
+        raise ValueError("SDK logs report observed_tags contains an unapproved tag.")
     for exported_line in log_file.read_text(encoding="utf-8").splitlines():
         if not exported_line.strip():
             continue
-        if _EXPORTED_REDACTED_LINE_RE.fullmatch(exported_line) is None:
+        parsed_line = _EXPORTED_REDACTED_LINE_RE.fullmatch(exported_line)
+        if parsed_line is None or parsed_line.group(5) not in allowed_exported_tags:
             raise ValueError(
-                "Exported SDK log file violates privacy contract (unredacted message body or unsafe tag)."
+                "Exported SDK log file violates privacy contract (unredacted message body or unapproved tag)."
             )
     return report
 

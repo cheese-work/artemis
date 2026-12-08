@@ -327,6 +327,57 @@ class RecoveryTests(unittest.TestCase):
         )
         self.assertEqual(self.state(group), "verifying")
 
+    def test_app_preserve_intent_is_recorded_and_forbids_removal_or_downgrade(self):
+        self.configure()
+        group = self.take(device_id="a")
+        valid_preserve = {
+            "kind": "app_preserve",
+            "device_id": "a",
+            "package": "com.cheese.smartqa.fixture",
+            "was_installed": True,
+            "before_version_code": 10,
+            "target_version_code": 11,
+            "target_sha256": "a" * 64,
+            "allowed_remove": False,
+        }
+        res = self.broker.record_change(
+            lease_id=group["lease_id"],
+            principal="agent",
+            run_id="run-1",
+            change=valid_preserve,
+        )
+        self.assertEqual(res, {"recorded": True})
+
+        for bad_change in (
+            dict(valid_preserve, allowed_remove=True),
+            dict(valid_preserve, target_version_code=9),
+            dict(valid_preserve, was_installed=False, before_version_code=10),
+            dict(valid_preserve, target_sha256="not-a-sha256"),
+            {
+                "kind": "app",
+                "device_id": "a",
+                "package": "com.cheese.smartqa.fixture",
+                "installed_by_run": True,
+                "allowed_remove": True,
+            },
+            dict(valid_preserve, was_installed=False, before_version_code=None),
+            dict(valid_preserve, before_version_code=5, target_version_code=12),
+        ):
+            with self.subTest(bad_change=bad_change):
+                with self.assertRaises(fixtures.Refused):
+                    self.broker.record_change(
+                        lease_id=group["lease_id"],
+                        principal="agent",
+                        run_id="run-1",
+                        change=bad_change,
+                    )
+
+        self.release(group)
+        self.broker.maintain()
+        self.assertEqual(self.state(group), "verifying")
+        undone = [c[1] for c in self.io.calls if c[0] == "undo"]
+        self.assertEqual([c for c in undone if c["kind"] != "work"], [valid_preserve])
+
 
 if __name__ == "__main__":
     unittest.main()
