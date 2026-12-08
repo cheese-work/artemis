@@ -16,13 +16,46 @@ import subprocess
 import time
 
 from broker import process_identity
-from recovery import validate_change
+from recovery import validate_app_change_sequence, validate_change
 
 SETTINGS = {
     "brightness": ("system", "screen_brightness"),
     "screen_brightness": ("system", "screen_brightness"),
     "stay_on_while_plugged_in": ("global", "stay_on_while_plugged_in"),
 }
+
+
+def _active_package_version_code(dumpsys_text, package):
+    import re
+
+    pkg_header_re = re.compile(r"^\s*Package\s+\[([^\]]+)\]")
+    version_re = re.compile(r"\bversionCode=(\d+)\b")
+    in_active_packages = False
+    in_target = False
+    target_indent = 0
+    for raw_line in dumpsys_text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        if indent == 0 and stripped.endswith(":"):
+            in_active_packages = stripped == "Packages:"
+            in_target = False
+            continue
+        if not in_active_packages:
+            continue
+        header = pkg_header_re.match(raw_line)
+        if header:
+            in_target = header.group(1) == package
+            target_indent = indent
+            continue
+        if in_target and indent <= target_indent:
+            in_target = False
+        if in_target:
+            m_ver = version_re.search(stripped)
+            if m_ver:
+                return int(m_ver.group(1))
+    return None
 
 
 class OwnedRecovery:
@@ -315,12 +348,18 @@ class OwnedRecovery:
 
         try:
             validate_change(change)
+            recorded = self._changes(group)
             if (
                 timeout <= 0
-                or change not in self._changes(group)
+                or change not in recorded
                 or change["device_id"] not in {d["device_id"] for d in group["devices"]}
             ):
                 return False
+            if change["kind"] in {"app", "app_preserve"}:
+                prefix = []
+                for item in recorded:
+                    validate_app_change_sequence(prefix, item)
+                    prefix.append(item)
             if change["kind"] == "work":
                 return group["lease_id"] in self._fenced  # Only after confirmed fencing.
             if change["kind"] == "setting":
@@ -364,6 +403,43 @@ class OwnedRecovery:
                 if adb(["uninstall", package]) != "Success":
                     return False
                 return marker not in packages()
+            if change["kind"] == "app_preserve":
+                import re
+
+                package = change["package"]
+                if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+", package):
+                    return False
+                chain = [
+                    item
+                    for item in recorded
+                    if item["kind"] == "app_preserve"
+                    and item["device_id"] == change["device_id"]
+                    and item["package"] == package
+                ]
+                if not chain:
+                    return False
+                lines = adb(["shell", "pm", "list", "packages", package]).splitlines()
+                if any(
+                    not re.fullmatch(
+                        r"package:[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+", line
+                    )
+                    for line in lines
+                ):
+                    return False
+                present = ("package:" + package) in lines
+                latest = chain[-1]
+                if not present:
+                    return latest["was_installed"] is False
+                adb(["shell", "am", "force-stop", package])
+                observed_version = _active_package_version_code(
+                    adb(["shell", "dumpsys", "package", package]), package
+                )
+                if observed_version is None:
+                    return False
+                allowed_versions = {latest["target_version_code"]}
+                if latest["was_installed"] and latest["before_version_code"] is not None:
+                    allowed_versions.add(latest["before_version_code"])
+                return observed_version in allowed_versions
             # A legacy HOME intent lacks comparable state. Never claim a successful no-op.
             return False
         except Exception:

@@ -712,7 +712,7 @@ class Broker:
 
     def record_change(self, *, lease_id, principal, run_id, change):
         """Owner records the undo intent BEFORE mutation; no arbitrary command strings."""
-        from recovery import validate_change
+        from recovery import validate_app_change_sequence, validate_change
 
         validate_change(change)
         with self.transaction() as (conn, now):
@@ -724,6 +724,15 @@ class Broker:
                 raise Refused("access_phase_denied")
             if change["device_id"] not in {d["device_id"] for d in group["devices"]}:
                 raise Refused("device_not_yours")
+            if change["kind"] in {"app", "app_preserve"}:
+                existing = [
+                    json.loads(r[0])
+                    for r in conn.execute(
+                        "SELECT change FROM broker_changes WHERE lease_id=? ORDER BY seq",
+                        (lease_id,),
+                    ).fetchall()
+                ]
+                validate_app_change_sequence(existing, change)
             conn.execute(
                 "INSERT INTO broker_changes(lease_id,change) VALUES (?,?)",
                 (lease_id, json.dumps(change)),

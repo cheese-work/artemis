@@ -233,6 +233,11 @@ def _staging_root() -> Path:
     return get_app_dir() / "recording-uploads"
 
 
+def _artifact_root() -> Path:
+    """Private immutable source artifacts: a sibling of ``recording-uploads`` under the app dir."""
+    return get_app_dir() / "recording-artifacts"
+
+
 _upload_store_guard = threading.Lock()
 _upload_store_instance: ru.RecordingUploadStore | None = None
 
@@ -243,7 +248,7 @@ def _upload_store() -> ru.RecordingUploadStore:
     global _upload_store_instance
     with _upload_store_guard:
         if _upload_store_instance is None:
-            _upload_store_instance = ru.RecordingUploadStore(_staging_root())
+            _upload_store_instance = ru.RecordingUploadStore(_staging_root(), _artifact_root())
         return _upload_store_instance
 
 
@@ -270,6 +275,7 @@ _UPLOAD_ERRORS: dict[type[Exception], tuple[int, str]] = {
     ru.DeclaredLengthExceeded: (409, "length_exceeded"),
     ru.ChunkTooLarge: (413, "chunk_too_large"),
     ru.ChecksumMismatch: (422, "checksum_mismatch"),
+    ru.FileChecksumMismatch: (422, "file_checksum_mismatch"),
     ru.TooManyUploads: (429, "too_many_uploads"),
     ru.InsufficientStorage: (507, "insufficient_storage"),
 }
@@ -329,31 +335,48 @@ async def create_upload(
         body = json.loads(await _read_capped(request, _MAX_CREATE_BODY_BYTES))
     except (ru.ChunkTooLarge, ValueError):
         body = None
-    fields = (
-        [body.get(k) for k in ("session_id", "recording_id", "length", "sha256")]
-        if isinstance(body, dict)
-        else []
-    )
-    if len(fields) != 4 or not all(isinstance(fields[i], str) for i in (0, 1, 3)):
+    if not isinstance(body, dict):
         raise _upload_failure(ru.InvalidUpload())
-    session_id, recording_id, length, digest = fields
+    session_id = body.get("session_id")
+    recording_id = body.get("recording_id")
+    length = body.get("length")
+    digest = body.get("sha256")
+    segment = body.get("segment")
+    last = body["last"] if "last" in body else False
+    if not (
+        isinstance(session_id, str)
+        and isinstance(recording_id, str)
+        and isinstance(digest, str)
+        and type(segment) is int
+        and 1 <= segment <= 999
+        and type(last) is bool
+    ):
+        raise _upload_failure(ru.InvalidUpload())
     # A host may upload only for a recording the server assigned to it for this session.
     assigned = await anyio.to_thread.run_sync(
         _recording_store().is_assigned, host["id"], recording_id, session_id
     )
     if not assigned:
         raise _upload_error(404, "recording_unknown", "recording unknown")
-    upload_id, offset = await _upload_call(
-        host["id"], "create", session_id, _store_recording_id(recording_id), length, digest
+    upload_id, offset, complete = await _upload_call(
+        host["id"],
+        "create",
+        session_id,
+        _store_recording_id(recording_id),
+        length,
+        digest,
+        segment,
+        last,
     )
-    return {"upload_id": upload_id, "offset": offset}
+    return {"upload_id": upload_id, "offset": offset, "complete": complete}
 
 
 @router.get("/uploads/{upload_id}")
 async def upload_offset(
     upload_id: str, host: dict = Depends(require_agent_token("uploads"))
 ) -> dict:
-    return {"offset": await _upload_call(host["id"], "offset", upload_id)}
+    offset, complete = await _upload_call(host["id"], "offset", upload_id)
+    return {"offset": offset, "complete": complete}
 
 
 @router.patch("/uploads/{upload_id}")
@@ -368,10 +391,10 @@ async def append_upload(
         chunk = await _read_capped(request, ru.MAX_CHUNK_BYTES)
     except ru.ChunkTooLarge as error:
         raise _upload_failure(error) from error
-    new_offset = await _upload_call(
+    new_offset, complete = await _upload_call(
         host["id"], "append", upload_id, int(offset), chunk, checksum[1]
     )
-    return {"offset": new_offset}
+    return {"offset": new_offset, "complete": complete}
 
 
 @router.delete("/uploads/{upload_id}", status_code=204)
