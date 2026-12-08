@@ -1508,15 +1508,22 @@ def test_browser_phone_identity_uses_local_pool_without_changing_shared_endpoint
 
 SESSION = "a5395d15-9fbe-4b3f-bc7a-d15202c02885"
 CHUNK_LIMIT = 8 * 1024 * 1024
+_OMIT = object()
 
 
 @pytest.fixture(autouse=True)
 def upload_staging(tmp_path, monkeypatch):
-    """One private staging root per test, outside everything the server scans."""
+    """Private staging and artifact roots per test, outside everything the server scans."""
     monkeypatch.setattr(agent_router, "_staging_root", lambda: tmp_path / "recording-uploads")
+    monkeypatch.setattr(agent_router, "_artifact_root", lambda: tmp_path / "recording-artifacts")
     agent_router._reset_upload_store()
     yield tmp_path / "recording-uploads"
     agent_router._reset_upload_store()
+
+
+@pytest.fixture
+def upload_artifacts(tmp_path):
+    return tmp_path / "recording-artifacts"
 
 
 def _agent_headers(admin, key=None):
@@ -1531,9 +1538,11 @@ def _create_upload(admin, headers, recording_id, body: bytes, session_id=SESSION
     payload = {
         "session_id": session_id,
         "recording_id": recording_id,
+        "segment": 1,
         "length": len(body),
         "sha256": sha256(body).hexdigest(),
     } | override
+    payload = {key: value for key, value in payload.items() if value is not _OMIT}
     return admin.post("/api/agent/uploads", headers=headers, json=payload)
 
 
@@ -1549,10 +1558,10 @@ def _patch(admin, headers, upload_id, offset, chunk: bytes, digest=None):
     )
 
 
-def _assigned_upload(admin, recording_store, body: bytes):
+def _assigned_upload(admin, recording_store, body: bytes, **override):
     host_id, headers = _agent_headers(admin)
     recording_id = recording_store.assign(host_id, SESSION, 1).recording_id
-    created = _create_upload(admin, headers, recording_id, body)
+    created = _create_upload(admin, headers, recording_id, body, **override)
     assert created.status_code == 200, created.text
     return host_id, headers, recording_id, created.json()["upload_id"]
 
@@ -1561,10 +1570,284 @@ def test_upload_create_patch_and_resume_offsets(admin, recording_store):
     first, second = b"a" * 5, b"b" * 7
     _, headers, _, upload_id = _assigned_upload(admin, recording_store, first + second)
     url = f"/api/agent/uploads/{upload_id}"
-    assert admin.get(url, headers=headers).json() == {"offset": 0}
-    assert _patch(admin, headers, upload_id, 0, first).json() == {"offset": 5}
-    assert _patch(admin, headers, upload_id, 5, second).json() == {"offset": 12}
-    assert admin.get(url, headers=headers).json() == {"offset": 12}
+    assert admin.get(url, headers=headers).json() == {"offset": 0, "complete": False}
+    assert _patch(admin, headers, upload_id, 0, first).json() == {"offset": 5, "complete": False}
+    assert admin.get(url, headers=headers).json() == {"offset": 5, "complete": False}
+    assert _patch(admin, headers, upload_id, 5, second).json() == {"offset": 12, "complete": True}
+    assert admin.get(url, headers=headers).json() == {"offset": 12, "complete": True}
+
+
+def test_upload_two_segments_of_one_recording_and_segment_conflict(
+    admin, recording_store, upload_artifacts
+):
+    host_id, headers = _agent_headers(admin)
+    recording_id = recording_store.assign(host_id, SESSION, 1).recording_id
+    seg1, seg2 = b"first-segment", b"second-segment"
+
+    first = _create_upload(admin, headers, recording_id, seg1, segment=1)
+    second = _create_upload(admin, headers, recording_id, seg2, segment=2, last=True)
+    assert first.status_code == 200 and second.status_code == 200
+    first_id = first.json()["upload_id"]
+    second_id = second.json()["upload_id"]
+    assert first_id != second_id
+    assert first.json() == {"upload_id": first_id, "offset": 0, "complete": False}
+    assert second.json() == {"upload_id": second_id, "offset": 0, "complete": False}
+
+    repeat = _create_upload(admin, headers, recording_id, seg1, segment=1)
+    assert repeat.status_code == 200
+    assert repeat.json() == {"upload_id": first_id, "offset": 0, "complete": False}
+
+    conflict = _create_upload(admin, headers, recording_id, seg1, segment=1, sha256="f" * 64)
+    assert conflict.status_code == 409 and conflict.json()["code"] == "upload_conflict"
+
+    for bad_override in (
+        {"segment": _OMIT},
+        {"segment": 0},
+        {"segment": 1000},
+        {"segment": True},
+        {"segment": "1"},
+        {"last": 1},
+        {"last": "true"},
+        {"last": None},
+    ):
+        invalid = _create_upload(admin, headers, recording_id, seg1, **bad_override)
+        assert invalid.status_code == 400, (bad_override, invalid.text)
+        assert invalid.json()["code"] == "upload_invalid"
+
+    assert _patch(admin, headers, first_id, 0, seg1).json() == {
+        "offset": len(seg1),
+        "complete": True,
+    }
+    assert _patch(admin, headers, second_id, 0, seg2).json() == {
+        "offset": len(seg2),
+        "complete": True,
+    }
+    assert (upload_artifacts / recording_id / "0001.mkv").read_bytes() == seg1
+    assert (upload_artifacts / recording_id / "0002.mkv").read_bytes() == seg2
+    assert json.loads((upload_artifacts / recording_id / "0001.json").read_text())["last"] is False
+    assert json.loads((upload_artifacts / recording_id / "0002.json").read_text())["last"] is True
+
+
+def test_upload_final_chunk_publishes_readonly_artifact_and_record(
+    admin, recording_store, upload_staging, upload_artifacts
+):
+    first, second = b"mkv-head-", b"mkv-tail"
+    payload = first + second
+    host_id, headers, recording_id, upload_id = _assigned_upload(
+        admin, recording_store, payload, segment=12, last=True
+    )
+    assert _patch(admin, headers, upload_id, 0, first).json() == {
+        "offset": len(first),
+        "complete": False,
+    }
+    final = _patch(admin, headers, upload_id, len(first), second)
+    assert final.status_code == 200
+    assert final.json() == {"offset": len(payload), "complete": True}
+
+    artifact = upload_artifacts / recording_id / "0012.mkv"
+    record = upload_artifacts / recording_id / "0012.json"
+    assert artifact.read_bytes() == payload
+    assert (artifact.stat().st_mode & 0o777) == 0o400
+    record_data = json.loads(record.read_text())
+    assert record_data == {
+        "host_id": host_id,
+        "session_id": SESSION,
+        "recording_id": recording_id,
+        "segment": 12,
+        "last": True,
+        "length": len(payload),
+        "sha256": sha256(payload).hexdigest(),
+        "published_at": record_data["published_at"],
+    }
+    assert isinstance(record_data["published_at"], float)
+    assert not (upload_staging / f"{upload_id}.part").exists()
+    assert admin.get(f"/api/agent/uploads/{upload_id}", headers=headers).json() == {
+        "offset": len(payload),
+        "complete": True,
+    }
+
+
+def test_upload_whole_file_checksum_mismatch_returns_422_and_resets(
+    admin, recording_store, upload_staging, upload_artifacts
+):
+    first, second = b"part1", b"part2"
+    payload = first + second
+    _, headers, recording_id, upload_id = _assigned_upload(
+        admin, recording_store, payload, sha256=sha256(b"other-bytes").hexdigest(), segment=2
+    )
+    assert _patch(admin, headers, upload_id, 0, first).status_code == 200
+    mismatch = _patch(admin, headers, upload_id, len(first), second)
+    assert mismatch.status_code == 422
+    assert mismatch.json()["code"] == "file_checksum_mismatch"
+    assert not list(upload_artifacts.iterdir())
+    assert not list(upload_staging.iterdir())
+    assert admin.get(f"/api/agent/uploads/{upload_id}", headers=headers).status_code == 404
+
+    recreated = _create_upload(admin, headers, recording_id, payload, segment=2)
+    assert recreated.status_code == 200
+    assert recreated.json()["upload_id"] != upload_id
+    assert recreated.json()["offset"] == 0
+    assert recreated.json()["complete"] is False
+
+
+def test_upload_lost_ack_idempotent_final_patch_and_create_after_sweep(
+    admin, clock, recording_store, upload_staging, upload_artifacts, monkeypatch
+):
+    import os as _os
+
+    monkeypatch.setattr(
+        agent_router,
+        "_upload_store",
+        lambda: (
+            agent_router._upload_store_instance
+            or setattr(
+                agent_router,
+                "_upload_store_instance",
+                agent_router.ru.RecordingUploadStore(
+                    agent_router._staging_root(),
+                    agent_router._artifact_root(),
+                    clock=host_registry.clock,
+                ),
+            )
+            or agent_router._upload_store_instance
+        ),
+    )
+    first, second = b"alpha-", b"omega"
+    payload = first + second
+    _, headers, recording_id, upload_id = _assigned_upload(
+        admin, recording_store, payload, segment=3, last=True
+    )
+    assert _patch(admin, headers, upload_id, 0, first).status_code == 200
+    done = _patch(admin, headers, upload_id, len(first), second)
+    assert done.status_code == 200
+    assert done.json() == {"offset": len(payload), "complete": True}
+
+    artifact = upload_artifacts / recording_id / "0003.mkv"
+    _os.utime(artifact, (100.0, 100.0))
+    before = artifact.stat()
+
+    clock["now"] += 30
+    retry = _patch(admin, headers, upload_id, len(first), second)
+    assert retry.status_code == 200
+    assert retry.json() == {"offset": len(payload), "complete": True}
+    after = artifact.stat()
+    assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
+
+    create_before_sweep = _create_upload(
+        admin, headers, recording_id, payload, segment=3, last=True
+    )
+    assert create_before_sweep.status_code == 200
+    assert create_before_sweep.json() == {
+        "upload_id": upload_id,
+        "offset": len(payload),
+        "complete": True,
+    }
+
+    clock["now"] += 12 * 3600
+    assert admin.post("/api/agent/renew", headers=headers).status_code == 200
+    clock["now"] += 12 * 3600
+    assert agent_router._upload_store().sweep_abandoned() == [upload_id]
+    assert not list(upload_staging.iterdir())
+    assert artifact.read_bytes() == payload
+
+    create_after_sweep = _create_upload(admin, headers, recording_id, payload, segment=3, last=True)
+    assert create_after_sweep.status_code == 200
+    assert create_after_sweep.json()["offset"] == len(payload)
+    assert create_after_sweep.json()["complete"] is True
+    conflict = _create_upload(admin, headers, recording_id, payload, segment=3, sha256="0" * 64)
+    assert conflict.status_code == 409 and conflict.json()["code"] == "upload_conflict"
+
+
+def test_upload_completed_segment_frees_host_slot_and_disk_reservation(
+    admin, recording_store, monkeypatch
+):
+    host_id, headers = _agent_headers(admin)
+    recording_id = recording_store.assign(host_id, SESSION, 1).recording_id
+    payload = b"z" * 100
+    disk = SimpleNamespace(free=240)
+    monkeypatch.setattr(run_storage, "disk_usage", lambda _path: disk)
+
+    first = _create_upload(admin, headers, recording_id, payload, segment=1)
+    second = _create_upload(admin, headers, recording_id, payload, segment=2)
+    assert first.status_code == 200 and second.status_code == 200
+    blocked = _create_upload(admin, headers, recording_id, payload, segment=3)
+    assert blocked.status_code == 429 and blocked.json()["code"] == "too_many_uploads"
+
+    assert _patch(admin, headers, first.json()["upload_id"], 0, payload).json() == {
+        "offset": 100,
+        "complete": True,
+    }
+    third = _create_upload(admin, headers, recording_id, payload, segment=3)
+    assert third.status_code == 200
+    assert third.json()["offset"] == 0 and third.json()["complete"] is False
+
+
+def test_media_service_excludes_recording_artifacts_from_serving_and_index(
+    admin, recording_store, tmp_path, monkeypatch
+):
+    from fastapi import HTTPException
+
+    from apps.admin_console.routers import media as media_router
+    from apps.admin_console.services import media_service as ms_module
+    from apps.admin_console.services.media_service import MediaService
+
+    monkeypatch.setenv("ARTEMIS_APP_DIR", str(tmp_path))
+    monkeypatch.setattr(agent_router, "_staging_root", lambda: tmp_path / "recording-uploads")
+    monkeypatch.setattr(agent_router, "_artifact_root", lambda: tmp_path / "recording-artifacts")
+    agent_router._reset_upload_store()
+
+    payload = b"mkv-bytes"
+    _, headers, recording_id, upload_id = _assigned_upload(
+        admin, recording_store, payload, segment=1, last=True
+    )
+    assert _patch(admin, headers, upload_id, 0, payload).json()["complete"] is True
+    artifact = tmp_path / "recording-artifacts" / recording_id / "0001.mkv"
+    assert artifact.is_file()
+
+    # 1. Default workspace/traces roots (outside tmp_path).
+    with pytest.raises(HTTPException) as outside_exc:
+        MediaService.get_safe_local_file(str(artifact))
+    assert outside_exc.value.status_code == 403
+
+    # 2. Even if WORKSPACE_ROOT or TRACES_PATH contains ARTEMIS_APP_DIR, private roots are refused.
+    monkeypatch.setattr(ms_module, "WORKSPACE_ROOT", tmp_path)
+    monkeypatch.setattr(ms_module, "TRACES_PATH", tmp_path / "traces")
+    monkeypatch.setattr(media_router, "WORKSPACE_ROOT", tmp_path)
+    monkeypatch.setattr(media_router, "TRACES_PATH", tmp_path / "traces")
+    with pytest.raises(HTTPException) as inside_exc:
+        MediaService.get_safe_local_file(str(artifact))
+    assert inside_exc.value.status_code == 403
+    with pytest.raises(HTTPException):
+        media_router._resolve_media_path(
+            f"recording-artifacts/{recording_id}/0001.mkv", {".mkv", ".mp4", ".webm"}
+        )
+
+    index = MediaService.build_video_index()
+    assert not any("recording-artifacts" in url or recording_id in url for url in index.values())
+    assert recording_id not in index and "0001" not in index and "0001.mkv" not in index
+
+
+@pytest.mark.parametrize("reason", ["revoked", "missing_scope"])
+def test_upload_revoked_host_or_missing_uploads_scope_on_final_patch_publishes_nothing(
+    admin, recording_store, upload_staging, upload_artifacts, reason
+):
+    first, second = b"head-", b"tail"
+    payload = first + second
+    host_id, headers, _, upload_id = _assigned_upload(
+        admin, recording_store, payload, segment=1, last=True
+    )
+    assert _patch(admin, headers, upload_id, 0, first).status_code == 200
+
+    if reason == "revoked":
+        assert admin.post(f"/api/hosts/{host_id}/revoke").status_code == 200
+    else:
+        with closing(sqlite3.connect(host_registry.db_path)) as conn, conn:
+            conn.execute("UPDATE host_tokens SET scopes = 'connect' WHERE host_id = ?", (host_id,))
+
+    final = _patch(admin, headers, upload_id, len(first), second)
+    assert final.status_code == 401
+    assert not list(upload_artifacts.iterdir())
+    assert (upload_staging / f"{upload_id}.part").read_bytes() == first
 
 
 def test_upload_create_is_bound_to_the_assigned_host_and_session(admin, recording_store):
@@ -1593,6 +1876,7 @@ def test_upload_create_accepts_a_legacy_32_hex_recording_id(admin, recording_sto
     response = _create_upload(admin, headers, legacy, b"abc")
     assert response.status_code == 200, response.text
     assert response.json()["offset"] == 0
+    assert response.json()["complete"] is False
 
 
 def test_upload_store_is_built_off_the_event_loop(admin, recording_store):
@@ -1629,13 +1913,13 @@ def test_upload_wrong_offset_reports_durable_offset_and_repeat_is_idempotent(
     admin, recording_store
 ):
     _, headers, _, upload_id = _assigned_upload(admin, recording_store, b"abcdef")
-    assert _patch(admin, headers, upload_id, 0, b"abc").json() == {"offset": 3}
+    assert _patch(admin, headers, upload_id, 0, b"abc").json() == {"offset": 3, "complete": False}
     conflict = _patch(admin, headers, upload_id, 1, b"def")
     assert conflict.status_code == 409
     assert conflict.json()["code"] == "offset_conflict"
     assert conflict.headers["Upload-Offset"] == "3"
     repeat = _patch(admin, headers, upload_id, 0, b"abc")
-    assert repeat.status_code == 200 and repeat.json() == {"offset": 3}
+    assert repeat.status_code == 200 and repeat.json() == {"offset": 3, "complete": False}
 
 
 def test_upload_rejects_bad_checksum_and_oversized_body(admin, recording_store, upload_staging):
@@ -1654,7 +1938,10 @@ def test_upload_rejects_bad_checksum_and_oversized_body(admin, recording_store, 
     big = b"z" * (CHUNK_LIMIT + 1)
     over = _patch(admin, headers, upload_id, 0, big)
     assert over.status_code == 413 and over.json()["code"] == "chunk_too_large"
-    assert admin.get(f"/api/agent/uploads/{upload_id}", headers=headers).json() == {"offset": 0}
+    assert admin.get(f"/api/agent/uploads/{upload_id}", headers=headers).json() == {
+        "offset": 0,
+        "complete": False,
+    }
     assert (upload_staging / f"{upload_id}.part").stat().st_size == 0
 
 

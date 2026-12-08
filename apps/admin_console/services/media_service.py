@@ -27,9 +27,22 @@ import urllib.parse
 from fastapi import HTTPException
 
 from artemis.config import IMAGES_DIR, TRACES_PATH, WORKSPACE_ROOT
+from artemis.config.paths import get_app_dir
 from apps.admin_console.core.ownership import OwnerScope, present_session_data, require_actor
 
 logger = logging.getLogger(__name__)
+
+
+def private_recording_roots() -> list[Path]:
+    """Private host-recording staging and immutable artifact directories."""
+    app_dir = get_app_dir()
+    roots: list[Path] = []
+    for name in ("recording-uploads", "recording-artifacts"):
+        try:
+            roots.append((app_dir / name).resolve())
+        except OSError:
+            continue
+    return roots
 
 
 class MediaService:
@@ -270,6 +283,7 @@ class MediaService:
     @classmethod
     def build_video_index(cls) -> dict[str, str]:
         idx = {}
+        excluded = private_recording_roots()
         dirs = [
             TRACES_PATH,
             WORKSPACE_ROOT / "artemis-traces",
@@ -286,6 +300,9 @@ class MediaService:
             for item in entries:
                 # One unreadable entry must not abort the rest of the directory.
                 try:
+                    resolved_item = item.resolve()
+                    if any(resolved_item.is_relative_to(root) for root in excluded):
+                        continue
                     if item.is_dir():
                         for ext in [".mp4", ".mkv", ".webm"]:
                             vfile = item / f"recording{ext}"
@@ -514,6 +531,12 @@ class MediaService:
 
         if not p.is_file():
             raise HTTPException(status_code=404, detail="File not found")
+
+        if any(p.is_relative_to(root) for root in private_recording_roots()):
+            raise HTTPException(
+                status_code=403,
+                detail="Access denied. Path is inside private recording storage.",
+            )
 
         allowed_roots = []
         for root in (WORKSPACE_ROOT, TRACES_PATH):
