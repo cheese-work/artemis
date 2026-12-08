@@ -19,6 +19,8 @@ from __future__ import annotations
 import copy
 from datetime import UTC, datetime, timedelta
 import hashlib
+import importlib.machinery
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -29,15 +31,34 @@ from typing import Any
 
 import pytest
 
-from artemis.runtime.startup_trace_validation import (
-    startup_trace_config,
-    startup_trace_parser,
-    startup_trace_tool,
-    startup_trace_validator,
-)
-
 REPO_ROOT = Path(__file__).resolve().parents[3]
 MODULE_ROOT = REPO_ROOT / "artemis" / "runtime" / "startup_trace_validation"
+
+try:
+    from artemis.runtime.startup_trace_validation import (
+        startup_trace_config,
+        startup_trace_parser,
+        startup_trace_tool,
+        startup_trace_validator,
+    )
+except ModuleNotFoundError as _imp_exc:
+    if _imp_exc.name and _imp_exc.name.startswith("artemis.runtime.startup_trace_validation"):
+        raise
+    for _pkg_name, _pkg_dir in (
+        ("artemis", REPO_ROOT / "artemis"),
+        ("artemis.runtime", REPO_ROOT / "artemis" / "runtime"),
+    ):
+        if _pkg_name not in sys.modules:
+            _spec = importlib.machinery.ModuleSpec(_pkg_name, loader=None, is_package=True)
+            _spec.submodule_search_locations = [str(_pkg_dir)]
+            _mod = importlib.util.module_from_spec(_spec)
+            sys.modules[_pkg_name] = _mod
+    from artemis.runtime.startup_trace_validation import (
+        startup_trace_config,
+        startup_trace_parser,
+        startup_trace_tool,
+        startup_trace_validator,
+    )
 
 TEST_ISSUE_ID = "01a24a83-a05b-7215-8a2a-6d3904ea8e2e"
 TEST_ISSUE_KEY = "CHE-11395"
@@ -126,6 +147,7 @@ def _make_ftrace_print_bundle_packet(events: list[tuple[int, int, str]]) -> byte
 def _find_pinned_host_trace_processor() -> Path | None:
     candidates = [
         Path(os.environ.get("ARTEMIS_TRACE_PROCESSOR_BIN", "")),
+        Path("/mnt/ssd2/multica-artifacts/che-11395-startup-trace-v2-r2/trace_processor_shell"),
         Path("/mnt/ssd2/multica-artifacts/che-11395-startup-trace-v2/trace_processor_shell"),
         Path("/mnt/ssd2/multica-artifacts/che-11395-startup-trace-v1/trace_processor_shell"),
     ]
@@ -2310,3 +2332,596 @@ def test_terra_p1_reproducer_and_sonnet_c1_c3_closed_wire_allowlist(
         "MISSING_PRODUCER_BLOCKED:authenticated_operator_window_exporter" in e
         for e in rec_op_prod["errors"]
     )
+
+
+def test_c1_validate_export_rejects_extra_events_categories_and_unknown_fields_before_trace_processor(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Sol C1 disposition on the actual `validate-export` path before trace_processor_shell runs.
+
+    Even when `--expected-config-sha256` and the export manifest's `config.sha256` match the
+    crafted `.pb` (so SHA-256 pinning alone does NOT reject it) and the real pinned Perfetto v59.1
+    `trace_processor_shell` binary is present, `validate-export` (both Python entry point and CLI)
+    must reject extra ftrace events (`print`, `ftrace/print`, `binder_transaction`,
+    `binder/binder_transaction`), extra atrace categories (`pm`, `network`, `webview`), and unknown
+    top-level or data-source protobuf fields BEFORE executing `trace_processor_shell`, while
+    accepting the deterministic pinned default config.
+    """
+    ctx = _stage_bundle(tmp_path)
+    host_tp = _find_pinned_host_trace_processor()
+    real_tp = ctx["pkg_dir"] / "trace_processor_shell"
+    if host_tp is not None:
+        shutil.copy2(host_tp, real_tp)
+        real_tp.chmod(0o555)
+    else:
+        valid_csv = (
+            ",".join(startup_trace_parser.EXPECTED_HEADER_1)
+            + "\n"
+            + f'"VALID_FLUTTER_COLD",1,1,"cold",6100,"{TEST_PKG}","android_startups.ts",100000000,"FLUTTER_RASTER_FIRST_FRAME","GPURasterizer::Draw",1846000000,1746.000,1850000000,1850000000,950000000,950.000,54.410\n\n'
+            + ",".join(startup_trace_parser.EXPECTED_HEADER_2)
+            + "\n"
+            + '1,12,6100,"main","OkHttp.executeCall",2,11,615000000,1495000000,880000000,0,880000000,880.000,880.000,50.401\n'
+        )
+        csv_fixture = tmp_path / "stub_valid.csv"
+        csv_fixture.write_text(valid_csv, encoding="utf-8")
+        real_tp.write_text(f"#!/bin/sh\ncat {csv_fixture}\nexit 0\n", encoding="utf-8")
+        real_tp.chmod(0o555)
+        tp_bytes = real_tp.read_bytes()
+        tp_sha = _sha256_bytes(tp_bytes)
+        prov_path = ctx["pkg_dir"] / "TRACE_PROCESSOR_PROVENANCE.json"
+        prov_obj = json.loads(prov_path.read_text(encoding="utf-8"))
+        prov_obj["binary"]["sha256"] = tp_sha
+        prov_obj["binary"]["size_bytes"] = len(tp_bytes)
+        prov_path.write_text(json.dumps(prov_obj, indent=2) + "\n", encoding="utf-8")
+        monkeypatch.setattr(startup_trace_validator, "PINNED_TRACE_PROCESSOR_SHA256", tp_sha)
+        monkeypatch.setattr(
+            startup_trace_validator, "PINNED_TRACE_PROCESSOR_SIZE_BYTES", len(tp_bytes)
+        )
+        monkeypatch.setattr(
+            startup_trace_validator,
+            "PINNED_PROVENANCE_JSON_SHA256",
+            _sha256_bytes(prov_path.read_bytes()),
+        )
+    assert real_tp.is_file()
+
+    tp_invocations: list[list[str]] = []
+    real_subprocess_run = subprocess.run
+
+    def _spy_subprocess_run(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+        cmd = args[0] if args else kwargs.get("args", [])
+        if isinstance(cmd, (list, tuple)) and cmd and "trace_processor_shell" in str(cmd[0]):
+            tp_invocations.append([str(part) for part in cmd])
+        return real_subprocess_run(*args, **kwargs)
+
+    monkeypatch.setattr(startup_trace_validator.subprocess, "run", _spy_subprocess_run)
+
+    # 1) Deterministic pinned default config remains accepted on the actual validate-export path
+    rc_default_fix, rep_default_fix = startup_trace_validator.validate_trace_export_bundle(
+        package_root=ctx["pkg_dir"],
+        mode="fixture-self-test",
+        issue_id=TEST_ISSUE_ID,
+        issue_key=TEST_ISSUE_KEY,
+        serial=TEST_SERIAL,
+        package=TEST_PKG,
+        component=TEST_COMPONENT,
+        executor_agent_id=TEST_EXEC_AGENT_ID,
+        executor_run_id=TEST_RUN_ID,
+        window_id=TEST_WINDOW_ID,
+        expected_apk_sha256=TEST_APK_SHA256,
+        expected_signer_sha256=TEST_SIGNER_SHA256,
+        expected_runner_sha=TEST_RUNNER_SHA,
+        expected_config_sha256=ctx["cfg_sha"],
+        trace_path=ctx["trace_path"],
+        config_pb_path=ctx["cfg_path"],
+        export_receipt_path=ctx["manifest_path"],
+        lease_json_path=ctx["lease_path"],
+        active_runs_json_path=ctx["runs_path"],
+        authority_json_path=ctx["auth_path"],
+        device_state_json_path=ctx["dev_path"],
+        trace_processor_bin=real_tp,
+        observed_now_epoch=ctx["now_epoch"],
+    )
+    assert rc_default_fix == 0, rep_default_fix["errors"]
+    assert rep_default_fix["verdict"] == "VALID"
+    assert rep_default_fix["pins_verified_clean"] is True
+    assert rep_default_fix["trace_processor_executed"] is True
+    assert len(tp_invocations) == 1
+
+    # Also verify pinned default config passes pin/wire check on `--mode production` validate-export
+    tp_invocations.clear()
+    rc_default_prod, rep_default_prod = startup_trace_validator.validate_trace_export_bundle(
+        package_root=ctx["pkg_dir"],
+        mode="production",
+        issue_id=TEST_ISSUE_ID,
+        issue_key=TEST_ISSUE_KEY,
+        serial=TEST_SERIAL,
+        package=TEST_PKG,
+        component=TEST_COMPONENT,
+        executor_agent_id=TEST_EXEC_AGENT_ID,
+        executor_run_id=TEST_RUN_ID,
+        window_id=TEST_WINDOW_ID,
+        expected_apk_sha256=TEST_APK_SHA256,
+        expected_signer_sha256=TEST_SIGNER_SHA256,
+        expected_runner_sha=TEST_RUNNER_SHA,
+        expected_config_sha256=ctx["cfg_sha"],
+        trace_path=ctx["trace_path"],
+        config_pb_path=ctx["cfg_path"],
+        export_receipt_path=ctx["manifest_path"],
+        lease_json_path=ctx["lease_path"],
+        active_runs_json_path=ctx["runs_path"],
+        device_state_json_path=ctx["dev_path"],
+        trace_processor_bin=real_tp,
+        observed_now_epoch=ctx["now_epoch"],
+    )
+    assert rc_default_prod == 2  # Still BLOCKED on live authority producers in production
+    assert rep_default_prod["pins_verified_clean"] is True
+    assert not any(
+        "UNTRUSTED_OR_SWAPPED_CONFIG_PB_PIN" in err for err in rep_default_prod["errors"]
+    )
+
+    # Construct the 6 closed-allowlist violation payloads
+    pb_default, _, _ = startup_trace_config.build_trace_config_bytes_and_text(package=TEST_PKG)
+    buf0 = _f_varint(1, 65536) + _f_varint(4, 2)
+    buf1 = _f_varint(1, 8192) + _f_varint(4, 2)
+    ds_proc_ok = (
+        _f_bytes(1, "linux.process_stats") + _f_varint(2, 1) + _f_bytes(103, _f_varint(3, 1))
+    )
+
+    def _build_custom_pb(
+        *,
+        ftrace_events: tuple[str, ...] = startup_trace_config.FTRACE_EVENTS,
+        atrace_categories: tuple[str, ...] = startup_trace_config.ATRACE_CATEGORIES,
+        extra_buf0_bytes: bytes = b"",
+        extra_ft_sub_bytes: bytes = b"",
+        extra_ps_sub_bytes: bytes = b"",
+        extra_ds_outer_bytes: bytes = b"",
+        extra_ds_cfg_bytes: bytes = b"",
+        extra_top_bytes: bytes = b"",
+    ) -> bytes:
+        ft_sub = bytearray()
+        for ev in ftrace_events:
+            ft_sub += _f_bytes(1, ev)
+        for cat in atrace_categories:
+            ft_sub += _f_bytes(2, cat)
+        ft_sub += _f_bytes(3, TEST_PKG)
+        ft_sub += extra_ft_sub_bytes
+        ds_ft_cfg = (
+            _f_bytes(1, "linux.ftrace")
+            + _f_varint(2, 0)
+            + _f_bytes(100, bytes(ft_sub))
+            + extra_ds_cfg_bytes
+        )
+        ds_ft_outer = _f_bytes(1, ds_ft_cfg) + extra_ds_outer_bytes
+        ds_ps_cfg = (
+            _f_bytes(1, "linux.process_stats")
+            + _f_varint(2, 1)
+            + _f_bytes(103, _f_varint(3, 1) + extra_ps_sub_bytes)
+        )
+        return (
+            _f_bytes(1, buf0 + extra_buf0_bytes)
+            + _f_bytes(1, buf1)
+            + _f_bytes(2, ds_ft_outer)
+            + _f_bytes(2, _f_bytes(1, ds_ps_cfg))
+            + _f_varint(3, 20000)
+            + extra_top_bytes
+        )
+
+    invalid_cases: list[tuple[str, bytes, str]] = [
+        (
+            "extra_ftrace_bare_names",
+            _build_custom_pb(
+                ftrace_events=(*startup_trace_config.FTRACE_EVENTS, "print", "binder_transaction")
+            ),
+            "ftrace_events",
+        ),
+        (
+            "extra_ftrace_qualified_names",
+            _build_custom_pb(
+                ftrace_events=(
+                    *startup_trace_config.FTRACE_EVENTS,
+                    "ftrace/print",
+                    "binder/binder_transaction",
+                )
+            ),
+            "ftrace_events",
+        ),
+        (
+            "extra_atrace_categories",
+            _build_custom_pb(
+                atrace_categories=(
+                    *startup_trace_config.ATRACE_CATEGORIES,
+                    "pm",
+                    "network",
+                    "webview",
+                )
+            ),
+            "atrace_categories",
+        ),
+        (
+            "unknown_top_level_field",
+            pb_default + _f_varint(99, 1),
+            "top-level field 99",
+        ),
+        (
+            "unknown_buffer_config_field",
+            _build_custom_pb(extra_buf0_bytes=_f_varint(9, 1)),
+            "BufferConfig field 9",
+        ),
+        (
+            "unknown_datasource_outer_field",
+            _build_custom_pb(extra_ds_outer_bytes=_f_varint(99, 1)),
+            "DataSource field 99",
+        ),
+        (
+            "unknown_datasource_config_field",
+            _build_custom_pb(extra_ds_cfg_bytes=_f_bytes(108, b"smuggled")),
+            "DataSourceConfig field 108",
+        ),
+        (
+            "unknown_ftrace_config_field",
+            _build_custom_pb(extra_ft_sub_bytes=_f_varint(4, 1)),
+            "FtraceConfig field 4",
+        ),
+        (
+            "unknown_process_stats_config_field",
+            _build_custom_pb(extra_ps_sub_bytes=_f_varint(9, 1)),
+            "ProcessStatsConfig field 9",
+        ),
+    ]
+
+    tool_script = MODULE_ROOT / "startup_trace_tool.py"
+    clean_cli_env = {
+        k: v for k, v in os.environ.items() if not startup_trace_tool.is_forbidden_env_var(k)
+    }
+
+    for case_name, bad_pb, expected_detail in invalid_cases:
+        bad_sha = _sha256_bytes(bad_pb)
+        bad_cfg_path = tmp_path / f"{case_name}.pb"
+        bad_cfg_path.write_bytes(bad_pb)
+
+        # Update manifest config sha256/size and canonical report_sha256 so SHA pins match bad_pb!
+        case_manifest = copy.deepcopy(ctx["manifest"])
+        case_manifest.pop("report_sha256", None)
+        case_manifest["config"]["path"] = str(bad_cfg_path)
+        case_manifest["config"]["filename"] = bad_cfg_path.name
+        case_manifest["config"]["size_bytes"] = len(bad_pb)
+        case_manifest["config"]["sha256"] = bad_sha
+        case_manifest["report_sha256"] = _sha256_bytes(
+            json.dumps(
+                case_manifest, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+            ).encode("utf-8")
+        )
+        case_manifest_path = tmp_path / "export" / f"{case_name}_manifest.json"
+        case_manifest_path.write_text(json.dumps(case_manifest), encoding="utf-8")
+        os.utime(case_manifest_path, (ctx["now_epoch"] - 2.0, ctx["now_epoch"] - 2.0))
+
+        # 2a) Validate via validate_trace_export_bundle in BOTH fixture-self-test and production
+        for mode in ("fixture-self-test", "production"):
+            tp_invocations.clear()
+            rc_case, rep_case = startup_trace_validator.validate_trace_export_bundle(
+                package_root=ctx["pkg_dir"],
+                mode=mode,
+                issue_id=TEST_ISSUE_ID,
+                issue_key=TEST_ISSUE_KEY,
+                serial=TEST_SERIAL,
+                package=TEST_PKG,
+                component=TEST_COMPONENT,
+                executor_agent_id=TEST_EXEC_AGENT_ID,
+                executor_run_id=TEST_RUN_ID,
+                window_id=TEST_WINDOW_ID,
+                expected_apk_sha256=TEST_APK_SHA256,
+                expected_signer_sha256=TEST_SIGNER_SHA256,
+                expected_runner_sha=TEST_RUNNER_SHA,
+                expected_config_sha256=bad_sha,
+                trace_path=ctx["trace_path"],
+                config_pb_path=bad_cfg_path,
+                export_receipt_path=case_manifest_path,
+                lease_json_path=ctx["lease_path"],
+                active_runs_json_path=ctx["runs_path"],
+                authority_json_path=ctx["auth_path"] if mode == "fixture-self-test" else None,
+                device_state_json_path=ctx["dev_path"],
+                trace_processor_bin=real_tp,
+                observed_now_epoch=ctx["now_epoch"],
+            )
+            assert rc_case == 2, f"{case_name} ({mode}) was not rejected"
+            assert rep_case["verdict"] == "BLOCKED"
+            assert rep_case["pins_verified_clean"] is False
+            assert rep_case["trace_processor_executed"] is False
+            assert tp_invocations == [], (
+                f"trace_processor_shell executed on invalid wire config {case_name} ({mode})"
+            )
+            assert not any(f"{bad_sha}!=" in err for err in rep_case["errors"])
+            assert any(
+                "UNTRUSTED_OR_SWAPPED_CONFIG_PB_PIN:wire_policy:" in err and expected_detail in err
+                for err in rep_case["errors"]
+            ), f"{case_name} ({mode}) errors={rep_case['errors']}"
+
+        # 2b) Validate via actual CLI `startup_trace_tool.py validate-export --mode production`
+        cli_proc = real_subprocess_run(
+            [
+                sys.executable,
+                "-B",
+                str(tool_script),
+                "validate-export",
+                "--mode",
+                "production",
+                "--issue-id",
+                TEST_ISSUE_ID,
+                "--issue-key",
+                TEST_ISSUE_KEY,
+                "--serial",
+                TEST_SERIAL,
+                "--package",
+                TEST_PKG,
+                "--component",
+                TEST_COMPONENT,
+                "--executor-agent-id",
+                TEST_EXEC_AGENT_ID,
+                "--executor-run-id",
+                TEST_RUN_ID,
+                "--window-id",
+                TEST_WINDOW_ID,
+                "--expected-apk-sha256",
+                TEST_APK_SHA256,
+                "--expected-signer-sha256",
+                TEST_SIGNER_SHA256,
+                "--expected-runner-sha",
+                TEST_RUNNER_SHA,
+                "--expected-config-sha256",
+                bad_sha,
+                "--trace",
+                str(ctx["trace_path"]),
+                "--config-pb",
+                str(bad_cfg_path),
+                "--export-receipt",
+                str(case_manifest_path),
+                "--device-state-json",
+                str(ctx["dev_path"]),
+                "--trace-processor-bin",
+                str(real_tp),
+            ],
+            capture_output=True,
+            text=True,
+            env=clean_cli_env,
+            timeout=30.0,
+            check=False,
+        )
+        assert cli_proc.returncode == 2, f"CLI accepted {case_name}: {cli_proc.stdout}"
+        cli_rep = json.loads(cli_proc.stdout)
+        assert cli_rep["verdict"] == "BLOCKED"
+        assert cli_rep["pins_verified_clean"] is False
+        assert cli_rep["trace_processor_executed"] is False
+        assert any(
+            "UNTRUSTED_OR_SWAPPED_CONFIG_PB_PIN:wire_policy:" in err and expected_detail in err
+            for err in cli_rep["errors"]
+        ), f"CLI {case_name} errors={cli_rep['errors']}"
+
+
+def test_d2_observed_at_missing_and_lease_capture_bounds_in_fixture_self_test(
+    tmp_path: Path,
+) -> None:
+    """Verify Sonnet D2 (`01a25536-3070-7bca-bb44-8afada29c1fe`) C3 error codes in fixture-self-test mode.
+
+    Covers:
+    1) `MULTICA_ACTIVE_RUNS_MISSING_OBSERVED_AT_TIMESTAMP` when `multica issue runs --active`
+       exits 0 with valid JSON stdout and no `"Observed at <RFC3339>."` stderr timestamp.
+    2) `LEASE_EXPIRED_BEFORE_CAPTURE_END` when `expires_at > t_end_utc` at point of use while
+       `expires_at < capture_end_epoch`.
+    3) `LEASE_STARTED_AFTER_CAPTURE_START` when `started_at <= t_end_utc` at point of use while
+       `started_at > capture_start_epoch`.
+    """
+    from artemis.runtime.startup_trace_validation import startup_trace_authority
+
+    ctx = _stage_bundle(tmp_path)
+    now: datetime = ctx["now"]
+    now_ep: float = ctx["now_epoch"]
+    root_id = "01a25520-bbbb-7000-8000-000000000020"
+
+    op_window_obj: dict[str, Any] = {
+        "schema_version": "dlp1.operator_window_readback.v1",
+        "observed_at_utc": (now - timedelta(seconds=1)).isoformat(),
+        "window_id": TEST_WINDOW_ID,
+        "operator_id": "congvc-x99-operator",
+        "state": "active",
+        "revoked": False,
+        "issue_id": TEST_ISSUE_ID,
+        "canonical_device_id": TEST_SERIAL,
+        "endpoint": TEST_SERIAL,
+        "claim_reference": "CHE-11395-CLAIM-02",
+        "lease_id": TEST_LEASE_ID,
+        "not_before": (now - timedelta(seconds=120)).isoformat(),
+        "expires_at": (now + timedelta(seconds=1680)).isoformat(),
+    }
+    op_window_bytes = json.dumps(op_window_obj, indent=2, sort_keys=True).encode("utf-8")
+    op_window_sha = _sha256_bytes(op_window_bytes)
+    op_window_path = tmp_path / "d2_operator_window.json"
+    op_window_path.write_bytes(op_window_bytes)
+    os.utime(op_window_path, (now_ep - 1.0, now_ep - 1.0))
+
+    admission_body_obj = _make_valid_che11395_device_admission_body(
+        now=now,
+        cfg_sha=ctx["cfg_sha"],
+        op_readback_sha=op_window_sha,
+    )
+    body_text = json.dumps(admission_body_obj, indent=2, sort_keys=True)
+    body_sha = _sha256_bytes(body_text.encode("utf-8"))
+
+    valid_root_comment = {
+        "id": root_id,
+        "issue_id": TEST_ISSUE_ID,
+        "parent_id": None,
+        "author_type": "agent",
+        "author_id": TEST_SOL_AGENT_ID,
+        "revision": 1,
+        "type": "comment",
+        "created_at": (now - timedelta(seconds=115)).isoformat(),
+        "updated_at": (now - timedelta(seconds=115)).isoformat(),
+        "content": body_text,
+    }
+    valid_runs = [
+        {
+            "id": TEST_RUN_ID,
+            "workspace_id": "f2b734e0-b6de-4414-8a27-a2f69b0ef843",
+            "issue_id": TEST_ISSUE_ID,
+            "agent_id": TEST_EXEC_AGENT_ID,
+            "status": "running",
+            "started_at": (now - timedelta(seconds=180)).isoformat(),
+            "completed_at": None,
+        }
+    ]
+
+    def _make_d2_cli(*, lease_status: dict[str, Any], runs_stderr: str):
+        mono_state = [1_000_000_000_000]
+        utc_state = [now_ep - 1.0]
+
+        def _clock() -> tuple[float, int]:
+            mono_state[0] += 50_000_000
+            utc_state[0] += 0.05
+            return utc_state[0], mono_state[0]
+
+        def _runner(argv: list[str]) -> subprocess.CompletedProcess[str]:
+            if argv[1:] == ["--version"]:
+                return subprocess.CompletedProcess(
+                    argv, 0, "multica 0.14.1 (commit: 48aa4df)\n", ""
+                )
+            if argv[1:4] == ["issue", "comment", "list"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps([valid_root_comment]), "")
+            if argv[1:4] == ["issue", "runs", TEST_ISSUE_ID]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps(valid_runs), runs_stderr)
+            if argv[1] == "status":
+                return subprocess.CompletedProcess(argv, 0, json.dumps(lease_status), "")
+            raise AssertionError(f"Unexpected argv: {argv}")
+
+        return _runner, _clock
+
+    # Baseline sanity in fixture-self-test mode passes
+    r_ok, c_ok = _make_d2_cli(
+        lease_status=ctx["lease_status"],
+        runs_stderr=f"Observed at {(now - timedelta(seconds=1)).isoformat()}.\n",
+    )
+    rc_base, rec_base = startup_trace_authority.collect_and_verify_live_authority(
+        issue_id=TEST_ISSUE_ID,
+        issue_key=TEST_ISSUE_KEY,
+        admission_root_id=root_id,
+        expected_admission_body_sha256=body_sha,
+        serial=TEST_SERIAL,
+        executor_agent_id=TEST_EXEC_AGENT_ID,
+        executor_run_id=TEST_RUN_ID,
+        window_id=TEST_WINDOW_ID,
+        lease_id=TEST_LEASE_ID,
+        required_operation="validate_export",
+        expected_runner_sha=TEST_RUNNER_SHA,
+        expected_apk_sha256=TEST_APK_SHA256,
+        expected_signer_sha256=TEST_SIGNER_SHA256,
+        expected_config_sha256=ctx["cfg_sha"],
+        operator_window_json_path=op_window_path,
+        capture_start_epoch=now_ep - 25.0,
+        capture_end_epoch=now_ep - 14.0,
+        multica_cli_path="/usr/bin/true",
+        device_lease_bin_path="/usr/bin/true",
+        mode="fixture-self-test",
+        runner_fn=r_ok,
+        clock_fn=c_ok,
+    )
+    assert rc_base == 0, rec_base["errors"]
+
+    # D2-1) Missing `"Observed at <RFC3339>."` on `multica issue runs --active` stderr
+    r_no_obs, c_no_obs = _make_d2_cli(lease_status=ctx["lease_status"], runs_stderr="")
+    rc_no_obs, rec_no_obs = startup_trace_authority.collect_and_verify_live_authority(
+        issue_id=TEST_ISSUE_ID,
+        issue_key=TEST_ISSUE_KEY,
+        admission_root_id=root_id,
+        expected_admission_body_sha256=body_sha,
+        serial=TEST_SERIAL,
+        executor_agent_id=TEST_EXEC_AGENT_ID,
+        executor_run_id=TEST_RUN_ID,
+        window_id=TEST_WINDOW_ID,
+        lease_id=TEST_LEASE_ID,
+        required_operation="validate_export",
+        expected_runner_sha=TEST_RUNNER_SHA,
+        expected_apk_sha256=TEST_APK_SHA256,
+        expected_signer_sha256=TEST_SIGNER_SHA256,
+        expected_config_sha256=ctx["cfg_sha"],
+        operator_window_json_path=op_window_path,
+        capture_start_epoch=now_ep - 25.0,
+        capture_end_epoch=now_ep - 14.0,
+        multica_cli_path="/usr/bin/true",
+        device_lease_bin_path="/usr/bin/true",
+        mode="fixture-self-test",
+        runner_fn=r_no_obs,
+        clock_fn=c_no_obs,
+    )
+    assert rc_no_obs == 2
+    assert rec_no_obs["verdict"] == "BLOCKED"
+    assert "MULTICA_ACTIVE_RUNS_MISSING_OBSERVED_AT_TIMESTAMP" in rec_no_obs["errors"]
+
+    # D2-2) `LEASE_EXPIRED_BEFORE_CAPTURE_END` (`t_end_utc < expires_at < capture_end_epoch`)
+    lease_short_exp = copy.deepcopy(ctx["lease_status"])
+    lease_short_exp["expires_at"] = now_ep + 1.0
+    r_exp, c_exp = _make_d2_cli(
+        lease_status=lease_short_exp,
+        runs_stderr=f"Observed at {(now - timedelta(seconds=1)).isoformat()}.\n",
+    )
+    rc_exp, rec_exp = startup_trace_authority.collect_and_verify_live_authority(
+        issue_id=TEST_ISSUE_ID,
+        issue_key=TEST_ISSUE_KEY,
+        admission_root_id=root_id,
+        expected_admission_body_sha256=body_sha,
+        serial=TEST_SERIAL,
+        executor_agent_id=TEST_EXEC_AGENT_ID,
+        executor_run_id=TEST_RUN_ID,
+        window_id=TEST_WINDOW_ID,
+        lease_id=TEST_LEASE_ID,
+        required_operation="validate_export",
+        expected_runner_sha=TEST_RUNNER_SHA,
+        expected_apk_sha256=TEST_APK_SHA256,
+        expected_signer_sha256=TEST_SIGNER_SHA256,
+        expected_config_sha256=ctx["cfg_sha"],
+        operator_window_json_path=op_window_path,
+        capture_start_epoch=now_ep - 25.0,
+        capture_end_epoch=now_ep + 3.0,
+        multica_cli_path="/usr/bin/true",
+        device_lease_bin_path="/usr/bin/true",
+        mode="fixture-self-test",
+        runner_fn=r_exp,
+        clock_fn=c_exp,
+    )
+    assert rc_exp == 2
+    assert rec_exp["verdict"] == "BLOCKED"
+    assert "LEASE_EXPIRED_BEFORE_CAPTURE_END" in rec_exp["errors"]
+
+    # D2-3) `LEASE_STARTED_AFTER_CAPTURE_START` (`capture_start_epoch < started_at <= t_end_utc`)
+    lease_late_start = copy.deepcopy(ctx["lease_status"])
+    lease_late_start["started_at"] = now_ep - 5.0
+    r_late, c_late = _make_d2_cli(
+        lease_status=lease_late_start,
+        runs_stderr=f"Observed at {(now - timedelta(seconds=1)).isoformat()}.\n",
+    )
+    rc_late, rec_late = startup_trace_authority.collect_and_verify_live_authority(
+        issue_id=TEST_ISSUE_ID,
+        issue_key=TEST_ISSUE_KEY,
+        admission_root_id=root_id,
+        expected_admission_body_sha256=body_sha,
+        serial=TEST_SERIAL,
+        executor_agent_id=TEST_EXEC_AGENT_ID,
+        executor_run_id=TEST_RUN_ID,
+        window_id=TEST_WINDOW_ID,
+        lease_id=TEST_LEASE_ID,
+        required_operation="validate_export",
+        expected_runner_sha=TEST_RUNNER_SHA,
+        expected_apk_sha256=TEST_APK_SHA256,
+        expected_signer_sha256=TEST_SIGNER_SHA256,
+        expected_config_sha256=ctx["cfg_sha"],
+        operator_window_json_path=op_window_path,
+        capture_start_epoch=now_ep - 25.0,
+        capture_end_epoch=now_ep - 14.0,
+        multica_cli_path="/usr/bin/true",
+        device_lease_bin_path="/usr/bin/true",
+        mode="fixture-self-test",
+        runner_fn=r_late,
+        clock_fn=c_late,
+    )
+    assert rc_late == 2
+    assert rec_late["verdict"] == "BLOCKED"
+    assert "LEASE_STARTED_AFTER_CAPTURE_START" in rec_late["errors"]
