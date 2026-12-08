@@ -372,6 +372,32 @@ def capture_startup_trace(
                 f"Broker execution lease handoff is no longer admitted before {stage}."
             )
 
+    def _guarded_run(
+        argv: list[str],
+        *,
+        stage: str,
+        timeout: float,
+    ) -> subprocess.CompletedProcess:
+        _require_handoff(stage)
+        return _run_transport(active_transport, argv, timeout=timeout)
+
+    def _guarded_popen(argv: list[str], *, stage: str) -> Any:
+        _require_handoff(stage)
+        try:
+            return active_transport.popen(
+                argv,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+        except (
+            device_policy.DevicePolicyDenied,
+            device_policy.LeftTestApp,
+            EndpointUnreachable,
+            OSError,
+        ) as exc:
+            raise PerfettoStartupAuthorizationError(str(exc)) from exc
+
     try:
         try:
             acquire_kwargs: dict[str, Any] = {"blocking": False}
@@ -393,10 +419,9 @@ def capture_startup_trace(
             ) from exc
 
         # Stage 1: Preflight daemon & CLI checks
-        _require_handoff("preflight")
-        traced_res = _run_transport(
-            active_transport,
+        traced_res = _guarded_run(
             ["-s", clean_serial, "shell", "getprop", "init.svc.traced"],
+            stage="preflight_traced",
             timeout=10.0,
         )
         traced_state = _decode_stream(traced_res.stdout).strip()
@@ -405,9 +430,9 @@ def capture_startup_trace(
                 f"init.svc.traced is not running (rc={traced_res.returncode}, state={traced_state!r})."
             )
 
-        probes_res = _run_transport(
-            active_transport,
+        probes_res = _guarded_run(
             ["-s", clean_serial, "shell", "getprop", "init.svc.traced_probes"],
+            stage="preflight_traced_probes",
             timeout=10.0,
         )
         probes_state = _decode_stream(probes_res.stdout).strip()
@@ -417,9 +442,9 @@ def capture_startup_trace(
                 f"(rc={probes_res.returncode}, state={probes_state!r})."
             )
 
-        ver_res = _run_transport(
-            active_transport,
+        ver_res = _guarded_run(
             ["-s", clean_serial, "shell", "perfetto", "--version"],
+            stage="preflight_perfetto_version",
             timeout=10.0,
         )
         if ver_res.returncode != 0:
@@ -429,10 +454,9 @@ def capture_startup_trace(
         perfetto_version = _decode_stream(ver_res.stdout).strip()
 
         # Stage 2: Capture start + Ready barrier
-        _require_handoff("capture_start")
-        _run_transport(
-            active_transport,
+        _guarded_run(
             ["-s", clean_serial, "shell", "rm", "-f", device_trace_path],
+            stage="capture_preclean",
             timeout=10.0,
         )
         perfetto_argv = ["-s", clean_serial, "shell", "perfetto"]
@@ -441,20 +465,7 @@ def capture_startup_trace(
         perfetto_argv.extend(["-c", "-", "-o", device_trace_path])
 
         capture_started_at = _utc_now()
-        try:
-            proc = active_transport.popen(
-                perfetto_argv,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
-        except (
-            device_policy.DevicePolicyDenied,
-            device_policy.LeftTestApp,
-            EndpointUnreachable,
-            OSError,
-        ) as exc:
-            raise PerfettoStartupAuthorizationError(str(exc)) from exc
+        proc = _guarded_popen(perfetto_argv, stage="capture_start")
         device_trace_started = True
 
         stdout_collector = _StreamCollector(proc.stdout, watch_ready=False)
@@ -470,6 +481,7 @@ def capture_startup_trace(
 
         ready_deadline = time.monotonic() + clean_ready_timeout
         while not stderr_collector.ready_event.is_set():
+            _require_handoff("capture_ready")
             rc = proc.poll()
             if rc is not None:
                 stderr_collector.join(0.5)
@@ -486,6 +498,7 @@ def capture_startup_trace(
         if clean_warmup > 0:
             warmup_end = time.monotonic() + clean_warmup
             while time.monotonic() < warmup_end:
+                _require_handoff("warmup")
                 if proc.poll() is not None:
                     raise PerfettoStartupExecutionError(
                         f"perfetto_early_exit:{proc.returncode} during warmup."
@@ -512,12 +525,25 @@ def capture_startup_trace(
         ]
         launch_started_at = _utc_now()
         try:
-            launch_res = _run_transport(active_transport, launch_argv, timeout=clean_launch_timeout)
+            launch_res = _guarded_run(
+                launch_argv,
+                stage="launch",
+                timeout=clean_launch_timeout,
+            )
         except subprocess.TimeoutExpired as exc:
             raise PerfettoStartupExecutionError(
                 f"launch_timeout after {clean_launch_timeout}s."
             ) from exc
         launch_completed_at = _utc_now()
+
+        post_launch_rc = proc.poll()
+        if post_launch_rc is not None:
+            stderr_collector.join(0.5)
+            detail = stderr_collector.text().strip()
+            suffix = f": {detail}" if detail else ""
+            raise PerfettoStartupExecutionError(
+                f"perfetto_early_exit:{post_launch_rc} during launch{suffix}"
+            )
 
         launch_stdout = _decode_stream(launch_res.stdout)
         launch_stderr = _decode_stream(launch_res.stderr)
@@ -529,9 +555,9 @@ def capture_startup_trace(
                 f"Synchronized cold-start launch failed: {launch_failure}"
             )
 
-        pidof_res = _run_transport(
-            active_transport,
+        pidof_res = _guarded_run(
             ["-s", clean_serial, "shell", "pidof", "-s", clean_package],
+            stage="post_launch_pid",
             timeout=10.0,
         )
         pid_match = (
@@ -563,11 +589,10 @@ def capture_startup_trace(
             )
 
         # Stage 5: Export + verified device cleanup
-        _require_handoff("export")
         host_trace_path = out_dir / _HOST_TRACE_FILENAME
-        pull_res = _run_transport(
-            active_transport,
+        pull_res = _guarded_run(
             ["-s", clean_serial, "pull", device_trace_path, str(host_trace_path)],
+            stage="export_pull",
             timeout=60.0,
         )
         if pull_res.returncode != 0 or not host_trace_path.is_file():
@@ -579,14 +604,14 @@ def capture_startup_trace(
             raise PerfettoStartupExecutionError("trace_empty: pulled trace file is 0 bytes.")
         exported_at = _utc_now()
 
-        rm_res = _run_transport(
-            active_transport,
+        rm_res = _guarded_run(
             ["-s", clean_serial, "shell", "rm", "-f", device_trace_path],
+            stage="export_cleanup_rm",
             timeout=10.0,
         )
-        ls_res = _run_transport(
-            active_transport,
+        ls_res = _guarded_run(
             ["-s", clean_serial, "shell", "ls", device_trace_path],
+            stage="export_cleanup_verify",
             timeout=10.0,
         )
         if rm_res.returncode != 0 or ls_res.returncode == 0:
@@ -738,7 +763,13 @@ def capture_startup_trace(
             stdout_collector.join(0.5)
         if stderr_collector is not None:
             stderr_collector.join(0.5)
-        if device_trace_started and not device_trace_cleaned and not lease_revoked:
+        can_cleanup_device = (
+            device_trace_started
+            and not device_trace_cleaned
+            and not lease_revoked
+            and (not handoff_active or bool(active_lock.validate_handoff()))
+        )
+        if can_cleanup_device:
             try:
                 active_transport.run(
                     ["-s", clean_serial, "shell", "rm", "-f", device_trace_path],

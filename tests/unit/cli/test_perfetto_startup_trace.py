@@ -6,6 +6,7 @@ Every physical phone capture and measurement remains NOT-RUN here.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import hashlib
 import io
 import json
@@ -81,11 +82,12 @@ class _FakePerfettoPopen:
         *,
         stderr_lines: list[bytes] | None = None,
         stdout_bytes: bytes = b"",
-        exit_after_polls: int = 2,
+        exit_after_polls: int = 6,
         returncode: int = 0,
         exit_immediately: bool = False,
         never_ready: bool = False,
         never_exit: bool = False,
+        on_exit_poll: Callable[[], None] | None = None,
     ) -> None:
         self.stdin = _FakePipeWriter()
         self.stdout = io.BytesIO(stdout_bytes)
@@ -103,6 +105,7 @@ class _FakePerfettoPopen:
         self._target_rc = returncode
         self._exit_immediately = exit_immediately
         self._never_exit = never_exit
+        self._on_exit_poll = on_exit_poll
         self._poll_count = 0
         self.returncode: int | None = returncode if exit_immediately else None
         self.terminated = False
@@ -119,6 +122,8 @@ class _FakePerfettoPopen:
         self._poll_count += 1
         if self._poll_count >= self._exit_after_polls:
             self.returncode = self._target_rc
+            if self._on_exit_poll is not None:
+                self._on_exit_poll()
         return self.returncode
 
     def wait(self, timeout: float | None = None) -> int:
@@ -160,6 +165,8 @@ class _FakeTransport:
         pull_rc: int = 0,
         cleanup_still_exists: bool = False,
         rm_rc: int = 0,
+        is_revoked: Callable[[], bool] | None = None,
+        on_operation: Callable[[str, list[str]], None] | None = None,
     ) -> None:
         self.endpoint = AdbEndpoint.local()
         self.popen_proc = popen_proc or _FakePerfettoPopen()
@@ -174,8 +181,17 @@ class _FakeTransport:
         self.pull_rc = pull_rc
         self.cleanup_still_exists = cleanup_still_exists
         self.rm_rc = rm_rc
+        self._is_revoked = is_revoked
+        self._on_operation = on_operation
         self.run_calls: list[list[str]] = []
         self.popen_calls: list[list[str]] = []
+        self.post_revocation_calls: list[list[str]] = []
+
+    def _record_call(self, op_name: str, argv: list[str]) -> None:
+        if self._is_revoked is not None and self._is_revoked():
+            self.post_revocation_calls.append(argv)
+        if self._on_operation is not None:
+            self._on_operation(op_name, argv)
 
     def run(self, arguments, **kwargs) -> subprocess.CompletedProcess:
         argv = list(arguments)
@@ -183,28 +199,42 @@ class _FakeTransport:
         self.run_calls.append(argv)
 
         if argv[2:] == ["shell", "getprop", "init.svc.traced"]:
+            self._record_call("preflight_traced", argv)
             return _completed(f"{self.traced_state}\n")
         if argv[2:] == ["shell", "getprop", "init.svc.traced_probes"]:
+            self._record_call("preflight_probes", argv)
             return _completed(f"{self.probes_state}\n")
         if argv[2:] == ["shell", "perfetto", "--version"]:
+            self._record_call("preflight_version", argv)
             return _completed(
                 "Perfetto v42.0\n" if self.perfetto_version_rc == 0 else "",
                 "" if self.perfetto_version_rc == 0 else "not found",
                 self.perfetto_version_rc,
             )
         if argv[2:5] == ["shell", "rm", "-f"]:
+            has_pulled = any(len(c) == 5 and c[2] == "pull" for c in self.run_calls[:-1])
+            op_name = (
+                "export_rm"
+                if has_pulled
+                else ("cleanup_rm" if self.popen_calls else "capture_preclean")
+            )
+            self._record_call(op_name, argv)
             return _completed("", "" if self.rm_rc == 0 else "rm failed", self.rm_rc)
         if argv[2:4] == ["shell", "ls"]:
+            self._record_call("export_ls", argv)
             if self.cleanup_still_exists:
                 return _completed(f"{argv[4]}\n", "", 0)
             return _completed("", "No such file or directory", 1)
         if argv[2:7] == ["shell", "am", "start", "-W", "-S"]:
+            self._record_call("launch", argv)
             if isinstance(self.am_start_result, Exception):
                 raise self.am_start_result
             return self.am_start_result
         if argv[2:5] == ["shell", "pidof", "-s"]:
+            self._record_call("post_launch_pid", argv)
             return _completed(self.pidof_stdout, "", 0 if self.pidof_stdout.strip() else 1)
         if len(argv) == 5 and argv[2] == "pull":
+            self._record_call("export_pull", argv)
             if self.pull_rc == 0:
                 Path(argv[4]).write_bytes(self.pull_bytes)
                 return _completed(f"{argv[3]}: 1 file pulled.\n", "", 0)
@@ -216,6 +246,7 @@ class _FakeTransport:
         argv = list(arguments)
         device_policy.authorize(argv)
         self.popen_calls.append(argv)
+        self._record_call("capture_popen", argv)
         return self.popen_proc
 
 
@@ -430,7 +461,7 @@ def test_happy_path_synchronized_capture_export_cleanup_and_verify(
     cfg_bytes = b"duration_ms: 15000\n" if expect_txt_flag else b"\x08\x01\x12\x04test"
     cfg = _write_config(tmp_path, cfg_name, cfg_bytes)
     out = tmp_path / "out"
-    proc = _FakePerfettoPopen(exit_after_polls=4)
+    proc = _FakePerfettoPopen(exit_after_polls=6)
     transport = _FakeTransport(popen_proc=proc)
     lock = _fake_lock()
 
@@ -622,6 +653,45 @@ def test_launch_failure_aborts_perfetto_and_cleans_device_trace(
     lock.release.assert_called_once()
 
 
+@pytest.mark.parametrize("perfetto_rc", [0, 1])
+def test_perfetto_exit_during_launch_fails_closed_even_on_zero_exit(
+    tmp_path: Path, perfetto_rc: int
+):
+    proc = _FakePerfettoPopen(never_exit=True)
+
+    def _on_op(op_name: str, _argv: list[str]) -> None:
+        if op_name == "launch":
+            proc._never_exit = False
+            proc.returncode = perfetto_rc
+
+    transport = _FakeTransport(popen_proc=proc, on_operation=_on_op)
+    lock = _fake_lock()
+    out = tmp_path / "out"
+    with pytest.raises(
+        PerfettoStartupExecutionError,
+        match=rf"perfetto_early_exit:{perfetto_rc}.*during launch",
+    ):
+        capture_startup_trace(
+            serial=SERIAL,
+            package=PACKAGE,
+            component=COMPONENT,
+            config_path=_write_config(tmp_path),
+            output_dir=out,
+            warmup_seconds=0.0,
+            transport=transport,
+            lock=lock,
+            poll_interval_seconds=0.001,
+        )
+
+    assert not any(c[2:5] == ["shell", "pidof", "-s"] for c in transport.run_calls)
+    assert not any(c[2] == "pull" for c in transport.run_calls)
+    assert any(c[2:5] == ["shell", "rm", "-f"] for c in transport.run_calls[5:])
+    assert not (out / "perfetto_startup_trace.json").exists()
+    assert not (out / "startup.pftrace").exists()
+    assert not (out / "run_outcome.json").exists()
+    lock.release.assert_called_once()
+
+
 def test_stop_timeout_terminates_cleans_up_and_fails_closed(tmp_path: Path):
     proc = _FakePerfettoPopen(never_exit=True)
     transport = _FakeTransport(popen_proc=proc)
@@ -645,7 +715,7 @@ def test_stop_timeout_terminates_cleans_up_and_fails_closed(tmp_path: Path):
 
 
 def test_stop_nonzero_exit_fails_closed(tmp_path: Path):
-    proc = _FakePerfettoPopen(exit_after_polls=4, returncode=2)
+    proc = _FakePerfettoPopen(exit_after_polls=6, returncode=2)
     transport = _FakeTransport(popen_proc=proc)
     lock = _fake_lock()
     with pytest.raises(PerfettoStartupExecutionError, match="perfetto_nonzero_exit:2"):
@@ -670,30 +740,60 @@ def test_stop_nonzero_exit_fails_closed(tmp_path: Path):
 
 
 @pytest.mark.parametrize(
-    ("stage_name", "handoff_seq", "max_run_calls", "expect_popen"),
+    ("revoke_on_op", "expected_run_calls", "expect_popen"),
     [
-        ("preflight", [False], 0, False),
-        ("capture_start", [True, False], 3, False),
-        ("launch", [True, True, False], 4, True),
-        ("stop_wait", [True, True, True, False], 6, True),
-        ("export", [True, True, True, True, False], 6, True),
+        ("before_preflight", 0, False),
+        ("preflight_traced", 1, False),
+        ("preflight_probes", 2, False),
+        ("preflight_version", 3, False),
+        ("capture_preclean", 4, False),
+        ("capture_popen", 4, True),
+        ("warmup", 4, True),
+        ("launch", 5, True),
+        ("post_launch_pid", 6, True),
+        ("stop_wait", 6, True),
+        ("export_pull", 7, True),
+        ("export_rm", 8, True),
     ],
 )
-def test_lease_revocation_at_every_stage_issues_zero_post_revocation_adb(
+def test_lease_revocation_inside_each_preceding_operation_issues_zero_post_revocation_adb(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    stage_name: str,
-    handoff_seq: list[bool],
-    max_run_calls: int,
+    revoke_on_op: str,
+    expected_run_calls: int,
     expect_popen: bool,
 ):
     monkeypatch.setenv("ARTEMIS_DEVICE_LEASE_HANDOFF", "handoff-token-1")
+    revoked = revoke_on_op == "before_preflight"
+
     proc = _FakePerfettoPopen(
-        exit_after_polls=10 if stage_name == "stop_wait" else 4,
-        never_exit=(stage_name == "stop_wait"),
+        exit_after_polls=10 if revoke_on_op == "stop_wait" else 5,
+        never_exit=(revoke_on_op == "stop_wait"),
     )
-    transport = _FakeTransport(popen_proc=proc)
-    lock = _fake_lock(handoff_results=handoff_seq)
+
+    def _on_op(op_name: str, _argv: list[str]) -> None:
+        nonlocal revoked
+        if op_name == revoke_on_op:
+            revoked = True
+        elif revoke_on_op == "warmup" and op_name == "capture_popen":
+            revoked = True
+
+    transport = _FakeTransport(
+        popen_proc=proc,
+        is_revoked=lambda: revoked,
+        on_operation=_on_op,
+    )
+    lock = MagicMock()
+    lock.acquire = MagicMock()
+    lock.release = MagicMock()
+
+    def _validate() -> bool:
+        nonlocal revoked
+        if revoke_on_op == "stop_wait" and len(transport.run_calls) >= 6:
+            revoked = True
+        return not revoked
+
+    lock.validate_handoff = MagicMock(side_effect=_validate)
 
     with pytest.raises(PerfettoStartupAuthorizationError, match="lease handoff"):
         capture_startup_trace(
@@ -702,6 +802,122 @@ def test_lease_revocation_at_every_stage_issues_zero_post_revocation_adb(
             component=COMPONENT,
             config_path=_write_config(tmp_path),
             output_dir=tmp_path / "out",
+            warmup_seconds=0.05 if revoke_on_op == "warmup" else 0.0,
+            require_lease_handoff=True,
+            transport=transport,
+            lock=lock,
+            poll_interval_seconds=0.001,
+        )
+
+    assert transport.post_revocation_calls == []
+    assert len(transport.run_calls) == expected_run_calls
+    if expect_popen:
+        assert len(transport.popen_calls) == 1
+        assert proc.terminated or proc.killed or proc.returncode is not None
+    else:
+        assert transport.popen_calls == []
+    assert not (tmp_path / "out" / "perfetto_startup_trace.json").exists()
+    assert not (tmp_path / "out" / "startup.pftrace").exists()
+    lock.release.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "ready_timeout_with_revocation",
+        "launch_failure_with_revocation",
+        "launch_timeout_with_revocation",
+        "early_exit_during_launch_with_revocation",
+        "stop_nonzero_exit_with_revocation",
+        "export_pull_failure_with_revocation",
+        "export_rm_failure_with_revocation",
+        "export_ls_failure_with_revocation",
+    ],
+)
+def test_lease_revocation_during_failing_operation_skips_finally_cleanup_adb(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+):
+    monkeypatch.setenv("ARTEMIS_DEVICE_LEASE_HANDOFF", "handoff-token-1")
+    revoked = False
+
+    never_ready = scenario == "ready_timeout_with_revocation"
+    never_exit = scenario in {
+        "ready_timeout_with_revocation",
+        "launch_failure_with_revocation",
+        "launch_timeout_with_revocation",
+        "early_exit_during_launch_with_revocation",
+    }
+
+    def _revoke_on_exit_poll() -> None:
+        nonlocal revoked
+        if scenario == "stop_nonzero_exit_with_revocation":
+            revoked = True
+
+    proc = _FakePerfettoPopen(
+        never_ready=never_ready,
+        never_exit=never_exit,
+        exit_after_polls=5,
+        returncode=2 if scenario == "stop_nonzero_exit_with_revocation" else 0,
+        on_exit_poll=_revoke_on_exit_poll,
+    )
+
+    am_result: subprocess.CompletedProcess | Exception | None = None
+    if scenario == "launch_failure_with_revocation":
+        am_result = _completed(_ok_am_stdout(500, launch_state="WARM"))
+    elif scenario == "launch_timeout_with_revocation":
+        am_result = subprocess.TimeoutExpired(cmd=["adb"], timeout=1.0)
+
+    def _on_op(op_name: str, _argv: list[str]) -> None:
+        nonlocal revoked
+        if scenario == "ready_timeout_with_revocation" and op_name == "capture_popen":
+            revoked = True
+        elif (
+            scenario
+            in {
+                "launch_failure_with_revocation",
+                "launch_timeout_with_revocation",
+                "early_exit_during_launch_with_revocation",
+            }
+            and op_name == "launch"
+        ):
+            revoked = True
+            if scenario == "early_exit_during_launch_with_revocation":
+                proc._never_exit = False
+                proc.returncode = 0
+        elif scenario == "stop_nonzero_exit_with_revocation" and op_name == "post_launch_pid":
+            # Revoke after stop_wait's initial check by flipping on next poll
+            pass
+        elif scenario == "export_pull_failure_with_revocation" and op_name == "export_pull":
+            revoked = True
+        elif scenario == "export_rm_failure_with_revocation" and op_name == "export_rm":
+            revoked = True
+        elif scenario == "export_ls_failure_with_revocation" and op_name == "export_ls":
+            revoked = True
+
+    transport = _FakeTransport(
+        popen_proc=proc,
+        am_start_result=am_result,
+        pull_rc=1 if scenario == "export_pull_failure_with_revocation" else 0,
+        rm_rc=1 if scenario == "export_rm_failure_with_revocation" else 0,
+        cleanup_still_exists=(scenario == "export_ls_failure_with_revocation"),
+        is_revoked=lambda: revoked,
+        on_operation=_on_op,
+    )
+    lock = MagicMock()
+    lock.acquire = MagicMock()
+    lock.release = MagicMock()
+    lock.validate_handoff = MagicMock(side_effect=lambda: not revoked)
+
+    with pytest.raises((PerfettoStartupAuthorizationError, PerfettoStartupExecutionError)):
+        capture_startup_trace(
+            serial=SERIAL,
+            package=PACKAGE,
+            component=COMPONENT,
+            config_path=_write_config(tmp_path),
+            output_dir=tmp_path / "out",
+            ready_timeout_seconds=0.1,
             warmup_seconds=0.0,
             require_lease_handoff=True,
             transport=transport,
@@ -709,12 +925,8 @@ def test_lease_revocation_at_every_stage_issues_zero_post_revocation_adb(
             poll_interval_seconds=0.001,
         )
 
-    assert len(transport.run_calls) <= max_run_calls
-    if expect_popen:
-        assert len(transport.popen_calls) == 1
-        assert proc.terminated or proc.killed or proc.returncode is not None
-    else:
-        assert transport.popen_calls == []
+    assert revoked is True
+    assert transport.post_revocation_calls == []
     assert not (tmp_path / "out" / "perfetto_startup_trace.json").exists()
     assert not (tmp_path / "out" / "startup.pftrace").exists()
     lock.release.assert_called_once()
@@ -737,7 +949,7 @@ def test_export_and_cleanup_failures_fail_closed(
     tmp_path: Path, transport_kwargs: dict[str, Any], match: str
 ):
     transport = _FakeTransport(
-        popen_proc=_FakePerfettoPopen(exit_after_polls=4), **transport_kwargs
+        popen_proc=_FakePerfettoPopen(exit_after_polls=6), **transport_kwargs
     )
     lock = _fake_lock()
     with pytest.raises(PerfettoStartupExecutionError, match=match):
@@ -764,7 +976,7 @@ def test_export_and_cleanup_failures_fail_closed(
 def test_verifier_rejects_tampered_manifest_trace_or_mismatched_pins(tmp_path: Path):
     cfg = _write_config(tmp_path)
     out = tmp_path / "out"
-    transport = _FakeTransport(popen_proc=_FakePerfettoPopen(exit_after_polls=4))
+    transport = _FakeTransport(popen_proc=_FakePerfettoPopen(exit_after_polls=6))
     capture_startup_trace(
         serial=SERIAL,
         package=PACKAGE,
