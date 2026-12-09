@@ -207,6 +207,8 @@ class ControlServer(socketserver.UnixStreamServer):
         methods = {
             "verify-release": self.broker.verify_release,
             "recover-quarantine": self.broker.recover_quarantine,
+            "grant-recovery-access": self.broker.grant_recovery_access,
+            "revoke-recovery-access": self.broker.revoke_recovery_access,
             "record-change": self.broker.record_change,
             "transfer-physical": self.broker.transfer_physical,
             "start": self.broker.start,
@@ -258,6 +260,28 @@ def main(argv=None):
     recover.add_argument("--lease-id", required=True)
     recover.add_argument("--recovery-owner", required=True)
     recover.add_argument("--evidence", required=True)
+    grant_access = sub.add_parser(
+        "grant-recovery-access", help="leader control: grant run-bound quarantine inspection"
+    )
+    for flag in (
+        "lease-id",
+        "device-id",
+        "leader",
+        "principal",
+        "agent-id",
+        "issue-id",
+        "run-id",
+        "managed-binding",
+        "window-ref",
+    ):
+        grant_access.add_argument(f"--{flag}", required=True, dest=flag.replace("-", "_"))
+    grant_access.add_argument("--purpose", default="inspect")
+    grant_access.add_argument("--ttl", type=int, required=True)
+    revoke_access = sub.add_parser(
+        "revoke-recovery-access", help="leader control: end quarantine inspection access"
+    )
+    for flag in ("access-id", "leader", "reason"):
+        revoke_access.add_argument(f"--{flag}", required=True, dest=flag.replace("-", "_"))
     record = sub.add_parser("record-change", help="owner control: journal intent before execution")
     record.add_argument("--lease-id", required=True)
     record.add_argument("--principal", required=True)
@@ -504,7 +528,16 @@ def main(argv=None):
             _owner_file(path)
             args["consent"] = json.loads(path.read_text())
             args["binding"] = {"mode": "managed", "binding_id": args.pop("managed_binding")}
-        if op in {"verify-release", "recover-quarantine", "record-change", "transfer-physical"}:
+        if op == "grant-recovery-access":
+            args["binding"] = {"mode": "managed", "binding_id": args.pop("managed_binding")}
+        if op in {
+            "verify-release",
+            "recover-quarantine",
+            "grant-recovery-access",
+            "revoke-recovery-access",
+            "record-change",
+            "transfer-physical",
+        }:
             if control_socket is None:
                 raise ValueError("leader operations need --control-socket")
             response = rpc(control_socket, {"op": op, "args": args})
