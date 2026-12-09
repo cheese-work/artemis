@@ -90,19 +90,9 @@ class CiPolicyCallerGuardTest(unittest.TestCase):
                 event = pr_event(name, head_repo="someone/repo")
                 self.assertEqual(evaluate(runs_on(), event), HOSTED)
 
-    def test_merge_group_runs_on_x99(self):
-        event = {
-            "repository": "cheese-work/repo",
-            "repository_owner": "cheese-work",
-            "event_name": "merge_group",
-            "head_ref": "",
-            "ref_name": "gh-readonly-queue/main/pr-1-abc",
-            "event": {
-                "repository": {"private": False},
-                "merge_group": {"head_ref": "refs/heads/gh-readonly-queue/main/pr-1-abc"},
-            },
-        }
-        self.assertEqual(evaluate(runs_on(), event), X99)
+    def test_no_merge_group_trigger(self):
+        text = WORKFLOW.read_text()
+        self.assertNotIn("merge_group", text)
 
     def test_private_repo_never_uses_a_hosted_runner(self):
         # No-spend gate and R6: hosted minutes in a private repo are metered.

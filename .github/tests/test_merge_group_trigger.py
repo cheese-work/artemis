@@ -1,15 +1,10 @@
-"""Every required-check workflow must also run on `merge_group` (CHE-3638).
-
-A merge queue waits for the required checks on the queue commit. A required
-workflow without the trigger never starts there, and the queue stalls.
-"""
+"""CI workflows must not carry retired `merge_group` triggers (CHE-11765)."""
 
 from pathlib import Path
 import re
 import unittest
 
-# Workflows that report a ruleset-required check. Keep in step with the rulesets.
-REQUIRED = ["ci.yml"]
+REQUIRED = ["ci.yml", "ci-policy.yml"]
 
 
 def trigger_block(text):
@@ -18,12 +13,14 @@ def trigger_block(text):
 
 
 class MergeGroupTriggerTest(unittest.TestCase):
-    def test_required_workflows_run_on_merge_group(self):
+    def test_workflows_have_no_merge_group_trigger(self):
         for name in REQUIRED:
             with self.subTest(workflow=name):
                 text = Path(".github/workflows", name).read_text()
-                self.assertRegex(
-                    trigger_block(text), r"(?m)^  merge_group:", f"{name}: no merge_group trigger"
+                self.assertNotRegex(
+                    trigger_block(text),
+                    r"(?m)^  merge_group:",
+                    f"{name}: retired merge_group trigger still present",
                 )
 
 
