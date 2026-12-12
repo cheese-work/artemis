@@ -15,10 +15,13 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools/device-lease"))
 from broker import Broker, Device, DeviceRegistry, Refused, process_identity
+import compose
 from compose import FileGuard
 from daemon import BrokerServer, ControlServer
 from device_lease.claims import ClaimLedger
 from device_lease.transport import rpc
+from managed_runs import ManagedRuns
+from registry import AdmissionSnapshot
 
 
 # Exact PRAGMA table_info(table) snapshot of every table in leases.sqlite3 at 3db7d90b.
@@ -1178,6 +1181,143 @@ class MaintenanceBarrierTests(unittest.TestCase):
             ),
         )
         self.assertEqual(calls, [])
+
+    def test_transfer_physical_skips_snapshot_io_during_maintenance(self):
+        calls = []
+        valid_snapshot = {
+            "packages": {},
+            "settings": {
+                "airplane_mode_on": "0",
+                "wifi_on": "1",
+                "stay_on_while_plugged_in": "0",
+                "screen_brightness": "100",
+                "screen_off_timeout": "60000",
+                "auto_time": "1",
+                "adb_enabled": "1",
+            },
+            "account_count": 0,
+            "forwards": {"forward": {}, "reverse": {}},
+        }
+
+        def fake_snapshot_io(device_id, endpoint):
+            calls.append((device_id, endpoint))
+            return valid_snapshot
+
+        bindings_dir = Path(self.temp.name) / "xfer-bindings"
+        bindings_dir.mkdir(mode=0o700)
+        binding_id = "b" * 64
+        record = dict(process_identity(os.getpid()))
+        record.pop("mode")
+        record.update(
+            version=1,
+            binding_id=binding_id,
+            agent_id="agent",
+            principal="agent",
+            task_id="run-1",
+            issue_id="CHE-fixture",
+            pid_namespace=os.readlink("/proc/self/ns/pid"),
+        )
+        record_path = bindings_dir / f"{binding_id}.json"
+        record_path.write_text(json.dumps(record), encoding="utf-8")
+        record_path.chmod(0o600)
+
+        locks_dir = Path(self.temp.name) / "xfer-locks"
+        locks_dir.mkdir(mode=0o700)
+        guard = FileGuard(Path(self.temp.name) / "xfer-claims.guard")
+        ledger = ClaimLedger(self.path, guard, self.registry, locks_dir, clock=lambda: self.now)
+
+        broker = self.new_broker(
+            snapshot_io=fake_snapshot_io,
+            admission_snapshot=lambda: AdmissionSnapshot(
+                {"a": "usb-a", "b": "usb-b"},
+                {
+                    "a": {
+                        "reference": "grant-a",
+                        "observed_at": self.now,
+                        "expires_at": self.now + 900,
+                    }
+                },
+            ),
+            managed_runs=ManagedRuns(bindings_dir),
+        )
+        broker.admission_guard = guard
+        broker.admission_sources = {
+            "artemis": compose.artemis_locks_reader(locks_dir),
+            "android": ledger.read,
+        }
+        broker.ensure_schema()
+        ledger.census(
+            generation=7,
+            observed_at=self.now,
+            complete=True,
+            writers=["android", "artemis"],
+            claims=[],
+        )
+        claim_id = ledger.claim("a", owner="agent", run_id="run-1", reference="CHE-fixture")
+        ledger.census(
+            generation=7,
+            observed_at=self.now,
+            complete=True,
+            writers=["android", "artemis"],
+            claims=[
+                {
+                    "claim_id": claim_id,
+                    "device_id": "a",
+                    "owner": "agent",
+                    "run_id": "run-1",
+                    "reference": "CHE-fixture",
+                }
+            ],
+        )
+        consent = {
+            "claim_id": claim_id,
+            "owner": "agent",
+            "run_id": "run-1",
+            "census_generation": 7,
+            "reference": "CHE-fixture",
+            "device_id": "a",
+            "serial": "usb-a",
+            "agent_id": "agent",
+            "issue_id": "CHE-fixture",
+            "grant_reference": "grant-a",
+        }
+        binding = {"mode": "managed", "binding_id": binding_id}
+
+        broker.maintenance(action="begin", reason="adb-restart", owner="xfer-owner-1")
+        self.refused(
+            "maintenance",
+            lambda: broker.transfer_physical(
+                principal="agent",
+                agent_id="agent",
+                issue_id="CHE-fixture",
+                run_id="run-1",
+                device_id="a",
+                binding=binding,
+                consent=consent,
+                actor="operator",
+                actor_run_id="operator-run",
+                ttl=300,
+                idempotency_key="xfer-during-maint",
+            ),
+        )
+        self.assertEqual(calls, [])
+
+        broker.maintenance(action="end", owner="xfer-owner-1")
+        transferred = broker.transfer_physical(
+            principal="agent",
+            agent_id="agent",
+            issue_id="CHE-fixture",
+            run_id="run-1",
+            device_id="a",
+            binding=binding,
+            consent=consent,
+            actor="operator",
+            actor_run_id="operator-run",
+            ttl=300,
+            idempotency_key="xfer-after-maint",
+        )
+        self.assertEqual(transferred["state"], "active")
+        self.assertEqual(calls, [("a", "usb-a")])
 
     def test_broker_kill_during_drain_wait_and_restart_recovers_with_caller_token(self):
         state_dir = Path(self.temp.name) / "kill-state"
