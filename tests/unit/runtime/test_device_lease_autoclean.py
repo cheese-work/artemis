@@ -1740,11 +1740,12 @@ class AutocleanCleanupTests(unittest.TestCase):
                     (group_reboot["lease_id"],),
                 )
 
-        # 11. Prior boot-time clock change unchanged across lease -> post-grant package uninstalls cleanly.
+        # 11. Clock correction before snapshot (install at real 14:59 with clock at 16:00,
+        #     corrected before 15:00 grant) -> must quarantine without uninstalling.
         self.now = grant_epoch
         prior_alarm = _alarm_dump(
-            last_change_clock=(grant_epoch - 3600) * 1000,
-            last_change_clock_label="2026-12-12 14:00:00.000",
+            last_change_clock=(grant_epoch - 30) * 1000,
+            last_change_clock_label="2026-12-12 14:59:30.000",
             last_change_realtime="+12s345ms",
         )
         group_prior, worker_prior = self.acquire_with_snapshot(
@@ -1756,16 +1757,16 @@ class AutocleanCleanupTests(unittest.TestCase):
             idempotency_key="prior-change",
         )
         self.now += 60
-        pkgs_prior = ["com.example.app", "com.example.post_prior"]
+        pkgs_prior = ["com.example.app", "com.example.pre_future_gap"]
         calls_prior = []
         adb_prior = self._mutable_adb(
             packages=pkgs_prior,
             dumpsys_packages={
                 "com.example.app": _dumpsys_package("com.example.app"),
-                "com.example.post_prior": _dumpsys_package(
-                    "com.example.post_prior",
-                    first_install="2026-12-12 15:00:30",
-                    last_update="2026-12-12 15:00:30",
+                "com.example.pre_future_gap": _dumpsys_package(
+                    "com.example.pre_future_gap",
+                    first_install="2026-12-12 16:00:00",
+                    last_update="2026-12-12 16:00:00",
                 ),
             },
             settings={
@@ -1775,14 +1776,139 @@ class AutocleanCleanupTests(unittest.TestCase):
             alarm_output=prior_alarm,
             calls=calls_prior,
         )
-        self.assertEqual(
-            self.release_and_maintain(group_prior, adb_side_effect=adb_prior, worker=worker_prior),
-            "verifying",
+        try:
+            self.assertEqual(
+                self.release_and_maintain(
+                    group_prior, adb_side_effect=adb_prior, worker=worker_prior
+                ),
+                "quarantine",
+            )
+            self.assertIn("com.example.pre_future_gap", pkgs_prior)
+            self.assertFalse(any(c[1][0] == "uninstall" for c in calls_prior))
+        finally:
+            with sqlite3.connect(self.path) as conn:
+                conn.execute(
+                    "UPDATE broker_groups SET state='released' WHERE lease_id=?",
+                    (group_prior["lease_id"],),
+                )
+
+        # 12. Same prior clock correction with cleanup AFTER 16:00 (so install_ts <= clean_epoch)
+        #     still quarantines because pre-snapshot clock correction makes ordering uncertain.
+        self.now = grant_epoch
+        group_prior_late, worker_prior_late = self.acquire_with_snapshot(
+            packages=["com.example.app"],
+            dumpsys_packages={"com.example.app": _dumpsys_package("com.example.app")},
+            date_output=f"{grant_epoch} +0700",
+            alarm_output=prior_alarm,
+            run_id="run-prior-change-late",
+            idempotency_key="prior-change-late",
         )
-        self.assertEqual(pkgs_prior, ["com.example.app"])
+        self.now += 3700  # 16:01:40, after apparent 16:00:00 install
+        pkgs_prior_late = ["com.example.app", "com.example.pre_future_gap_late"]
+        calls_prior_late = []
+        adb_prior_late = self._mutable_adb(
+            packages=pkgs_prior_late,
+            dumpsys_packages={
+                "com.example.app": _dumpsys_package("com.example.app"),
+                "com.example.pre_future_gap_late": _dumpsys_package(
+                    "com.example.pre_future_gap_late",
+                    first_install="2026-12-12 16:00:00",
+                    last_update="2026-12-12 16:00:00",
+                ),
+            },
+            settings={
+                ("global", "stay_on_while_plugged_in"): "3",
+                ("system", "screen_brightness"): "128",
+            },
+            alarm_output=prior_alarm,
+            calls=calls_prior_late,
+        )
+        try:
+            self.assertEqual(
+                self.release_and_maintain(
+                    group_prior_late, adb_side_effect=adb_prior_late, worker=worker_prior_late
+                ),
+                "quarantine",
+            )
+            self.assertIn("com.example.pre_future_gap_late", pkgs_prior_late)
+            self.assertFalse(any(c[1][0] == "uninstall" for c in calls_prior_late))
+        finally:
+            with sqlite3.connect(self.path) as conn:
+                conn.execute(
+                    "UPDATE broker_groups SET state='released' WHERE lease_id=?",
+                    (group_prior_late["lease_id"],),
+                )
+
+        # 13. Absent package stamped in the future relative to cleanup clock (16:00 vs 15:01)
+        #     quarantines even when current boot has zero clock changes.
+        self.now = grant_epoch
+        group_future, worker_future = self.acquire_with_snapshot(
+            packages=["com.example.app"],
+            dumpsys_packages={"com.example.app": _dumpsys_package("com.example.app")},
+            date_output=f"{grant_epoch} +0700",
+            run_id="run-future-ts",
+            idempotency_key="future-ts",
+        )
+        self.now += 60
+        pkgs_future = ["com.example.app", "com.example.future_ts"]
+        calls_future = []
+        adb_future = self._mutable_adb(
+            packages=pkgs_future,
+            dumpsys_packages={
+                "com.example.app": _dumpsys_package("com.example.app"),
+                "com.example.future_ts": _dumpsys_package(
+                    "com.example.future_ts",
+                    first_install="2026-12-12 16:00:00",
+                    last_update="2026-12-12 16:00:00",
+                ),
+            },
+            settings={
+                ("global", "stay_on_while_plugged_in"): "3",
+                ("system", "screen_brightness"): "128",
+            },
+            calls=calls_future,
+        )
+        try:
+            self.assertEqual(
+                self.release_and_maintain(
+                    group_future, adb_side_effect=adb_future, worker=worker_future
+                ),
+                "quarantine",
+            )
+            self.assertIn("com.example.future_ts", pkgs_future)
+            self.assertFalse(any(c[1][0] == "uninstall" for c in calls_future))
+        finally:
+            with sqlite3.connect(self.path) as conn:
+                conn.execute(
+                    "UPDATE broker_groups SET state='released' WHERE lease_id=?",
+                    (group_future["lease_id"],),
+                )
+
+        # 14. Prior clock correction with NO absent packages does not prevent settings cleanup.
+        self.now = grant_epoch
+        group_prior_clean, worker_prior_clean = self.acquire_with_snapshot(
+            packages=["com.example.app"],
+            dumpsys_packages={"com.example.app": _dumpsys_package("com.example.app")},
+            date_output=f"{grant_epoch} +0700",
+            alarm_output=prior_alarm,
+            run_id="run-prior-clean",
+            idempotency_key="prior-clean",
+        )
+        self.now += 60
+        adb_prior_clean = self._mutable_adb(
+            packages=["com.example.app"],
+            dumpsys_packages={"com.example.app": _dumpsys_package("com.example.app")},
+            settings={
+                ("global", "stay_on_while_plugged_in"): "3",
+                ("system", "screen_brightness"): "200",
+            },
+            alarm_output=prior_alarm,
+        )
         self.assertEqual(
-            [c[1][1] for c in calls_prior if c[1][0] == "uninstall"],
-            ["com.example.post_prior"],
+            self.release_and_maintain(
+                group_prior_clean, adb_side_effect=adb_prior_clean, worker=worker_prior_clean
+            ),
+            "verifying",
         )
 
     def test_snapshot_gap_package_before_grant_not_removed_and_quarantines(self):
@@ -1855,6 +1981,7 @@ class AutocleanCleanupTests(unittest.TestCase):
         )
         # Even if pre2 was reinstalled/updated during the lease (firstInstallTime after grant)
         # and a new package was installed, pre1 and pre2 must NEVER be uninstalled.
+        self.now += 120
         current_packages = ["com.example.pre1", "com.example.pre2", "com.example.extra"]
         dumpsys_map = {
             "com.example.pre1": _dumpsys_package(
@@ -2070,6 +2197,7 @@ class AutocleanCleanupTests(unittest.TestCase):
     def test_multi_device_rig_group_cleans_all_devices(self):
         self.now = datetime(2026, 12, 12, 15, 0, 0, tzinfo=self.ict).timestamp()
         group, worker = self.acquire_with_snapshot(device_id=None, count=2)
+        self.now += 60
         state_by_ep = {
             "usb-rig-1": {
                 "packages": ["com.example.app", "com.example.added1"],

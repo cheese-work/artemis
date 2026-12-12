@@ -1114,10 +1114,11 @@ class OwnedRecovery:
             clean_change_clock, clean_change_realtime = _parse_alarm_clock_state(
                 self._adb(group, device_id, ["shell", "dumpsys", "alarm"], remaining())
             )
-            if clean_boot_id != grant_boot_id or (
-                clean_change_clock,
-                clean_change_realtime,
-            ) != (grant_change_clock, grant_change_realtime):
+            if (
+                clean_boot_id != grant_boot_id
+                or (grant_change_clock, grant_change_realtime) != (0, "0")
+                or (clean_change_clock, clean_change_realtime) != (0, "0")
+            ):
                 raise ValueError(f"device boot or clock change detected for {device_id}")
             clean_device_epoch, clean_device_tz = _parse_device_clock(
                 self._adb(group, device_id, ["shell", "date", "+%s %z"], remaining())
@@ -1151,8 +1152,8 @@ class OwnedRecovery:
                     .replace(tzinfo=grant_tz)
                     .timestamp()
                 )
-                if install_ts <= grant_device_bound:
-                    raise ValueError(f"ambiguous or pre-grant install time for {pkg}")
+                if install_ts <= grant_device_bound or install_ts > clean_device_epoch:
+                    raise ValueError(f"ambiguous, future, or pre-grant install time for {pkg}")
                 to_uninstall.append(pkg)
             for pkg in to_uninstall:
                 if (
