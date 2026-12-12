@@ -1,10 +1,13 @@
 """D2a grant-time snapshot and rig autoclean scope tests (CHE-12516 / CHE-12410)."""
 
 from dataclasses import asdict
+import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
@@ -12,6 +15,7 @@ import threading
 import time
 import unittest
 from unittest.mock import patch
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
@@ -21,8 +25,90 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import compose
 import test_device_lease_broker as fixtures
 import test_device_lease_managed_runs as managed_fixture
-from broker import Broker, Device, DeviceRegistry, Refused, is_autoclean_scoped, process_identity
+from broker import (
+    Broker,
+    Device,
+    DeviceRegistry,
+    Refused,
+    is_autoclean_scoped,
+    process_identity,
+    validate_snapshot,
+)
 from owned_recovery import OwnedRecovery
+
+_FIXTURE_APK = ROOT / "packages/smartqa-fixture/smartqa-fixture.apk"
+_FIXTURE_SIGNER_SHA256 = "7b76b9a7d018130d9c6b752edab40c6cde27b15199853e954e3f7a0ae42b9dc4"
+
+
+def _der_tlv(tag, value):
+    length = len(value)
+    if length < 0x80:
+        len_bytes = bytes([length])
+    else:
+        raw_len = length.to_bytes((length.bit_length() + 7) // 8, "big")
+        len_bytes = bytes([0x80 | len(raw_len)]) + raw_len
+    return bytes([tag]) + len_bytes + value
+
+
+def _build_pkcs7_certs(certs_der):
+    oid = _der_tlv(0x06, b"\x2a\x86\x48\x86\xf7\x0d\x01\x07\x02")
+    signed_data = _der_tlv(
+        0x30,
+        _der_tlv(0x02, b"\x01")
+        + _der_tlv(0x31, b"")
+        + _der_tlv(0x30, _der_tlv(0x06, b"\x2a\x86\x48\x86\xf7\x0d\x01\x07\x01"))
+        + _der_tlv(0xA0, b"".join(certs_der))
+        + _der_tlv(0x31, b""),
+    )
+    return _der_tlv(0x30, oid + _der_tlv(0xA0, signed_data))
+
+
+def _u32_lp(data):
+    return struct.pack("<I", len(data)) + data
+
+
+def _build_signed_apk(certs_der, *, scheme="v2", corrupt_sig_block=False, corrupt_pkcs7=False):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("AndroidManifest.xml", b"manifest")
+        if scheme == "v1":
+            rsa = b"not-asn1" if corrupt_pkcs7 else _build_pkcs7_certs(certs_der)
+            zf.writestr("META-INF/CERT.RSA", rsa)
+    zip_bytes = buf.getvalue()
+    if scheme in ("unsigned", "v1"):
+        return zip_bytes
+    block_id = 0x7109871A if scheme == "v2" else 0xF05368C0
+    if corrupt_sig_block:
+        pair_val = struct.pack("<I", 9999) + b"\x00\x00"
+    else:
+        signers_blob = b"".join(
+            _u32_lp(
+                _u32_lp(
+                    _u32_lp(b"") + _u32_lp(_u32_lp(c)) + struct.pack("<II", 24, 35) + _u32_lp(b"")
+                )
+                + _u32_lp(b"")
+                + _u32_lp(b"")
+            )
+            for c in certs_der
+        )
+        pair_val = _u32_lp(signers_blob)
+    pair = struct.pack("<QI", 4 + len(pair_val), block_id) + pair_val
+    block_size = 8 + len(pair) + 8 + 16
+    sig_block = (
+        struct.pack("<Q", block_size - 8)
+        + pair
+        + struct.pack("<Q", block_size - 8)
+        + b"APK Sig Block 42"
+    )
+    eocd_off = zip_bytes.rfind(b"PK\x05\x06")
+    cd_off = struct.unpack_from("<I", zip_bytes, eocd_off + 16)[0]
+    new_cd_off = cd_off + len(sig_block)
+    new_eocd = (
+        zip_bytes[eocd_off : eocd_off + 16]
+        + struct.pack("<I", new_cd_off)
+        + zip_bytes[eocd_off + 20 :]
+    )
+    return zip_bytes[:cd_off] + sig_block + zip_bytes[cd_off:eocd_off] + new_eocd
 
 
 def _dumpsys_package(
@@ -50,6 +136,9 @@ def _fake_adb_responder(
     *,
     packages=None,
     dumpsys_packages=None,
+    apk_paths=None,
+    pm_path_outputs=None,
+    apk_bytes=None,
     settings=None,
     account_output=None,
     forward_output="\n",
@@ -61,6 +150,14 @@ def _fake_adb_responder(
         if dumpsys_packages is None
         else dumpsys_packages
     )
+    apk_paths = (
+        {pkg: f"/data/app/~~1/{pkg}-1==/base.apk" for pkg in packages}
+        if apk_paths is None
+        else apk_paths
+    )
+    pm_path_outputs = {} if pm_path_outputs is None else pm_path_outputs
+    default_apk = _FIXTURE_APK.read_bytes()
+    apk_bytes = {} if apk_bytes is None else apk_bytes
     default_settings = {
         ("global", "airplane_mode_on"): "0",
         ("global", "wifi_on"): "1",
@@ -85,6 +182,19 @@ def _fake_adb_responder(
             return "".join(f"package:{pkg}\n" for pkg in packages)
         if args[:3] == ["shell", "dumpsys", "package"] and len(args) == 4:
             return dumpsys_packages[args[3]]
+        if args[:3] == ["shell", "pm", "path"] and len(args) == 4:
+            pkg = args[3]
+            if pkg in pm_path_outputs:
+                return pm_path_outputs[pkg]
+            return f"package:{apk_paths[pkg]}\n"
+        if len(args) == 3 and args[0] == "pull":
+            remote_path, local_dest = args[1], Path(args[2])
+            payload = apk_bytes.get(remote_path)
+            if payload is None:
+                pkg = next((p for p, rp in apk_paths.items() if rp == remote_path), None)
+                payload = apk_bytes.get(pkg, default_apk) if pkg is not None else default_apk
+            local_dest.write_bytes(payload)
+            return f"{remote_path}: 1 file pulled.\n"
         if args[:3] == ["shell", "settings", "get"] and len(args) == 5:
             return default_settings[(args[3], args[4])] + "\n"
         if args == ["shell", "dumpsys", "account"]:
@@ -198,7 +308,7 @@ class AutocleanSnapshotTests(unittest.TestCase):
                     "versionCode": 42,
                     "firstInstallTime": "2026-12-10 08:00:00",
                     "lastUpdateTime": "2026-12-11 09:30:00",
-                    "signer": "cafe1234",
+                    "signer": _FIXTURE_SIGNER_SHA256,
                 }
             },
         )
@@ -224,6 +334,140 @@ class AutocleanSnapshotTests(unittest.TestCase):
                 "reverse": {"tcp:9000": "tcp:9001"},
             },
         )
+
+    def test_snapshot_distinguishes_certificates_with_identical_hashcode_and_supports_v1_v2_v3(
+        self,
+    ):
+        cert_a = _der_tlv(0x30, _der_tlv(0x02, b"\x01") + _der_tlv(0x02, b"\x0a"))
+        cert_b = _der_tlv(0x30, _der_tlv(0x02, b"\x01") + _der_tlv(0x02, b"\x0b"))
+        cert_c = _der_tlv(0x30, _der_tlv(0x02, b"\x01") + _der_tlv(0x02, b"\x0c"))
+        packages = ["com.example.v2", "com.example.v3", "com.example.v1", "com.example.dual"]
+        # Deliberately reuse identical 32-bit hashCode ("cafe1234") in dumpsys for all packages.
+        dumpsys_packages = {pkg: _dumpsys_package(pkg) for pkg in packages}
+        apk_paths = {pkg: f"/data/app/~~1/{pkg}/base.apk" for pkg in packages}
+        apk_bytes = {
+            "com.example.v2": _build_signed_apk([cert_a], scheme="v2"),
+            "com.example.v3": _build_signed_apk([cert_b], scheme="v3"),
+            "com.example.v1": _build_signed_apk([cert_c], scheme="v1"),
+            "com.example.dual": _build_signed_apk([cert_b, cert_a], scheme="v2"),
+        }
+        pm_path_outputs = {
+            "com.example.v2": (
+                "package:/data/app/~~1/com.example.v2/split_config.arm64_v8a.apk\n"
+                "package:/data/app/~~1/com.example.v2/base.apk\n"
+            )
+        }
+        adb = _fake_adb_responder(
+            packages=packages,
+            dumpsys_packages=dumpsys_packages,
+            apk_paths=apk_paths,
+            pm_path_outputs=pm_path_outputs,
+            apk_bytes=apk_bytes,
+        )
+        with patch.object(self.recovery, "_adb_endpoint", side_effect=adb):
+            self.take(device_id="rig-1", idempotency_key="certs-1")
+        snap = self.snapshots_in_db()[0]["snapshot"]
+        sha_a = hashlib.sha256(cert_a).hexdigest()
+        sha_b = hashlib.sha256(cert_b).hexdigest()
+        sha_c = hashlib.sha256(cert_c).hexdigest()
+        self.assertEqual(snap["packages"]["com.example.v2"]["signer"], sha_a)
+        self.assertEqual(snap["packages"]["com.example.v3"]["signer"], sha_b)
+        self.assertEqual(snap["packages"]["com.example.v1"]["signer"], sha_c)
+        self.assertEqual(
+            snap["packages"]["com.example.dual"]["signer"], ",".join(sorted([sha_a, sha_b]))
+        )
+        self.assertNotEqual(sha_a, sha_b)
+
+        # Broker validate_snapshot must reject short 32-bit Signature.hashCode strings.
+        bad_snap = json.loads(json.dumps(snap))
+        bad_snap["packages"]["com.example.v2"]["signer"] = "cafe1234"
+        with self.assertRaises(ValueError):
+            validate_snapshot(bad_snap)
+
+    def test_snapshot_multiuser_account_census_and_partial_error_rejection(self):
+        multi_user_output = (
+            "User UserInfo{0:Owner:c13}:\n"
+            "  Accounts: 2\n"
+            "    Account {name=secret.user@gmail.com, type=com.google}\n"
+            "    Account {name=work@example.com, type=com.example}\n"
+            "\n"
+            "  AccountId, Action_Type, Timestamp, Legacy_Message, Account_Type, Data\n"
+            "  Times:\n"
+            "\n"
+            "  Active Syncs: 0\n"
+            "  RegisteredServicesCache:\n"
+            "    ServiceInfo: AuthenticatorDescription {type=com.google}\n"
+            "User UserInfo{10:Work profile:1030}:\n"
+            "  Accounts: 1\n"
+            "    Account {name=corp@company.com, type=com.google}\n"
+            "\n"
+            "  Active Syncs: 0\n"
+        )
+        adb = _fake_adb_responder(account_output=multi_user_output)
+        with patch.object(self.recovery, "_adb_endpoint", side_effect=adb):
+            self.take(device_id="rig-1", idempotency_key="multiuser-ok")
+        rows = self.snapshots_in_db()
+        self.assertEqual(len(rows), 1)
+        snap = rows[0]["snapshot"]
+        self.assertEqual(snap["account_count"], 3)
+        raw_snap = json.dumps(snap)
+        self.assertNotIn("secret.user@gmail.com", raw_snap)
+        self.assertNotIn("work@example.com", raw_snap)
+        self.assertNotIn("corp@company.com", raw_snap)
+
+        with sqlite3.connect(self.path) as conn:
+            conn.execute("UPDATE broker_groups SET state='released'")
+            conn.execute("DELETE FROM broker_snapshots")
+
+        bad_account_dumps = {
+            "user_10_error": "User 0:\n  Accounts: 2\nUser 10:\n  ERROR\n",
+            "user_10_error_after_full_user_0": (
+                "User UserInfo{0:Owner:c13}:\n"
+                "  Accounts: 2\n"
+                "    Account {name=a@gmail.com, type=com.google}\n"
+                "    Account {name=b@gmail.com, type=com.example}\n"
+                "User UserInfo{10:Work:1030}:\n"
+                "  ERROR\n"
+            ),
+            "trailing_error_after_accounts": (
+                "User 0:\n"
+                "  Accounts: 1\n"
+                "    Account {name=a@gmail.com, type=com.google}\n"
+                "  Error: failed reading sync adapters\n"
+            ),
+            "truncated_account_lines": (
+                "User 0:\n  Accounts: 2\n    Account {name=only.one@gmail.com, type=com.google}\n"
+            ),
+            "missing_accounts_count": "User 0:\n  Active Syncs: 0\n",
+            "accounts_without_user_header": (
+                "  Accounts: 1\n    Account {name=a@gmail.com, type=com.google}\n"
+            ),
+            "malformed_user_header": "User broken header:\n  Accounts: 0\n",
+        }
+        for label, bad_dump in bad_account_dumps.items():
+            with self.subTest(label=label):
+                with patch.object(
+                    self.recovery,
+                    "_adb_endpoint",
+                    side_effect=_fake_adb_responder(account_output=bad_dump),
+                ):
+                    with self.assertRaises(Refused) as caught:
+                        self.take(
+                            device_id="rig-1",
+                            run_id=f"run-acc-{label}",
+                            issue_id=f"CHE-acc-{label}",
+                            idempotency_key=f"acc-{label}",
+                        )
+                    self.assertEqual(caught.exception.code, "device_busy")
+                    ticket = caught.exception.details["ticket"]
+                    self.assertEqual(ticket["state"], "queued")
+                    self.broker.cancel_ticket(
+                        ticket_id=ticket["ticket_id"],
+                        principal="agent",
+                        agent_id="agent",
+                        issue_id=ticket["issue_id"],
+                    )
+                self.assertEqual(self.snapshots_in_db(), [])
 
     def test_snapshot_failure_or_unparseable_output_never_grants_that_phone(self):
         bad_outputs = {
@@ -255,15 +499,18 @@ class AutocleanSnapshotTests(unittest.TestCase):
                     "    signatures=PackageSignatures{1 [abcd]}\n"
                 )
             },
-            "missing_signer": {
-                "dumpsys_pkg": (
-                    "Packages:\n"
-                    "  Package [com.example.app] (x):\n"
-                    "    versionCode=1 minSdk=24\n"
-                    "    firstInstallTime=2026-12-10 08:00:00\n"
-                    "    lastUpdateTime=2026-12-11 09:30:00\n"
-                    "    signatures=PackageSignatures{1 version:3, past signatures:[], signatures:[]}\n"
-                )
+            "pm_path_error": {"pm_path": "Error: failed to resolve path\n"},
+            "pm_path_empty": {"pm_path": "\n"},
+            "pm_path_traversal": {"pm_path": "package:/data/app/../evil.apk\n"},
+            "pm_path_relative": {"pm_path": "package:base.apk\n"},
+            "pull_empty_file": {"apk_bytes": b""},
+            "invalid_apk_zip": {"apk_bytes": b"not-a-zip"},
+            "unsigned_apk": {"apk_bytes": _build_signed_apk([], scheme="unsigned")},
+            "corrupt_v2_sig_block": {
+                "apk_bytes": _build_signed_apk([], scheme="v2", corrupt_sig_block=True)
+            },
+            "corrupt_v1_pkcs7": {
+                "apk_bytes": _build_signed_apk([], scheme="v1", corrupt_pkcs7=True)
             },
             "unparseable_setting": {"setting_wifi": "Failure calling service settings\n"},
             "unparseable_account": {"account": "Can't find service: account\n"},
@@ -286,6 +533,11 @@ class AutocleanSnapshotTests(unittest.TestCase):
                             return _fault["shell_pm"]
                         if args[:3] == ["shell", "dumpsys", "package"] and "dumpsys_pkg" in _fault:
                             return _fault["dumpsys_pkg"]
+                        if args[:3] == ["shell", "pm", "path"] and "pm_path" in _fault:
+                            return _fault["pm_path"]
+                        if len(args) == 3 and args[0] == "pull" and "apk_bytes" in _fault:
+                            Path(args[2]).write_bytes(_fault["apk_bytes"])
+                            return "pulled\n"
                         if (
                             args == ["shell", "settings", "get", "global", "wifi_on"]
                             and "setting_wifi" in _fault

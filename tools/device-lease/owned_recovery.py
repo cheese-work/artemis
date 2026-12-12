@@ -7,15 +7,20 @@ releases a device.
 """
 
 from datetime import datetime
+import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import select
 import signal
 import sqlite3
+import struct
 import subprocess
+import tempfile
 import time
+import zipfile
+import zlib
 
 from broker import process_identity
 from recovery import validate_app_change_sequence, validate_change
@@ -39,6 +44,224 @@ DETECT_ONLY_SETTINGS = {
 _PACKAGE_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+")
 _SETTING_VALUE_RE = re.compile(r"-?\d+(?:\.\d+)?")
 _TIME_RE = r"\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}"
+_APK_SIG_BLOCK_MAGIC = b"APK Sig Block 42"
+_APK_SIG_V2_ID = 0x7109871A
+_APK_SIG_V3_ID = 0xF05368C0
+_APK_V1_SIG_RE = re.compile(r"^META-INF/[^/]+\.(?:RSA|DSA|EC)$", re.IGNORECASE)
+_PKCS7_SIGNED_DATA_OID = b"\x2a\x86\x48\x86\xf7\x0d\x01\x07\x02"
+_USER_HEADER_RE = re.compile(r"^User\s+(?:UserInfo\{(\d+):[^}]+\}|(\d+))\s*:\s*$")
+_ACCOUNTS_COUNT_RE = re.compile(r"^\s*Accounts:\s*(\d+)\s*$")
+_ACCOUNT_ENTRY_RE = re.compile(r"^\s*Account\s+\{.*\}\s*$")
+_ACCOUNT_ERROR_RE = re.compile(
+    r"^\s*(?:ERROR\b|Error:|Exception\b|Failure\b|Can't find service:|java\.|android\.)",
+    re.IGNORECASE,
+)
+
+
+def _read_der_tlv(buf, offset):
+    if offset >= len(buf):
+        raise ValueError("truncated DER element")
+    start = offset
+    tag = buf[offset]
+    offset += 1
+    if tag & 0x1F == 0x1F or offset >= len(buf):
+        raise ValueError("unsupported or truncated DER tag")
+    length = buf[offset]
+    offset += 1
+    if length & 0x80:
+        num_octets = length & 0x7F
+        if num_octets == 0 or num_octets > 4 or offset + num_octets > len(buf):
+            raise ValueError("invalid DER length")
+        length = int.from_bytes(buf[offset : offset + num_octets], "big")
+        offset += num_octets
+    end = offset + length
+    if end > len(buf):
+        raise ValueError("truncated DER value")
+    return tag, buf[offset:end], buf[start:end], end
+
+
+def _parse_pkcs7_certs(pkcs7_bytes):
+    tag, content, _, end = _read_der_tlv(pkcs7_bytes, 0)
+    if tag != 0x30 or end != len(pkcs7_bytes):
+        raise ValueError("invalid PKCS#7 ContentInfo")
+    pos = 0
+    oid_tag, oid, _, pos = _read_der_tlv(content, pos)
+    if oid_tag != 0x06 or oid != _PKCS7_SIGNED_DATA_OID:
+        raise ValueError("not PKCS#7 SignedData")
+    wrap_tag, wrap_val, _, pos = _read_der_tlv(content, pos)
+    if wrap_tag != 0xA0 or pos != len(content):
+        raise ValueError("invalid PKCS#7 SignedData wrapper")
+    sd_tag, sd_val, _, sd_end = _read_der_tlv(wrap_val, 0)
+    if sd_tag != 0x30 or sd_end != len(wrap_val):
+        raise ValueError("invalid PKCS#7 SignedData sequence")
+    sp = 0
+    digests = []
+    while sp < len(sd_val):
+        ctag, cval, _, sp = _read_der_tlv(sd_val, sp)
+        if ctag == 0xA0:
+            cp = 0
+            while cp < len(cval):
+                cert_tag, _, cert_raw, cp = _read_der_tlv(cval, cp)
+                if cert_tag != 0x30:
+                    raise ValueError("invalid X.509 certificate in PKCS#7")
+                digests.append(hashlib.sha256(cert_raw).hexdigest())
+    if not digests:
+        raise ValueError("missing certificates in PKCS#7")
+    return digests
+
+
+def _parse_v2_v3_signer_certs(block_bytes):
+    if len(block_bytes) < 4:
+        raise ValueError("truncated APK v2/v3 block")
+    signers_len = struct.unpack_from("<I", block_bytes, 0)[0]
+    if signers_len == 0 or 4 + signers_len != len(block_bytes):
+        raise ValueError("invalid APK v2/v3 signers length")
+    digests = []
+    spos = 4
+    while spos < len(block_bytes):
+        if spos + 4 > len(block_bytes):
+            raise ValueError("truncated APK signer prefix")
+        signer_len = struct.unpack_from("<I", block_bytes, spos)[0]
+        spos += 4
+        if signer_len < 4 or spos + signer_len > len(block_bytes):
+            raise ValueError("invalid APK signer length")
+        signer = block_bytes[spos : spos + signer_len]
+        spos += signer_len
+        sd_len = struct.unpack_from("<I", signer, 0)[0]
+        if sd_len < 8 or 4 + sd_len > len(signer):
+            raise ValueError("invalid APK signed_data length")
+        sd = signer[4 : 4 + sd_len]
+        dig_len = struct.unpack_from("<I", sd, 0)[0]
+        if 8 + dig_len > len(sd):
+            raise ValueError("invalid APK digests length")
+        certs_len = struct.unpack_from("<I", sd, 4 + dig_len)[0]
+        cpos = 8 + dig_len
+        certs_end = cpos + certs_len
+        if certs_len == 0 or certs_end > len(sd):
+            raise ValueError("invalid APK certificates length")
+        signer_certs = []
+        while cpos < certs_end:
+            if cpos + 4 > certs_end:
+                raise ValueError("truncated APK certificate prefix")
+            cert_len = struct.unpack_from("<I", sd, cpos)[0]
+            cpos += 4
+            if cert_len == 0 or cpos + cert_len > certs_end:
+                raise ValueError("invalid APK certificate length")
+            cert_der = sd[cpos : cpos + cert_len]
+            cpos += cert_len
+            ctag, _, _, cend = _read_der_tlv(cert_der, 0)
+            if ctag != 0x30 or cend != len(cert_der):
+                raise ValueError("invalid DER certificate in APK signature block")
+            signer_certs.append(hashlib.sha256(cert_der).hexdigest())
+        digests.append(signer_certs[0])
+    if not digests:
+        raise ValueError("no signers in APK v2/v3 block")
+    return digests
+
+
+def _find_apk_signing_blocks(fh, file_size):
+    tail_size = min(file_size, 65535 + 22)
+    if tail_size < 22:
+        raise ValueError("truncated APK")
+    fh.seek(file_size - tail_size)
+    tail = fh.read(tail_size)
+    cd_off = None
+    eocd_pos = 0
+    search_end = len(tail)
+    while True:
+        pos = tail.rfind(b"PK\x05\x06", 0, search_end)
+        if pos < 0:
+            raise ValueError("missing ZIP EOCD")
+        if pos + 22 <= len(tail):
+            comment_len = struct.unpack_from("<H", tail, pos + 20)[0]
+            if pos + 22 + comment_len == len(tail):
+                cd_off = struct.unpack_from("<I", tail, pos + 16)[0]
+                eocd_pos = pos
+                break
+        search_end = pos
+    if cd_off == 0xFFFFFFFF or cd_off > file_size - tail_size + eocd_pos:
+        raise ValueError("invalid ZIP central directory offset")
+    if cd_off < 24:
+        return {}
+    fh.seek(cd_off - 24)
+    footer = fh.read(24)
+    if len(footer) != 24 or footer[8:] != _APK_SIG_BLOCK_MAGIC:
+        return {}
+    size_footer = struct.unpack_from("<Q", footer, 0)[0]
+    if size_footer < 24 or cd_off < 8 + size_footer:
+        raise ValueError("corrupt APK signing block size")
+    block_start = cd_off - 8 - size_footer
+    fh.seek(block_start)
+    block = fh.read(cd_off - block_start)
+    size_header = struct.unpack_from("<Q", block, 0)[0]
+    if size_header != size_footer:
+        raise ValueError("mismatched APK signing block sizes")
+    blocks = {}
+    pos = 8
+    end_pairs = len(block) - 24
+    while pos < end_pairs:
+        if pos + 12 > end_pairs:
+            raise ValueError("truncated APK signing block pair")
+        pair_len, pair_id = struct.unpack_from("<QI", block, pos)
+        if pair_len < 4 or pos + 8 + pair_len > end_pairs:
+            raise ValueError("invalid APK signing block pair length")
+        pair_val = block[pos + 12 : pos + 8 + pair_len]
+        if pair_id in (_APK_SIG_V2_ID, _APK_SIG_V3_ID):
+            if pair_id in blocks:
+                raise ValueError("duplicate APK signing scheme block")
+            blocks[pair_id] = pair_val
+        pos += 8 + pair_len
+    return blocks
+
+
+def _apk_signer_sha256s(apk_path):
+    path = Path(apk_path)
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            file_size = path.stat().st_size
+            with path.open("rb") as fh:
+                blocks = _find_apk_signing_blocks(fh, file_size)
+            if _APK_SIG_V3_ID in blocks:
+                digests = _parse_v2_v3_signer_certs(blocks[_APK_SIG_V3_ID])
+            elif _APK_SIG_V2_ID in blocks:
+                digests = _parse_v2_v3_signer_certs(blocks[_APK_SIG_V2_ID])
+            else:
+                v1_entries = [name for name in zf.namelist() if _APK_V1_SIG_RE.fullmatch(name)]
+                if not v1_entries:
+                    raise ValueError(f"unsigned APK: {path}")
+                digests = []
+                for entry in sorted(v1_entries):
+                    digests.extend(_parse_pkcs7_certs(zf.read(entry)))
+    except (zipfile.BadZipFile, struct.error, EOFError, zlib.error) as exc:
+        raise ValueError(f"corrupt APK: {path}") from exc
+    if not digests:
+        raise ValueError(f"no signing certificate found in {path}")
+    return ",".join(sorted(set(digests)))
+
+
+def _parse_pm_paths(pm_output, package):
+    paths = []
+    for raw_line in pm_output.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if not line.startswith("package:"):
+            raise ValueError(f"invalid package path output for {package}")
+        remote_path = line[len("package:") :].strip()
+        if (
+            not remote_path
+            or not remote_path.startswith("/")
+            or any(ch.isspace() for ch in remote_path)
+            or ".." in PurePosixPath(remote_path).parts
+        ):
+            raise ValueError(f"unsafe package path for {package}")
+        paths.append(remote_path)
+    if not paths:
+        raise ValueError(f"missing package path for {package}")
+    for path in paths:
+        if PurePosixPath(path).name == "base.apk":
+            return path
+    return paths[0]
 
 
 def _parse_package_snapshot(dumpsys_text, package):
@@ -49,7 +272,6 @@ def _parse_package_snapshot(dumpsys_text, package):
     version_code = None
     first_install = None
     last_update = None
-    signer = None
     for raw_line in dumpsys_text.splitlines():
         stripped = raw_line.strip()
         if not stripped:
@@ -84,27 +306,81 @@ def _parse_package_snapshot(dumpsys_text, package):
             if m_last:
                 dt = datetime.strptime(" ".join(m_last.group(1).split()), "%Y-%m-%d %H:%M:%S")
                 last_update = dt.strftime("%Y-%m-%d %H:%M:%S")
-        if signer is None and "PackageSignatures{" in stripped:
-            m_sig = re.search(r"(?<!past )signatures:\[([^\]]+)\]", stripped)
-            if m_sig is None and "signatures:[" not in stripped:
-                m_sig = re.search(r"PackageSignatures\{[^}]*\[([^\]]+)\]", stripped)
-            if m_sig and m_sig.group(1).strip():
-                signer = m_sig.group(1).strip()
-    if version_code is None or first_install is None or last_update is None or signer is None:
+    if version_code is None or first_install is None or last_update is None:
         raise ValueError(f"incomplete package snapshot for {package}")
     return {
         "versionCode": version_code,
         "firstInstallTime": first_install,
         "lastUpdateTime": last_update,
-        "signer": signer,
     }
 
 
 def _parse_account_count(dumpsys_text):
-    counts = re.findall(r"^\s*Accounts:\s*(\d+)\s*$", dumpsys_text, flags=re.MULTILINE)
-    if not counts:
+    total = 0
+    seen_users = set()
+    in_user = False
+    declared_count = None
+    observed_accounts = 0
+    accounts_indent = 0
+    in_accounts_block = False
+
+    def finalize_user():
+        nonlocal total
+        if not in_user:
+            return
+        if declared_count is None or observed_accounts != declared_count:
+            raise ValueError("incomplete user section in account census")
+        total += declared_count
+
+    for raw_line in dumpsys_text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        if _ACCOUNT_ERROR_RE.match(raw_line):
+            raise ValueError("error in account census")
+        user_match = _USER_HEADER_RE.match(raw_line) if indent == 0 else None
+        if user_match:
+            finalize_user()
+            user_id = user_match.group(1) or user_match.group(2)
+            if user_id in seen_users:
+                raise ValueError("duplicate user section in account census")
+            seen_users.add(user_id)
+            in_user = True
+            declared_count = None
+            observed_accounts = 0
+            accounts_indent = 0
+            in_accounts_block = False
+            continue
+        if indent == 0 and stripped.startswith("User"):
+            raise ValueError("malformed user header in account census")
+        if not in_user:
+            raise ValueError("unexpected output before user section in account census")
+        count_match = _ACCOUNTS_COUNT_RE.match(raw_line)
+        if count_match:
+            if declared_count is not None:
+                raise ValueError("duplicate Accounts line in user section")
+            declared_count = int(count_match.group(1))
+            accounts_indent = indent
+            in_accounts_block = True
+            continue
+        if in_accounts_block:
+            if indent > accounts_indent and _ACCOUNT_ENTRY_RE.match(raw_line):
+                observed_accounts += 1
+                if declared_count is None or observed_accounts > declared_count:
+                    raise ValueError("account count mismatch in user section")
+                continue
+            if stripped.startswith("Account {"):
+                raise ValueError("malformed account entry in user section")
+            if declared_count is None or observed_accounts != declared_count:
+                raise ValueError("incomplete accounts list in user section")
+            in_accounts_block = False
+        elif stripped.startswith("Account {"):
+            raise ValueError("unexpected account entry outside Accounts section")
+    finalize_user()
+    if not seen_users:
         raise ValueError("unparseable account census")
-    return sum(int(count) for count in counts)
+    return total
 
 
 def _active_package_version_code(dumpsys_text, package):
@@ -269,7 +545,7 @@ class OwnedRecovery:
         endpoint = next(d["endpoint"] for d in group["devices"] if d["device_id"] == device)
         return self._parse_forwards_output(data, device, endpoint, direction)
 
-    def snapshot(self, device_id, endpoint, *, timeout=15):
+    def snapshot(self, device_id, endpoint, *, timeout=60):
         """Capture grant-time device state; fail closed on any failed or partial read."""
         deadline = self.monotonic() + timeout
 
@@ -296,7 +572,17 @@ class OwnedRecovery:
         packages = {}
         for pkg in sorted(set(package_names)):
             dump = self._adb_endpoint(endpoint, ["shell", "dumpsys", "package", pkg], remaining())
-            packages[pkg] = _parse_package_snapshot(dump, pkg)
+            pkg_info = _parse_package_snapshot(dump, pkg)
+            remote_apk = _parse_pm_paths(
+                self._adb_endpoint(endpoint, ["shell", "pm", "path", pkg], remaining()), pkg
+            )
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                local_apk = Path(tmp_dir) / "base.apk"
+                self._adb_endpoint(endpoint, ["pull", remote_apk, str(local_apk)], remaining())
+                if not local_apk.is_file() or local_apk.stat().st_size == 0:
+                    raise ValueError(f"failed to pull apk for {pkg}")
+                pkg_info["signer"] = _apk_signer_sha256s(local_apk)
+            packages[pkg] = pkg_info
         settings = {}
         for key, (namespace, name) in DETECT_ONLY_SETTINGS.items():
             raw = self._adb_endpoint(

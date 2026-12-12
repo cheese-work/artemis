@@ -98,6 +98,7 @@ _SNAPSHOT_SETTINGS = frozenset(
     }
 )
 _SNAPSHOT_SETTING_RE = re.compile(r"-?\d+(?:\.\d+)?")
+_SNAPSHOT_SIGNER_RE = re.compile(r"[0-9a-f]{64}(?:,[0-9a-f]{64})*")
 _SNAPSHOT_ERRORS = (
     OSError,
     ValueError,
@@ -164,7 +165,7 @@ def validate_snapshot(snapshot):
             or type(info["versionCode"]) is not int
             or info["versionCode"] < 0
             or not isinstance(info["signer"], str)
-            or not info["signer"].strip()
+            or not _SNAPSHOT_SIGNER_RE.fullmatch(info["signer"])
         ):
             raise ValueError("invalid package entry in snapshot")
         for key in ("firstInstallTime", "lastUpdateTime"):
