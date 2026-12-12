@@ -366,6 +366,7 @@ class MaintenanceBarrierTests(unittest.TestCase):
             worker.join(timeout=2.0)
         self.assertNotIn("error", begin_outcome)
         self.assertTrue(begin_outcome["result"]["active"])
+        barrier_owner = begin_outcome["result"]["owner"]
 
         # Acquire during barrier is refused with maintenance and creates no ticket/grant.
         self.refused(
@@ -419,7 +420,7 @@ class MaintenanceBarrierTests(unittest.TestCase):
         )
 
         # End maintenance -> queued ticket gets offered and offered ticket can be claimed.
-        ended = self.broker.maintenance(action="end")
+        ended = self.broker.maintenance(action="end", owner=barrier_owner)
         self.assertFalse(ended["active"])
         self.assertEqual(
             self.broker.ticket_status(
@@ -586,7 +587,9 @@ class MaintenanceBarrierTests(unittest.TestCase):
                 timeout=10,
             )
             self.assertEqual(done.returncode, 0, done.stderr)
-            self.assertTrue(json.loads(done.stdout)["active"])
+            begun_payload = json.loads(done.stdout)
+            self.assertTrue(begun_payload["active"])
+            barrier_owner = begun_payload["owner"]
         finally:
             ctrl1.shutdown()
             server1.shutdown()
@@ -606,6 +609,7 @@ class MaintenanceBarrierTests(unittest.TestCase):
         try:
             status = rpc(ctrl_sock, {"op": "maintenance", "args": {"action": "status"}})
             self.assertTrue(status["active"])
+            self.assertNotIn("owner", status)
             acq_valid = subprocess.run(
                 [
                     sys.executable,
@@ -637,7 +641,26 @@ class MaintenanceBarrierTests(unittest.TestCase):
             self.assertEqual(acq_valid.returncode, 1)
             self.assertEqual(json.loads(acq_valid.stdout)["code"], "maintenance")
 
-            # End maintenance via control CLI, then acquire succeeds.
+            # Wrong-owner or ownerless end after restart is refused; barrier stays active.
+            wrong_end = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "tools/device-lease/device-lease"),
+                    "--control-socket",
+                    str(ctrl_sock),
+                    "maintenance",
+                    "end",
+                    "--owner",
+                    "other-caller",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(wrong_end.returncode, 1)
+            self.assertEqual(json.loads(wrong_end.stdout)["code"], "maintenance_not_yours")
+
+            # End maintenance via control CLI with the persisted owner, then acquire succeeds.
             end_done = subprocess.run(
                 [
                     sys.executable,
@@ -646,6 +669,8 @@ class MaintenanceBarrierTests(unittest.TestCase):
                     str(ctrl_sock),
                     "maintenance",
                     "end",
+                    "--owner",
+                    barrier_owner,
                 ],
                 capture_output=True,
                 text=True,
@@ -805,7 +830,10 @@ class MaintenanceBarrierTests(unittest.TestCase):
                 try:
                     outcome["begin"] = rpc(
                         ctrl_sock,
-                        {"op": "maintenance", "args": {"action": "begin", "timeout": 3.0}},
+                        {
+                            "op": "maintenance",
+                            "args": {"action": "begin", "timeout": 3.0, "owner": "caller-1"},
+                        },
                     )
                 except BaseException as exc:
                     outcome["error"] = exc
@@ -814,9 +842,16 @@ class MaintenanceBarrierTests(unittest.TestCase):
 
             worker = threading.Thread(target=call_begin)
             worker.start()
-            # Let begin enter its wait loop, then end maintenance concurrently on ControlServer.
+            # Let begin enter its wait loop: an unowned or other-caller end is refused,
+            # while the owning caller ending interrupts begin cleanly.
             self.assertFalse(done.wait(0.1))
-            ended = rpc(ctrl_sock, {"op": "maintenance", "args": {"action": "end"}})
+            other_end = rpc(
+                ctrl_sock, {"op": "maintenance", "args": {"action": "end", "owner": "caller-2"}}
+            )
+            self.assertEqual(other_end["code"], "maintenance_not_yours")
+            ended = rpc(
+                ctrl_sock, {"op": "maintenance", "args": {"action": "end", "owner": "caller-1"}}
+            )
             self.assertFalse(ended["active"])
             # Now drain the verifying group and verify begin fails instead of returning active=False.
             verified = rpc(
@@ -900,7 +935,9 @@ class MaintenanceBarrierTests(unittest.TestCase):
                 )
 
             # Once maintenance ends, recover-quarantine is allowed again.
-            ended = rpc(ctrl_sock, {"op": "maintenance", "args": {"action": "end"}})
+            ended = rpc(
+                ctrl_sock, {"op": "maintenance", "args": {"action": "end", "owner": begun["owner"]}}
+            )
             self.assertFalse(ended["active"])
             recovered = rpc(
                 ctrl_sock,
@@ -921,6 +958,95 @@ class MaintenanceBarrierTests(unittest.TestCase):
             t_b.join(timeout=5)
             ctrl.server_close()
             server.server_close()
+
+    def test_two_callers_cannot_overlap_or_clear_each_others_barrier(self):
+        state = Path(self.temp.name) / "two-state"
+        ctrl_sock = Path(self.temp.name) / "two-ctrl/control.sock"
+
+        server1 = BrokerServer(state, self.broker)
+        ctrl1 = ControlServer(ctrl_sock, self.broker)
+        t_b1 = threading.Thread(target=server1.serve_forever, kwargs={"poll_interval": 0.01})
+        t_c1 = threading.Thread(target=ctrl1.serve_forever, kwargs={"poll_interval": 0.01})
+        t_b1.start()
+        t_c1.start()
+        try:
+            watchdog = rpc(
+                ctrl_sock,
+                {"op": "maintenance", "args": {"action": "begin", "timeout": 1.0}},
+            )
+            self.assertTrue(watchdog["active"])
+            watchdog_owner = watchdog["owner"]
+
+            # A second caller cannot begin while watchdog holds the barrier (and failed begin
+            # must NOT clear watchdog's barrier).
+            switch_try = rpc(
+                ctrl_sock,
+                {"op": "maintenance", "args": {"action": "begin", "timeout": 0.05}},
+            )
+            self.assertEqual(switch_try["code"], "maintenance_timeout")
+            self.assertTrue(
+                rpc(ctrl_sock, {"op": "maintenance", "args": {"action": "status"}})["active"]
+            )
+
+            # A second caller cannot end watchdog's barrier without watchdog's owner token.
+            for bad_args in ({"action": "end"}, {"action": "end", "owner": "switch-caller"}):
+                resp = rpc(ctrl_sock, {"op": "maintenance", "args": bad_args})
+                self.assertEqual(resp["code"], "maintenance_not_yours")
+            self.assertTrue(
+                rpc(ctrl_sock, {"op": "maintenance", "args": {"action": "status"}})["active"]
+            )
+        finally:
+            ctrl1.shutdown()
+            server1.shutdown()
+            t_c1.join(timeout=5)
+            t_b1.join(timeout=5)
+            ctrl1.server_close()
+            server1.server_close()
+
+        # After broker restart, exclusivity and holder validation still apply.
+        restarted = self.new_broker()
+        server2 = BrokerServer(state, restarted)
+        ctrl2 = ControlServer(ctrl_sock, restarted)
+        t_b2 = threading.Thread(target=server2.serve_forever, kwargs={"poll_interval": 0.01})
+        t_c2 = threading.Thread(target=ctrl2.serve_forever, kwargs={"poll_interval": 0.01})
+        t_b2.start()
+        t_c2.start()
+        try:
+            switch_after_restart = rpc(
+                ctrl_sock,
+                {"op": "maintenance", "args": {"action": "begin", "timeout": 0.05}},
+            )
+            self.assertEqual(switch_after_restart["code"], "maintenance_timeout")
+            wrong_end = rpc(
+                ctrl_sock,
+                {"op": "maintenance", "args": {"action": "end", "owner": "switch-caller"}},
+            )
+            self.assertEqual(wrong_end["code"], "maintenance_not_yours")
+
+            # Watchdog ending its own barrier reopens maintenance for switch.
+            ended = rpc(
+                ctrl_sock,
+                {"op": "maintenance", "args": {"action": "end", "owner": watchdog_owner}},
+            )
+            self.assertFalse(ended["active"])
+            switch_ok = rpc(
+                ctrl_sock,
+                {"op": "maintenance", "args": {"action": "begin", "timeout": 1.0}},
+            )
+            self.assertTrue(switch_ok["active"])
+            self.assertNotEqual(switch_ok["owner"], watchdog_owner)
+            switch_end = rpc(
+                ctrl_sock,
+                {"op": "maintenance", "args": {"action": "end", "owner": switch_ok["owner"]}},
+            )
+            self.assertFalse(switch_end["active"])
+        finally:
+            ctrl2.shutdown()
+            server2.shutdown()
+            t_c2.join(timeout=5)
+            t_b2.join(timeout=5)
+            ctrl2.server_close()
+            server2.server_close()
 
 
 if __name__ == "__main__":

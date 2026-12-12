@@ -280,7 +280,6 @@ class Broker:
         self.startup_io = startup_io
         self.avd_grants = avd_grants
         self.snapshot_io = snapshot_io
-        self._maintenance_begin_lock = threading.Lock()
         if recovery_io is not None:
             self._text(recovery_owner, ops_issue)
 
@@ -1009,33 +1008,40 @@ class Broker:
             ).fetchall()
         ]
 
-    def maintenance(self, *, action, timeout=300, reason=None):
+    def maintenance(self, *, action, timeout=300, reason=None, owner=None):
         """Leader control plane: begin, end, or read the persisted maintenance barrier."""
         if action not in {"begin", "end", "status"}:
             raise Refused("invalid_request")
         if reason is not None:
             self._text(reason)
+        if owner is not None:
+            self._text(owner)
         if action == "status":
             with self.transaction(allow_audit_failure=True) as (conn, now):
                 return self._maintenance_state(conn)
         if action == "end":
             with self.transaction(allow_audit_failure=True) as (conn, now):
-                conn.execute(
-                    "INSERT INTO broker_maintenance VALUES (1,0,?,NULL,NULL) "
-                    "ON CONFLICT(singleton) DO UPDATE SET active=0, updated_at=excluded.updated_at, "
-                    "reason=NULL, owner=NULL",
-                    (now,),
-                )
-                audit.enqueue(
-                    conn,
-                    "maintenance_end",
-                    now,
-                    agent="control",
-                    run_id="control",
-                    issue="maintenance",
-                    devices=[],
-                )
-                self._schedule(conn, now)
+                current = conn.execute(
+                    "SELECT active, owner FROM broker_maintenance WHERE singleton=1"
+                ).fetchone()
+                if current is not None and current["active"]:
+                    if owner is None or owner != current["owner"]:
+                        raise Refused("maintenance_not_yours")
+                    conn.execute(
+                        "UPDATE broker_maintenance SET active=0, updated_at=?, reason=NULL, "
+                        "owner=NULL WHERE singleton=1",
+                        (now,),
+                    )
+                    audit.enqueue(
+                        conn,
+                        "maintenance_end",
+                        now,
+                        agent="control",
+                        run_id="control",
+                        issue="maintenance",
+                        devices=[],
+                    )
+                    self._schedule(conn, now)
                 return self._maintenance_state(conn)
         if (
             isinstance(timeout, bool)
@@ -1045,128 +1051,82 @@ class Broker:
         ):
             raise Refused("invalid_request")
 
+        token = owner if owner is not None else uuid.uuid4().hex
         deadline = self.monotonic() + timeout
-        if not self._maintenance_begin_lock.acquire(timeout=max(0.0, timeout)):
-            raise Refused("maintenance_timeout")
-        owner = uuid.uuid4().hex
-        was_active = False
-        prev_reason = None
-        prev_owner = None
+        acquired_owner = False
         settled = False
         try:
-            with self.transaction(allow_audit_failure=True) as (conn, now):
-                self._expire(conn, now)
-                prev_row = conn.execute(
-                    "SELECT active, reason, owner FROM broker_maintenance WHERE singleton=1"
-                ).fetchone()
-                if prev_row is not None:
-                    was_active = bool(prev_row["active"])
-                    prev_reason = prev_row["reason"]
-                    prev_owner = prev_row["owner"]
-                conn.execute(
-                    "INSERT INTO broker_maintenance VALUES (1,1,?,?,?) "
-                    "ON CONFLICT(singleton) DO UPDATE SET active=1, updated_at=excluded.updated_at, "
-                    "reason=excluded.reason, owner=excluded.owner",
-                    (now, reason, owner),
-                )
-                busy = self._in_flight_groups(conn)
-                if not busy:
-                    audit.enqueue(
-                        conn,
-                        "maintenance_begin",
-                        now,
-                        agent="control",
-                        run_id="control",
-                        issue="maintenance",
-                        devices=[],
-                        reason=reason,
-                    )
-                    settled = True
-                    return self._maintenance_state(conn)
-                if timeout == 0 or self._mono >= deadline:
-                    conn.execute(
-                        "INSERT INTO broker_maintenance VALUES (1,?,?,?,?) "
-                        "ON CONFLICT(singleton) DO UPDATE SET active=excluded.active, "
-                        "updated_at=excluded.updated_at, reason=excluded.reason, "
-                        "owner=excluded.owner",
-                        (int(was_active), now, prev_reason, prev_owner),
-                    )
-                    audit.enqueue(
-                        conn,
-                        "maintenance_timeout",
-                        now,
-                        agent="control",
-                        run_id="control",
-                        issue="maintenance",
-                        devices=[],
-                        in_flight=busy,
-                    )
-                    settled = True
-                    raise Refused("maintenance_timeout", in_flight=busy)
-
             while True:
-                remaining = deadline - self._mono
-                if remaining > 0:
-                    time.sleep(min(0.05, remaining))
                 with self.transaction(allow_audit_failure=True) as (conn, now):
                     self._expire(conn, now)
                     current = conn.execute(
                         "SELECT active, owner FROM broker_maintenance WHERE singleton=1"
                     ).fetchone()
-                    if current is None or not current["active"] or current["owner"] != owner:
+                    if not acquired_owner:
+                        if current is not None and current["active"]:
+                            if timeout == 0 or self._mono >= deadline:
+                                settled = True
+                                raise Refused("maintenance_timeout")
+                        else:
+                            conn.execute(
+                                "INSERT INTO broker_maintenance VALUES (1,1,?,?,?) "
+                                "ON CONFLICT(singleton) DO UPDATE SET active=1, "
+                                "updated_at=excluded.updated_at, reason=excluded.reason, "
+                                "owner=excluded.owner",
+                                (now, reason, token),
+                            )
+                            acquired_owner = True
+                    elif current is None or not current["active"] or current["owner"] != token:
                         settled = True
                         raise Refused("maintenance_interrupted")
-                    busy = self._in_flight_groups(conn)
-                    if not busy:
-                        audit.enqueue(
-                            conn,
-                            "maintenance_begin",
-                            now,
-                            agent="control",
-                            run_id="control",
-                            issue="maintenance",
-                            devices=[],
-                            reason=reason,
-                        )
-                        settled = True
-                        state = self._maintenance_state(conn)
-                        if not state["active"]:
-                            raise Refused("maintenance_interrupted")
-                        return state
-                    if self._mono >= deadline:
-                        conn.execute(
-                            "INSERT INTO broker_maintenance VALUES (1,?,?,?,?) "
-                            "ON CONFLICT(singleton) DO UPDATE SET active=excluded.active, "
-                            "updated_at=excluded.updated_at, reason=excluded.reason, "
-                            "owner=excluded.owner",
-                            (int(was_active), now, prev_reason, prev_owner),
-                        )
-                        audit.enqueue(
-                            conn,
-                            "maintenance_timeout",
-                            now,
-                            agent="control",
-                            run_id="control",
-                            issue="maintenance",
-                            devices=[],
-                            in_flight=busy,
-                        )
-                        settled = True
-                        raise Refused("maintenance_timeout", in_flight=busy)
-        finally:
-            try:
-                if not settled and not was_active:
-                    try:
-                        with self.transaction(allow_audit_failure=True) as (conn, now):
+
+                    if acquired_owner:
+                        busy = self._in_flight_groups(conn)
+                        if not busy:
+                            audit.enqueue(
+                                conn,
+                                "maintenance_begin",
+                                now,
+                                agent="control",
+                                run_id="control",
+                                issue="maintenance",
+                                devices=[],
+                                reason=reason,
+                            )
+                            settled = True
+                            return dict(self._maintenance_state(conn), owner=token)
+                        if timeout == 0 or self._mono >= deadline:
                             conn.execute(
                                 "UPDATE broker_maintenance SET active=0, updated_at=?, "
                                 "reason=NULL, owner=NULL WHERE singleton=1 AND owner=?",
-                                (now, owner),
+                                (now, token),
                             )
-                    except (OSError, sqlite3.Error, Refused):
-                        pass
-            finally:
-                self._maintenance_begin_lock.release()
+                            audit.enqueue(
+                                conn,
+                                "maintenance_timeout",
+                                now,
+                                agent="control",
+                                run_id="control",
+                                issue="maintenance",
+                                devices=[],
+                                in_flight=busy,
+                            )
+                            settled = True
+                            raise Refused("maintenance_timeout", in_flight=busy)
+                remaining = deadline - self._mono
+                if remaining > 0:
+                    time.sleep(min(0.05, remaining))
+        finally:
+            if acquired_owner and not settled:
+                try:
+                    with self.transaction(allow_audit_failure=True) as (conn, now):
+                        conn.execute(
+                            "UPDATE broker_maintenance SET active=0, updated_at=?, "
+                            "reason=NULL, owner=NULL WHERE singleton=1 AND owner=?",
+                            (now, token),
+                        )
+                except (OSError, sqlite3.Error, Refused):
+                    pass
 
     @staticmethod
     def _text(*values):

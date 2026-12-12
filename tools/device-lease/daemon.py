@@ -267,6 +267,7 @@ def main(argv=None):
     maint.add_argument("action", choices=("begin", "end", "status"))
     maint.add_argument("--timeout", type=float, default=300.0)
     maint.add_argument("--reason")
+    maint.add_argument("--owner")
     record = sub.add_parser("record-change", help="owner control: journal intent before execution")
     record.add_argument("--lease-id", required=True)
     record.add_argument("--principal", required=True)
@@ -530,6 +531,8 @@ def main(argv=None):
                     args.pop("timeout", None)
                 if args.get("reason") is None:
                     args.pop("reason", None)
+                if args.get("owner") is None:
+                    args.pop("owner", None)
             response = rpc(control_socket, {"op": op, "args": args}, timeout=rpc_timeout)
             print(json.dumps(response))
             return 1 if "code" in response else 0
