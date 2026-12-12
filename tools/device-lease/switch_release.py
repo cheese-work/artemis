@@ -63,37 +63,61 @@ def _read_revision(release_dir: Path) -> str:
 
 
 def verify_sha256sums(release_dir: Path, sums_path: Path | None = None) -> dict[str, object]:
-    """Verify release_dir against SHA256SUMS; fail closed on any missing or mismatched file."""
+    """Verify release_dir against a complete SHA256SUMS manifest; fail closed on any gap."""
     if not release_dir.is_dir():
         raise SwitchError(f"target release directory does not exist: {release_dir}")
+    if release_dir.is_symlink():
+        raise SwitchError(f"target release directory cannot be a symlink: {release_dir}")
     resolved_root = release_dir.resolve()
-    cli_path = resolved_root / "tools/device-lease/device-lease"
-    if not cli_path.is_file():
-        raise SwitchError(f"target release missing tools/device-lease/device-lease: {release_dir}")
+    cli_rel = "tools/device-lease/device-lease"
+    cli_path = resolved_root / cli_rel
+    if not cli_path.is_file() or cli_path.is_symlink():
+        raise SwitchError(f"target release missing {cli_rel}: {release_dir}")
+    if not os.access(cli_path, os.X_OK):
+        raise SwitchError(f"target release {cli_rel} is not executable: {release_dir}")
 
     sums_file = Path(sums_path) if sums_path is not None else release_dir / "SHA256SUMS"
-    if not sums_file.is_file():
+    if not sums_file.is_file() or sums_file.is_symlink():
         raise SwitchError(f"missing SHA256SUMS: {sums_file}")
 
-    sums_bytes = sums_file.read_bytes()
+    resolved_sums = sums_file.resolve()
+    try:
+        sums_bytes = sums_file.read_bytes()
+        sums_text = sums_bytes.decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise SwitchError(f"unreadable SHA256SUMS {sums_file}: {exc}") from exc
     sums_digest = hashlib.sha256(sums_bytes).hexdigest()
+
     entries: list[tuple[str, str]] = []
-    for raw_line in sums_bytes.decode("utf-8").splitlines():
+    seen_paths: set[str] = set()
+    for raw_line in sums_text.splitlines():
         if not raw_line.strip():
             continue
         match = _SHA_LINE_RE.match(raw_line)
         if match is None:
             raise SwitchError(f"malformed SHA256SUMS line: {raw_line!r}")
-        entries.append((match.group(1).lower(), match.group(2)))
-    if not entries:
-        raise SwitchError(f"empty SHA256SUMS: {sums_file}")
-
-    for expected_hex, rel_str in entries:
-        if "\x00" in rel_str or rel_str.startswith("/"):
+        expected_hex, rel_str = match.group(1).lower(), match.group(2)
+        if "\x00" in rel_str or "\\" in rel_str or rel_str.startswith("/"):
             raise SwitchError(f"invalid SHA256SUMS path: {rel_str!r}")
         posix = PurePosixPath(rel_str)
-        if ".." in posix.parts:
+        canonical_rel = posix.as_posix()
+        if ".." in posix.parts or canonical_rel in ("", "."):
             raise SwitchError(f"path traversal in SHA256SUMS: {rel_str!r}")
+        if canonical_rel in seen_paths:
+            raise SwitchError(f"duplicate SHA256SUMS entry: {canonical_rel}")
+        seen_paths.add(canonical_rel)
+        entries.append((expected_hex, canonical_rel))
+    if not entries:
+        raise SwitchError(f"empty SHA256SUMS: {sums_file}")
+    if cli_rel not in seen_paths:
+        raise SwitchError(f"SHA256SUMS omits required executable {cli_rel}")
+
+    for expected_hex, rel_str in entries:
+        cur = resolved_root
+        for part in PurePosixPath(rel_str).parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise SwitchError(f"symlink not allowed in release dir: {rel_str}")
         candidate = (resolved_root / rel_str).resolve()
         try:
             candidate.relative_to(resolved_root)
@@ -102,11 +126,56 @@ def verify_sha256sums(release_dir: Path, sums_path: Path | None = None) -> dict[
         if not candidate.is_file():
             raise SwitchError(f"missing file listed in SHA256SUMS: {rel_str}")
         h = hashlib.sha256()
-        with candidate.open("rb") as fh:
-            while chunk := fh.read(65536):
-                h.update(chunk)
+        try:
+            with candidate.open("rb") as fh:
+                while chunk := fh.read(65536):
+                    h.update(chunk)
+        except OSError as exc:
+            raise SwitchError(f"unreadable release file {rel_str}: {exc}") from exc
         if h.hexdigest() != expected_hex:
             raise SwitchError(f"SHA256SUMS mismatch for {rel_str}")
+
+    # Enforce completeness: every non-manifest file in release_dir must be in SHA256SUMS.
+    # Inside __pycache__, allow only .pyc files backed by a verified .py in the parent directory.
+    for dirpath, dirnames, filenames in os.walk(resolved_root, followlinks=False):
+        current_dir = Path(dirpath)
+        for dname in list(dirnames):
+            dpath = current_dir / dname
+            if dpath.is_symlink():
+                raise SwitchError(
+                    f"symlink not allowed in release dir: {dpath.relative_to(resolved_root)}"
+                )
+        if "__pycache__" in dirnames:
+            dirnames.remove("__pycache__")
+            cache_dir = current_dir / "__pycache__"
+            for entry in cache_dir.iterdir():
+                if entry.is_symlink() or not entry.is_file():
+                    raise SwitchError(
+                        f"invalid entry in __pycache__: {entry.relative_to(resolved_root)}"
+                    )
+                if entry.suffix != ".pyc":
+                    raise SwitchError(
+                        f"non-pyc file in __pycache__: {entry.relative_to(resolved_root)}"
+                    )
+                stem = entry.name.split(".", 1)[0]
+                src_rel = (current_dir / f"{stem}.py").relative_to(resolved_root).as_posix()
+                if src_rel not in seen_paths:
+                    raise SwitchError(
+                        f"unbacked bytecode in __pycache__: {entry.relative_to(resolved_root)}"
+                    )
+        for fname in filenames:
+            fpath = current_dir / fname
+            if fpath.is_symlink():
+                raise SwitchError(
+                    f"symlink not allowed in release dir: {fpath.relative_to(resolved_root)}"
+                )
+            if fpath.resolve() == resolved_sums:
+                continue
+            rel = fpath.relative_to(resolved_root).as_posix()
+            if rel not in seen_paths:
+                raise SwitchError(
+                    f"unverified file in release dir (missing from SHA256SUMS): {rel}"
+                )
 
     return {
         "sha": _read_revision(resolved_root),
@@ -212,12 +281,15 @@ class SystemdUnits:
                     tmp.unlink(missing_ok=True)
 
     def _run(self, *args: str, timeout: float = 30.0) -> str:
-        proc = subprocess.run(
-            [self.systemctl_bin, "--user", *args],
-            capture_output=True,
-            text=True,
-            timeout=max(1.0, timeout),
-        )
+        try:
+            proc = subprocess.run(
+                [self.systemctl_bin, "--user", *args],
+                capture_output=True,
+                text=True,
+                timeout=max(0.05, timeout),
+            )
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            raise SwitchError(f"systemctl --user {' '.join(args)} failed: {exc}") from exc
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout).strip()
             raise SwitchError(f"systemctl --user {' '.join(args)} failed: {detail}")
@@ -253,7 +325,10 @@ class SystemdUnits:
             raise SwitchError(f"{BROKER_UNIT} MainPID {pid} is not alive") from exc
         stat_path = Path(f"/proc/{pid}/stat")
         if stat_path.is_file():
-            text = stat_path.read_text(encoding="utf-8", errors="replace")
+            try:
+                text = stat_path.read_text(encoding="utf-8", errors="replace")
+            except OSError as exc:
+                raise SwitchError(f"{BROKER_UNIT} MainPID {pid} stat unreadable: {exc}") from exc
             rparen = text.rfind(")")
             if rparen != -1:
                 fields = text[rparen + 2 :].split()
@@ -314,6 +389,32 @@ def _release_guard(fd: int | None) -> None:
         fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
         os.close(fd)
+
+
+def _acquire_guard_drained(
+    guard_path: Path,
+    db_path: Path,
+    *,
+    guard_timeout: float,
+    drain_timeout: float,
+    drain_retry_interval: float,
+) -> tuple[int, float, dict[str, int]]:
+    drain_deadline = time.monotonic() + max(0.0, drain_timeout)
+    while True:
+        fd = _acquire_guard(guard_path, guard_timeout)
+        hold_started = time.monotonic()
+        try:
+            in_flight, group_counts = _read_group_states(db_path)
+            if not in_flight:
+                return fd, hold_started, group_counts
+        except BaseException:
+            _release_guard(fd)
+            raise
+        _release_guard(fd)
+        remaining = drain_deadline - time.monotonic()
+        if remaining <= 0:
+            raise SwitchError(f"drain timeout ({drain_timeout}s): in-flight groups {in_flight}")
+        time.sleep(min(drain_retry_interval, remaining))
 
 
 def _sleep_until_or_hold_limit(duration: float, hold_deadline: float) -> None:
@@ -382,11 +483,13 @@ def _maintenance_end_and_verify(control_socket: Path, *, owner: str) -> None:
             {"op": "maintenance", "args": {"action": "end", "owner": owner}},
             timeout=15,
         )
+        if "code" in res:
+            raise SwitchError(f"maintenance end refused: {res['code']}")
+        readback = rpc(
+            control_socket, {"op": "maintenance", "args": {"action": "status"}}, timeout=15
+        )
     except (OSError, ValueError, TimeoutError) as exc:
         raise SwitchError(f"maintenance end failed: {exc}") from exc
-    if "code" in res:
-        raise SwitchError(f"maintenance end refused: {res['code']}")
-    readback = rpc(control_socket, {"op": "maintenance", "args": {"action": "status"}}, timeout=15)
     if "code" in readback or readback.get("active") is not False:
         raise SwitchError(f"maintenance end readback still active: {readback}")
 
@@ -472,7 +575,7 @@ def run_switch(args: argparse.Namespace) -> int:
     barrier_owner: str | None = None
     guard_fd: int | None = None
     hold_started: float | None = None
-    switched_units = False
+    unit_transition_started = False
 
     try:
         # Step 2: If running broker has maintenance barrier, enter maintenance begin.
@@ -493,24 +596,13 @@ def run_switch(args: argparse.Namespace) -> int:
                 barrier_owner = owner
 
         # Step 3 & 4: Take guard (60s timeout) and verify read-only SQLite drain (20m limit).
-        drain_deadline = time.monotonic() + args.drain_timeout
-        while True:
-            guard_fd = _acquire_guard(paths["guard_path"], args.guard_timeout)
-            hold_started = time.monotonic()
-            in_flight, group_counts = _read_group_states(paths["db_path"])
-            if not in_flight:
-                break
-            _release_guard(guard_fd)
-            guard_fd = None
-            hold_started = None
-            remaining = drain_deadline - time.monotonic()
-            if remaining <= 0:
-                raise SwitchError(
-                    f"drain timeout ({args.drain_timeout}s): in-flight groups {in_flight}"
-                )
-            time.sleep(min(args.drain_retry_interval, remaining))
-
-        assert hold_started is not None
+        guard_fd, hold_started, _ = _acquire_guard_drained(
+            paths["guard_path"],
+            paths["db_path"],
+            guard_timeout=args.guard_timeout,
+            drain_timeout=args.drain_timeout,
+            drain_retry_interval=args.drain_retry_interval,
+        )
         hold_deadline = hold_started + args.hold_limit
 
         # Pre-switch unit and drill-return validation (while barrier cleanup still runs on error).
@@ -520,12 +612,7 @@ def run_switch(args: argparse.Namespace) -> int:
             if previous_release == target_dir:
                 raise SwitchError("--drill target must differ from current running release")
             return_sums = Path(args.return_sha256sums) if args.return_sha256sums else None
-            if return_sums is not None or (previous_release / "SHA256SUMS").is_file():
-                return_meta = verify_sha256sums(previous_release, return_sums)
-            else:
-                if not (previous_release / "tools/device-lease/device-lease").is_file():
-                    raise SwitchError(f"previous release missing device-lease: {previous_release}")
-                return_meta = {"sha": _read_revision(previous_release), "sha256sums_digest": None}
+            return_meta = verify_sha256sums(previous_release, return_sums)
 
         # Step 5 & 6 helper: switch units, settle, verify active + alive + SQLite + log.
         def _apply_and_verify(
@@ -534,15 +621,20 @@ def run_switch(args: argparse.Namespace) -> int:
             meta: dict[str, object],
             action: str,
         ) -> None:
-            nonlocal switched_units
+            nonlocal unit_transition_started
+            assert hold_started is not None
             _check_hold_limit(hold_deadline)
-            units.stop_units(timeout=_check_hold_limit(hold_deadline))
-            switched_units = True
+            unit_transition_started = True
+            units.stop_units(timeout=min(args.systemctl_timeout, _check_hold_limit(hold_deadline)))
             units.point_to(dest_dir)
-            units.daemon_reload(timeout=_check_hold_limit(hold_deadline))
-            units.start_units(timeout=_check_hold_limit(hold_deadline))
+            units.daemon_reload(
+                timeout=min(args.systemctl_timeout, _check_hold_limit(hold_deadline))
+            )
+            units.start_units(timeout=min(args.systemctl_timeout, _check_hold_limit(hold_deadline)))
             _sleep_until_or_hold_limit(args.settle_seconds, hold_deadline)
-            pid = units.check_broker_active(timeout=_check_hold_limit(hold_deadline))
+            pid = units.check_broker_active(
+                timeout=min(args.systemctl_timeout, _check_hold_limit(hold_deadline))
+            )
             post_in_flight, post_counts = _read_group_states(paths["db_path"])
             if post_in_flight:
                 raise SwitchError(f"in-flight groups appeared during guard hold: {post_in_flight}")
@@ -565,10 +657,8 @@ def run_switch(args: argparse.Namespace) -> int:
             assert return_meta is not None
             _apply_and_verify(target_dir, previous_release, target_meta, "drill_back")
             _apply_and_verify(previous_release, target_dir, return_meta, "drill_forward")
-            final_release = previous_release
         else:
             _apply_and_verify(target_dir, previous_release, target_meta, "switch")
-            final_release = target_dir
 
         # Step 7: Release guard, run startup checks, then end maintenance barrier if owned.
         _release_guard(guard_fd)
@@ -582,46 +672,70 @@ def run_switch(args: argparse.Namespace) -> int:
             barrier_owner = None
         return 0
 
-    except SwitchError as exc:
-        if switched_units and units.previous_release is not None:
-            # Hold limit reached or post-switch check failed: restore previous release BEFORE releasing guard.
-            try:
-                units.stop_units(timeout=30.0)
-            except SwitchError as stop_exc:
-                print(f"switch-release: rollback stop warning: {stop_exc}", file=sys.stderr)
-            units.restore()
-            try:
-                units.daemon_reload(timeout=30.0)
-                units.start_units(timeout=30.0)
-            except SwitchError as start_exc:
-                print(f"switch-release: rollback start error: {start_exc}", file=sys.stderr)
-            _release_guard(guard_fd)
-            guard_fd = None
-            try:
-                _append_switch_log(
-                    paths["switch_log"],
-                    {
-                        "action": "rollback",
-                        "from_release": str(target_dir),
-                        "to_release": str(units.previous_release),
-                        "sha": _read_revision(units.previous_release),
-                        "guard_held_seconds": (
-                            round(time.monotonic() - hold_started, 3)
-                            if hold_started is not None
-                            else 0.0
-                        ),
-                        "outcome": str(exc),
-                    },
-                )
-            except OSError:
-                pass
-            if barrier_owner is not None:
+    except Exception as exc:
+        if unit_transition_started and units.previous_release is not None:
+            rollback_ok = True
+            if guard_fd is None:
+                # Guard was already released in Step 7 before startup/maintenance-end failed.
+                # Reacquire guard with a fresh drain check before any rollback unit change.
+                try:
+                    guard_fd, hold_started, _ = _acquire_guard_drained(
+                        paths["guard_path"],
+                        paths["db_path"],
+                        guard_timeout=args.guard_timeout,
+                        drain_timeout=args.drain_timeout,
+                        drain_retry_interval=args.drain_retry_interval,
+                    )
+                except Exception as guard_exc:
+                    rollback_ok = False
+                    print(
+                        f"switch-release: rollback aborted (guard/drain failed): {guard_exc}",
+                        file=sys.stderr,
+                    )
+            if rollback_ok:
+                try:
+                    units.stop_units(timeout=args.systemctl_timeout)
+                except SwitchError as stop_exc:
+                    print(f"switch-release: rollback stop warning: {stop_exc}", file=sys.stderr)
+                try:
+                    units.restore()
+                    units.daemon_reload(timeout=args.systemctl_timeout)
+                    units.start_units(timeout=args.systemctl_timeout)
+                except (SwitchError, OSError) as restore_exc:
+                    rollback_ok = False
+                    print(
+                        f"switch-release: rollback restore error: {restore_exc}",
+                        file=sys.stderr,
+                    )
+                finally:
+                    _release_guard(guard_fd)
+                    guard_fd = None
+                try:
+                    _append_switch_log(
+                        paths["switch_log"],
+                        {
+                            "action": "rollback",
+                            "from_release": str(target_dir),
+                            "to_release": str(units.previous_release),
+                            "sha": _read_revision(units.previous_release),
+                            "guard_held_seconds": (
+                                round(time.monotonic() - hold_started, 3)
+                                if hold_started is not None
+                                else 0.0
+                            ),
+                            "outcome": str(exc) if rollback_ok else f"rollback_failed: {exc}",
+                        },
+                    )
+                except OSError:
+                    pass
+            if rollback_ok and barrier_owner is not None:
                 try:
                     if _wait_startup_checks(
                         paths["socket_path"], paths["control_socket"], timeout=args.startup_timeout
                     ):
                         _maintenance_end_and_verify(paths["control_socket"], owner=barrier_owner)
-                except SwitchError as end_exc:
+                        barrier_owner = None
+                except (SwitchError, OSError, ValueError, TimeoutError) as end_exc:
                     print(
                         f"switch-release: rollback maintenance end warning: {end_exc}",
                         file=sys.stderr,
@@ -632,7 +746,8 @@ def run_switch(args: argparse.Namespace) -> int:
             if barrier_owner is not None:
                 try:
                     _maintenance_end_and_verify(paths["control_socket"], owner=barrier_owner)
-                except SwitchError as end_exc:
+                    barrier_owner = None
+                except (SwitchError, OSError, ValueError, TimeoutError) as end_exc:
                     print(
                         f"switch-release: maintenance end warning: {end_exc}",
                         file=sys.stderr,
@@ -670,6 +785,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--hold-limit", type=float, default=300.0)
     parser.add_argument("--settle-seconds", type=float, default=10.0)
     parser.add_argument("--startup-timeout", type=float, default=30.0)
+    parser.add_argument("--systemctl-timeout", type=float, default=30.0)
     parser.add_argument("--systemctl-bin", default="systemctl")
     return parser
 

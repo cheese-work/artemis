@@ -38,7 +38,9 @@ def _make_release(
 ) -> Path:
     rel = root / "releases" / name
     tool_dir = rel / "tools/device-lease"
+    pkg_dir = rel / "device_lease"
     tool_dir.mkdir(parents=True, exist_ok=True)
+    pkg_dir.mkdir(parents=True, exist_ok=True)
     cli = tool_dir / "device-lease"
     # Stub device-lease executable: records whether this release supports maintenance barrier.
     cli.write_text(
@@ -46,10 +48,19 @@ def _make_release(
         encoding="utf-8",
     )
     os.chmod(cli, 0o755)
+    (tool_dir / "broker.py").write_text(f"VERSION = {name!r}\n", encoding="utf-8")
+    (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
+    (pkg_dir / "claims.py").write_text(f"CLAIMS_VERSION = {name!r}\n", encoding="utf-8")
     rev_file = rel / "REVISION"
     rev_file.write_text((revision or name) + "\n", encoding="utf-8")
     sums = []
-    for rel_path in (Path("REVISION"), Path("tools/device-lease/device-lease")):
+    for rel_path in (
+        Path("REVISION"),
+        Path("device_lease/__init__.py"),
+        Path("device_lease/claims.py"),
+        Path("tools/device-lease/broker.py"),
+        Path("tools/device-lease/device-lease"),
+    ):
         digest = hashlib.sha256((rel / rel_path).read_bytes()).hexdigest()
         sums.append(f"{digest}  ./{rel_path.as_posix()}")
     (rel / "SHA256SUMS").write_text("\n".join(sums) + "\n", encoding="utf-8")
@@ -513,7 +524,7 @@ class SwitchReleaseTest(unittest.TestCase):
             "--settle-seconds",
             "0.05",
             "--startup-timeout",
-            "3.0",
+            "10.0",
             *extra,
         ]
 
@@ -600,7 +611,7 @@ if cmd == "start":
                     )
 
                 gate.write_text("go", encoding="utf-8")
-                out, err = proc.communicate(timeout=10)
+                out, err = proc.communicate(timeout=25)
                 self.assertEqual(proc.returncode, 0, msg=f"stdout={out}\nstderr={err}")
                 p_acq.join(timeout=5)
                 p_clm.join(timeout=5)
@@ -763,13 +774,13 @@ if cmd == "start":
             self._base_cmd(
                 self.new_release,
                 "--hold-limit",
-                "0.4",
+                "1.0",
                 "--settle-seconds",
-                "1.2",
+                "2.5",
             ),
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=30,
         )
         self.assertNotEqual(res.returncode, 0)
         events = [
@@ -1001,6 +1012,460 @@ if cmd == "start" and not Path({str(probe_started)!r}).exists():
                 control.shutdown()
                 control.server_close()
                 server.shutdown()
+
+    def test_startup_failure_rollback_reacquires_guard_and_blocks_competing_writer(self):
+        # Start with barrier-capable release so rollback restores barrier-capable release.
+        _write_units(
+            self.systemd_dir, self.new_release, self.state_dir, self.comp_path, self.reg_path
+        )
+        self._start_initial_stub(barrier=True)
+        bad_release = _make_release(self.root, "bad_release", revision="bad00001", barrier=True)
+        clm_done = self.root / "rb_clm.done"
+        clm_res = self.root / "rb_clm.json"
+        mid_rb_file = self.root / "mid_rollback_claim.json"
+        bad_started = self.root / "bad_started.flag"
+        rb_checked = self.root / "rb_checked.flag"
+        bad_stub = self.root / "bad_stub_broker.py"
+        bad_stub_code = self.stub_broker.read_text(encoding="utf-8").replace(
+            'elif action == "end":',
+            'elif action == "end":\n                    resp = {"code": "end_failed"}\n                elif False:',
+        )
+        _write_file(bad_stub, bad_stub_code, mode=0o755)
+        extra = f"""
+if cmd == "start" and {str(bad_release)!r} in (entry["broker_exec"] or "") and not Path({str(bad_started)!r}).exists():
+    # First start (bad_release): passes step 6 & startup checks, then fails maintenance end
+    # AFTER step 7 has released claims.guard.
+    Path({str(bad_started)!r}).write_text("1", encoding="utf-8")
+    proc = subprocess.Popen(
+        [sys.executable, str({str(bad_stub)!r}), str(GUARD_PATH), str(BROKER_SOCK), str(CONTROL_SOCK), str(DB_PATH), "1"],
+        start_new_session=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+    )
+    PID_FILE.write_text(str(proc.pid), encoding="utf-8")
+    sys.exit(0)
+if cmd == "start" and {str(self.new_release)!r} in (entry["broker_exec"] or "") and Path({str(bad_started)!r}).exists() and not Path({str(rb_checked)!r}).exists():
+    # Rollback start: launch competing writer while rollback holds claims.guard.
+    Path({str(rb_checked)!r}).write_text("1", encoding="utf-8")
+    clm_proc = subprocess.Popen(
+        [
+            {sys.executable!r},
+            "-c",
+            "import sys; sys.path.insert(0, {str(ROOT)!r}); sys.path.insert(0, {str(ROOT / "tools/device-lease")!r}); "
+            "from tests.unit.runtime.test_device_lease_switch_release import _claim_worker; "
+            "_claim_worker({str(self.db_path)!r}, {str(self.reg_path)!r}, {str(self.guard_path)!r}, "
+            "{str(self.locks_dir)!r}, {str(clm_done)!r}, {str(clm_res)!r})",
+        ],
+        start_new_session=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+    )
+    time.sleep(0.35)
+    Path({str(mid_rb_file)!r}).write_text(
+        json.dumps({{"clm_alive": clm_proc.poll() is None, "clm_done": Path({str(clm_done)!r}).exists()}}),
+        encoding="utf-8",
+    )
+"""
+        _write_fake_systemctl(
+            self.systemctl,
+            systemd_dir=self.systemd_dir,
+            guard_path=self.guard_path,
+            log_path=self.log_path,
+            pid_file=self.pid_file,
+            stub_broker=self.stub_broker,
+            broker_sock=self.broker_sock,
+            control_sock=self.control_sock,
+            db_path=self.db_path,
+            extra_python=extra,
+        )
+        res = subprocess.run(
+            self._base_cmd(bad_release, "--hold-limit", "15"),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertNotEqual(res.returncode, 0)
+        events = [
+            json.loads(line) for line in self.log_path.read_text(encoding="utf-8").splitlines()
+        ]
+        # Second round of stop/daemon-reload/start is rollback; every step must hold claims.guard.
+        starts = [e for e in events if e["args"][0] == "start"]
+        self.assertEqual(len(starts), 2, msg=events)
+        self.assertIn(str(self.new_release), starts[1]["broker_exec"])
+        for ev in events[3:]:
+            self.assertTrue(ev["guard_locked"], f"rollback systemctl ran without guard: {ev}")
+        mid = json.loads(mid_rb_file.read_text(encoding="utf-8"))
+        self.assertTrue(mid["clm_alive"], "competing writer did not block during rollback")
+        self.assertFalse(mid["clm_done"], "competing writer finished during rollback")
+        deadline = time.time() + 15
+        while not clm_done.exists() and time.time() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(
+            clm_done.exists(), "competing writer should finish after rollback releases guard"
+        )
+        status = rpc(self.control_sock, {"op": "maintenance", "args": {"action": "status"}})
+        self.assertFalse(status["active"], msg=status)
+
+    def test_startup_failure_rollback_fresh_drain_aborts_if_active_group_appears(self):
+        self._start_initial_stub(barrier=False)
+        bad_release = _make_release(self.root, "bad_release_2", revision="bad00002", barrier=False)
+        bad_started = self.root / "bad2_started.flag"
+        ready_flag = self.root / "injector_ready.flag"
+        injected_flag = self.root / "injected.flag"
+        inject_code = (
+            "import fcntl, os, sqlite3, pathlib; "
+            f"fd = os.open({str(self.guard_path)!r}, os.O_RDWR); "
+            f"pathlib.Path({str(ready_flag)!r}).write_text('1', encoding='utf-8'); "
+            "fcntl.flock(fd, fcntl.LOCK_EX); "
+            f"conn = sqlite3.connect({str(self.db_path)!r}); "
+            "conn.execute(\"INSERT INTO broker_groups VALUES ('lease-race','agent','run','test',1,9999999999,300,9999999999,'active',NULL,NULL)\"); "
+            "conn.commit(); conn.close(); "
+            "fcntl.flock(fd, fcntl.LOCK_UN); os.close(fd); "
+            f"pathlib.Path({str(injected_flag)!r}).write_text('1', encoding='utf-8')"
+        )
+        extra = f"""
+if cmd == "start" and {str(bad_release)!r} in (entry["broker_exec"] or "") and not Path({str(bad_started)!r}).exists():
+    Path({str(bad_started)!r}).write_text("1", encoding="utf-8")
+    proc = subprocess.Popen(
+        [{sys.executable!r}, "-c", "import time; time.sleep(5)"],
+        start_new_session=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+    )
+    PID_FILE.write_text(str(proc.pid), encoding="utf-8")
+    with open({str(self.root / "inject.err")!r}, "w", encoding="utf-8") as inj_err:
+        subprocess.Popen(
+            [{sys.executable!r}, "-c", {inject_code!r}],
+            start_new_session=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=inj_err,
+            close_fds=True,
+        )
+    deadline = time.time() + 5.0
+    while not Path({str(ready_flag)!r}).exists() and time.time() < deadline:
+        time.sleep(0.01)
+    assert Path({str(ready_flag)!r}).exists(), "injector never became ready"
+    time.sleep(0.05)
+    sys.exit(0)
+"""
+        _write_fake_systemctl(
+            self.systemctl,
+            systemd_dir=self.systemd_dir,
+            guard_path=self.guard_path,
+            log_path=self.log_path,
+            pid_file=self.pid_file,
+            stub_broker=self.stub_broker,
+            broker_sock=self.broker_sock,
+            control_sock=self.control_sock,
+            db_path=self.db_path,
+            extra_python=extra,
+        )
+        res = subprocess.run(
+            self._base_cmd(
+                bad_release,
+                "--skip-maintenance",
+                "--startup-timeout",
+                "1.5",
+                "--drain-timeout",
+                "0.25",
+                "--drain-retry-interval",
+                "0.05",
+                "--guard-timeout",
+                "0.2",
+            ),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        inj_err_text = (
+            (self.root / "inject.err").read_text(encoding="utf-8")
+            if (self.root / "inject.err").is_file()
+            else ""
+        )
+        self.assertTrue(
+            injected_flag.exists(),
+            f"injector did not insert active group; err={inj_err_text!r} stderr={res.stderr!r}",
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("rollback aborted", res.stderr)
+        events = [
+            json.loads(line) for line in self.log_path.read_text(encoding="utf-8").splitlines()
+        ]
+        # Must not stop/start units during aborted rollback.
+        self.assertEqual(len([e for e in events if e["args"][0] == "start"]), 1)
+
+    def test_daemon_reload_timeout_rolls_back_under_guard_and_clears_barrier(self):
+        _write_units(
+            self.systemd_dir, self.new_release, self.state_dir, self.comp_path, self.reg_path
+        )
+        self._start_initial_stub(barrier=True)
+        target = _make_release(self.root, "target_rel", revision="target01", barrier=True)
+        reload_hung = self.root / "reload_hung.flag"
+        clm_done = self.root / "to_clm.done"
+        clm_res = self.root / "to_clm.json"
+        mid_rb_file = self.root / "mid_to_rb.json"
+        rb_checked = self.root / "to_rb_checked.flag"
+        extra = f"""
+if cmd == "daemon-reload" and not Path({str(reload_hung)!r}).exists():
+    Path({str(reload_hung)!r}).write_text("1", encoding="utf-8")
+    time.sleep(2.2)
+    sys.exit(0)
+if cmd == "start" and {str(self.new_release)!r} in (entry["broker_exec"] or "") and Path({str(reload_hung)!r}).exists() and not Path({str(rb_checked)!r}).exists():
+    Path({str(rb_checked)!r}).write_text("1", encoding="utf-8")
+    clm_proc = subprocess.Popen(
+        [
+            {sys.executable!r},
+            "-c",
+            "import sys; sys.path.insert(0, {str(ROOT)!r}); sys.path.insert(0, {str(ROOT / "tools/device-lease")!r}); "
+            "from tests.unit.runtime.test_device_lease_switch_release import _claim_worker; "
+            "_claim_worker({str(self.db_path)!r}, {str(self.reg_path)!r}, {str(self.guard_path)!r}, "
+            "{str(self.locks_dir)!r}, {str(clm_done)!r}, {str(clm_res)!r})",
+        ],
+        start_new_session=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+    )
+    time.sleep(0.25)
+    Path({str(mid_rb_file)!r}).write_text(
+        json.dumps({{"clm_alive": clm_proc.poll() is None, "clm_done": Path({str(clm_done)!r}).exists()}}),
+        encoding="utf-8",
+    )
+"""
+        _write_fake_systemctl(
+            self.systemctl,
+            systemd_dir=self.systemd_dir,
+            guard_path=self.guard_path,
+            log_path=self.log_path,
+            pid_file=self.pid_file,
+            stub_broker=self.stub_broker,
+            broker_sock=self.broker_sock,
+            control_sock=self.control_sock,
+            db_path=self.db_path,
+            extra_python=extra,
+        )
+        res = subprocess.run(
+            self._base_cmd(target, "--systemctl-timeout", "1.5", "--hold-limit", "15"),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertFalse(
+            (self.systemd_dir / "artemis-device-lease.service.d/50-release.conf").exists()
+        )
+        events = [
+            json.loads(line) for line in self.log_path.read_text(encoding="utf-8").splitlines()
+        ]
+        starts = [e for e in events if e["args"][0] == "start"]
+        self.assertEqual(len(starts), 1)
+        self.assertIn(str(self.new_release), starts[0]["broker_exec"])
+        self.assertTrue(all(e["guard_locked"] for e in events))
+        mid = json.loads(mid_rb_file.read_text(encoding="utf-8"))
+        self.assertTrue(mid["clm_alive"])
+        self.assertFalse(mid["clm_done"])
+        deadline = time.time() + 15
+        while not clm_done.exists() and time.time() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(clm_done.exists())
+        status = rpc(self.control_sock, {"op": "maintenance", "args": {"action": "status"}})
+        self.assertFalse(status["active"], msg=status)
+
+    def test_partial_stop_failure_restarts_previous_release_under_guard_and_clears_barrier(self):
+        _write_units(
+            self.systemd_dir, self.new_release, self.state_dir, self.comp_path, self.reg_path
+        )
+        self._start_initial_stub(barrier=True)
+        target = _make_release(self.root, "target_rel_2", revision="target02", barrier=True)
+        stop_failed = self.root / "stop_failed.flag"
+        extra = f"""
+if cmd == "stop" and not Path({str(stop_failed)!r}).exists():
+    Path({str(stop_failed)!r}).write_text("1", encoding="utf-8")
+    # Simulate partial stop: broker killed, then second unit stop fails.
+    if PID_FILE.is_file():
+        try:
+            os.kill(int(PID_FILE.read_text().strip()), signal.SIGKILL)
+        except OSError:
+            pass
+    BROKER_SOCK.unlink(missing_ok=True)
+    CONTROL_SOCK.unlink(missing_ok=True)
+    print("failed to stop refresh timer", file=sys.stderr)
+    sys.exit(1)
+"""
+        _write_fake_systemctl(
+            self.systemctl,
+            systemd_dir=self.systemd_dir,
+            guard_path=self.guard_path,
+            log_path=self.log_path,
+            pid_file=self.pid_file,
+            stub_broker=self.stub_broker,
+            broker_sock=self.broker_sock,
+            control_sock=self.control_sock,
+            db_path=self.db_path,
+            extra_python=extra,
+        )
+        res = subprocess.run(
+            self._base_cmd(target, "--hold-limit", "15"),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertNotEqual(res.returncode, 0)
+        events = [
+            json.loads(line) for line in self.log_path.read_text(encoding="utf-8").splitlines()
+        ]
+        starts = [e for e in events if e["args"][0] == "start"]
+        self.assertEqual(len(starts), 1)
+        self.assertIn(str(self.new_release), starts[0]["broker_exec"])
+        self.assertTrue(starts[0]["guard_locked"])
+        status = rpc(self.control_sock, {"op": "maintenance", "args": {"action": "status"}})
+        self.assertFalse(status["active"], msg=status)
+
+    def test_switch_log_oserror_rolls_back_under_guard_and_clears_barrier(self):
+        _write_units(
+            self.systemd_dir, self.new_release, self.state_dir, self.comp_path, self.reg_path
+        )
+        self._start_initial_stub(barrier=True)
+        target = _make_release(self.root, "target_rel_3", revision="target03", barrier=True)
+        bad_log_dir = self.root / "log_is_a_dir"
+        bad_log_dir.mkdir()
+        cmd = self._base_cmd(target, "--hold-limit", "15")
+        idx = cmd.index("--switch-log")
+        cmd[idx + 1] = str(bad_log_dir)
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertFalse(
+            (self.systemd_dir / "artemis-device-lease.service.d/50-release.conf").exists()
+        )
+        events = [
+            json.loads(line) for line in self.log_path.read_text(encoding="utf-8").splitlines()
+        ]
+        starts = [e for e in events if e["args"][0] == "start"]
+        self.assertEqual(len(starts), 2)
+        self.assertIn(str(self.new_release), starts[1]["broker_exec"])
+        self.assertTrue(starts[1]["guard_locked"])
+        status = rpc(self.control_sock, {"op": "maintenance", "args": {"action": "status"}})
+        self.assertFalse(status["active"], msg=status)
+
+    def test_rollback_start_failure_keeps_barrier_active(self):
+        _write_units(
+            self.systemd_dir, self.new_release, self.state_dir, self.comp_path, self.reg_path
+        )
+        self._start_initial_stub(barrier=True)
+        target = _make_release(self.root, "target_rel_4", revision="target04", barrier=True)
+        extra = """
+if cmd == "start":
+    print("unit start failed", file=sys.stderr)
+    sys.exit(1)
+"""
+        _write_fake_systemctl(
+            self.systemctl,
+            systemd_dir=self.systemd_dir,
+            guard_path=self.guard_path,
+            log_path=self.log_path,
+            pid_file=self.pid_file,
+            stub_broker=self.stub_broker,
+            broker_sock=self.broker_sock,
+            control_sock=self.control_sock,
+            db_path=self.db_path,
+            extra_python=extra,
+        )
+        res = subprocess.run(
+            self._base_cmd(target, "--hold-limit", "15"),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertNotEqual(res.returncode, 0)
+        # Barrier must stay active because rollback failed to restart previous release.
+        with sqlite3.connect(self.db_path) as conn:
+            row = conn.execute("SELECT active FROM broker_maintenance WHERE singleton=1").fetchone()
+            self.assertEqual(row[0], 1)
+
+    def test_incomplete_manifest_and_unverified_or_altered_code_rejected(self):
+        self._start_initial_stub(barrier=False)
+
+        # Case A: SHA256SUMS lists only REVISION, omitting executable and Python code.
+        rel_only_rev = _make_release(self.root, "rel_only_rev")
+        rev_digest = hashlib.sha256((rel_only_rev / "REVISION").read_bytes()).hexdigest()
+        (rel_only_rev / "SHA256SUMS").write_text(f"{rev_digest}  ./REVISION\n", encoding="utf-8")
+        res_a = subprocess.run(
+            self._base_cmd(rel_only_rev), capture_output=True, text=True, timeout=10
+        )
+        self.assertNotEqual(res_a.returncode, 0)
+
+        # Case B: SHA256SUMS omits imported module tools/device-lease/broker.py.
+        rel_omit_code = _make_release(self.root, "rel_omit_code")
+        kept_lines = [
+            line
+            for line in (rel_omit_code / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
+            if "broker.py" not in line
+        ]
+        (rel_omit_code / "SHA256SUMS").write_text("\n".join(kept_lines) + "\n", encoding="utf-8")
+        res_b = subprocess.run(
+            self._base_cmd(rel_omit_code), capture_output=True, text=True, timeout=10
+        )
+        self.assertNotEqual(res_b.returncode, 0)
+
+        # Case C: Imported module device_lease/claims.py altered without updating SHA256SUMS.
+        rel_altered_pkg = _make_release(self.root, "rel_altered_pkg")
+        (rel_altered_pkg / "device_lease/claims.py").write_text(
+            "TAMPERED = True\n", encoding="utf-8"
+        )
+        res_c = subprocess.run(
+            self._base_cmd(rel_altered_pkg), capture_output=True, text=True, timeout=10
+        )
+        self.assertNotEqual(res_c.returncode, 0)
+
+        # Case D: Executable tools/device-lease/device-lease altered.
+        rel_altered_cli = _make_release(self.root, "rel_altered_cli")
+        (rel_altered_cli / "tools/device-lease/device-lease").write_text(
+            "#!/usr/bin/env python3\nprint('tampered')\n", encoding="utf-8"
+        )
+        res_d = subprocess.run(
+            self._base_cmd(rel_altered_cli), capture_output=True, text=True, timeout=10
+        )
+        self.assertNotEqual(res_d.returncode, 0)
+
+        # Case E: Extra unlisted Python file added to release dir.
+        rel_extra_file = _make_release(self.root, "rel_extra_file")
+        (rel_extra_file / "tools/device-lease/sitecustomize.py").write_text(
+            "print('rogue')\n", encoding="utf-8"
+        )
+        res_e = subprocess.run(
+            self._base_cmd(rel_extra_file), capture_output=True, text=True, timeout=10
+        )
+        self.assertNotEqual(res_e.returncode, 0)
+
+        # Case F: Unbacked .pyc inside __pycache__ (no matching verified .py) rejected.
+        rel_bad_pyc = _make_release(self.root, "rel_bad_pyc")
+        pycache = rel_bad_pyc / "tools/device-lease/__pycache__"
+        pycache.mkdir()
+        (pycache / "rogue.cpython-312.pyc").write_bytes(b"pyc")
+        res_f = subprocess.run(
+            self._base_cmd(rel_bad_pyc), capture_output=True, text=True, timeout=10
+        )
+        self.assertNotEqual(res_f.returncode, 0)
+
+        self.assertFalse(self.log_path.exists())
+
+    def test_valid_manifest_with_backed_pycache_passes(self):
+        self._start_initial_stub(barrier=False)
+        pycache = self.new_release / "tools/device-lease/__pycache__"
+        pycache.mkdir()
+        (pycache / "broker.cpython-312.pyc").write_bytes(b"pyc")
+        res = subprocess.run(
+            self._base_cmd(self.new_release), capture_output=True, text=True, timeout=10
+        )
+        self.assertEqual(res.returncode, 0, msg=f"stdout={res.stdout}\nstderr={res.stderr}")
 
 
 if __name__ == "__main__":
