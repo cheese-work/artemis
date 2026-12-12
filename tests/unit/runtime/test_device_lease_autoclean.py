@@ -1412,6 +1412,128 @@ class AutocleanRunEndedTests(unittest.TestCase):
             "verifying",
         )
 
+    def test_8_registry_change_after_grant_keeps_fencing_without_signal_or_regrant(self):
+        cases = (
+            (
+                "reclassified_pool",
+                DeviceRegistry(
+                    [
+                        Device(
+                            "rig-1",
+                            ("usb-rig-1",),
+                            pool="root",
+                            restricted=False,
+                            identity_confirmed=True,
+                        )
+                    ]
+                ),
+                "root",
+                "device_busy",
+            ),
+            (
+                "restricted",
+                DeviceRegistry(
+                    [
+                        Device(
+                            "rig-1",
+                            ("usb-rig-1",),
+                            pool="rig",
+                            restricted=True,
+                            identity_confirmed=True,
+                            restricted_policy="che-2129",
+                        )
+                    ]
+                ),
+                "rig",
+                "impossible_batch",
+            ),
+            ("removed", DeviceRegistry([]), "rig", "impossible_batch"),
+        )
+        for idx, (label, new_registry, regrant_pool, expected_refusal) in enumerate(cases):
+            with self.subTest(case=label):
+                if idx > 0:
+                    with sqlite3.connect(self.path) as conn:
+                        conn.execute("UPDATE broker_groups SET state='released'")
+                self.broker.registry = DeviceRegistry(
+                    [
+                        Device(
+                            "rig-1",
+                            ("usb-rig-1",),
+                            pool="rig",
+                            restricted=False,
+                            identity_confirmed=True,
+                        )
+                    ]
+                )
+                self.recovery.registry = self.broker.registry
+                proc = self._spawn_root()
+                binding, _, _ = self._write_managed_binding(
+                    proc, binding_id=f"{idx + 1}" * 64, run_id=f"run-reg-{idx}"
+                )
+                group = self._acquire_rig(
+                    binding=binding, run_id=f"run-reg-{idx}", idempotency_key=f"take-reg-{idx}"
+                )
+
+                # Mutate registry after grant before release/maintain.
+                self.broker.registry = new_registry
+                self.recovery.registry = new_registry
+
+                self.broker.release(
+                    lease_id=group["lease_id"], principal="agent", run_id=f"run-reg-{idx}"
+                )
+                with patch.object(
+                    self.recovery,
+                    "_stop",
+                    side_effect=AssertionError("must not signal live root"),
+                ):
+                    self.broker.maintain()
+
+                self.assertIsNone(proc.poll())
+                status = self.broker.status(
+                    lease_id=group["lease_id"], principal="agent", run_id=f"run-reg-{idx}"
+                )
+                self.assertEqual(status["state"], "fencing")
+
+                proc2 = self._spawn_root()
+                binding2, _, _ = self._write_managed_binding(
+                    proc2,
+                    binding_id=f"{idx + 4}" * 64,
+                    run_id=f"run-regrant-{idx}",
+                    issue_id=f"CHE-other-{idx}",
+                )
+                with patch.object(
+                    self.recovery, "_adb_endpoint", side_effect=_fake_adb_responder()
+                ):
+                    with self.assertRaises(Refused) as caught:
+                        self.broker.acquire(
+                            principal="agent",
+                            agent_id="agent",
+                            issue_id=f"CHE-other-{idx}",
+                            run_id=f"run-regrant-{idx}",
+                            purpose=f"CHE-other-{idx}",
+                            pool=regrant_pool,
+                            device_id="rig-1",
+                            ttl=300,
+                            binding=binding2,
+                            idempotency_key=f"regrant-{idx}",
+                        )
+                self.assertEqual(caught.exception.code, expected_refusal)
+
+                # Still alive at expiry + 15 min -> quarantines with quiescence, never signals root.
+                self.now = group["expires_at"] + 900
+                with patch.object(
+                    self.recovery,
+                    "_stop",
+                    side_effect=AssertionError("must not signal live root on quiescence timeout"),
+                ):
+                    self.broker.maintain()
+                self.assertIsNone(proc.poll())
+                q = self.broker.status(
+                    lease_id=group["lease_id"], principal="agent", run_id=f"run-reg-{idx}"
+                )
+                self.assertEqual(q["state"], "quarantine")
+                self.assertEqual(q["check_name"], "quiescence")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -86,7 +86,7 @@ _DDL = (
     "captured_at REAL NOT NULL, snapshot TEXT NOT NULL, PRIMARY KEY(lease_id, device_id))",
     "CREATE TABLE IF NOT EXISTS broker_run_identity (lease_id TEXT PRIMARY KEY, "
     "pid INTEGER NOT NULL, process_start TEXT NOT NULL, boot_id TEXT NOT NULL, "
-    "captured_at REAL NOT NULL)",
+    "captured_at REAL NOT NULL, autoclean_scoped INTEGER NOT NULL DEFAULT 0)",
     "CREATE TABLE IF NOT EXISTS broker_fence_steps ("
     "seq INTEGER PRIMARY KEY AUTOINCREMENT, lease_id TEXT NOT NULL, recorded_at REAL NOT NULL, "
     "step TEXT NOT NULL, result TEXT NOT NULL, check_name TEXT, details TEXT)",
@@ -2491,9 +2491,27 @@ class Broker:
             (lease_id, "starting" if starting else "work", json.dumps(proof) if proof else None),
         )
         if not starting and binding["mode"] in {"local", "managed"}:
+            grant_scoped = int(
+                pool == "rig"
+                and bool(devices)
+                and all(
+                    is_device_autoclean_scoped(
+                        self.registry.resolve(d), pool=pool, binding=binding, starting=starting
+                    )
+                    for d in devices
+                )
+                and self.snapshot_io is not None
+            )
             conn.execute(
-                "INSERT INTO broker_run_identity VALUES (?,?,?,?,?)",
-                (lease_id, binding["pid"], binding["process_start"], binding["boot_id"], now),
+                "INSERT INTO broker_run_identity VALUES (?,?,?,?,?,?)",
+                (
+                    lease_id,
+                    binding["pid"],
+                    binding["process_start"],
+                    binding["boot_id"],
+                    now,
+                    grant_scoped,
+                ),
             )
             # Ordinary run: journal the broker-attested root as the `work` manifest, so
             # fencing needs no leader-socket record-change. Unknown descendants or

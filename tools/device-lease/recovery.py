@@ -177,7 +177,8 @@ def recover_pending(broker):
                     is not None
                 )
                 identity_row = conn.execute(
-                    "SELECT pid, process_start, boot_id FROM broker_run_identity WHERE lease_id=?",
+                    "SELECT pid, process_start, boot_id, autoclean_scoped "
+                    "FROM broker_run_identity WHERE lease_id=?",
                     (lease_id,),
                 ).fetchone()
                 last_run_ended = conn.execute(
@@ -186,9 +187,17 @@ def recover_pending(broker):
                     (lease_id,),
                 ).fetchone()
 
-            from broker import is_autoclean_scoped
-
-            if state == "fencing" and has_snapshot and is_autoclean_scoped(group, broker.registry):
+            grant_scoped = (
+                group["startup"] is None
+                and group["recovery_owner"] is None
+                and isinstance(group["binding"], dict)
+                and group["binding"].get("mode") in {"local", "managed"}
+                and (
+                    (identity_row is not None and bool(identity_row[3]))
+                    or (identity_row is None and has_snapshot)
+                )
+            )
+            if state == "fencing" and has_snapshot and grant_scoped:
                 identity = (
                     {
                         "pid": identity_row[0],
