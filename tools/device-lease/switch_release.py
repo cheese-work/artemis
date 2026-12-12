@@ -8,7 +8,9 @@ from datetime import datetime, timedelta, timezone
 import errno
 import fcntl
 import hashlib
+import importlib.util
 import json
+import marshal
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -16,6 +18,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import types
 import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -60,6 +63,37 @@ def _read_revision(release_dir: Path) -> str:
         if text:
             return text
     return release_dir.name
+
+
+def _verify_pycache_file(pyc_path: Path, src_path: Path, resolved_root: Path) -> None:
+    """Validate an unmanifested __pycache__ .pyc file against its verified .py source."""
+    stem = pyc_path.name.split(".", 1)[0]
+    expected_name = f"{stem}.{sys.implementation.cache_tag}.pyc"
+    rel_pyc = pyc_path.relative_to(resolved_root).as_posix()
+    if pyc_path.name != expected_name:
+        raise SwitchError(f"unverified bytecode with unexpected tag in __pycache__: {rel_pyc}")
+    try:
+        pyc_bytes = pyc_path.read_bytes()
+    except OSError as exc:
+        raise SwitchError(f"unreadable bytecode in __pycache__: {rel_pyc}: {exc}") from exc
+    if len(pyc_bytes) <= 16 or pyc_bytes[:4] != importlib.util.MAGIC_NUMBER:
+        raise SwitchError(f"invalid or magic-mismatched bytecode in __pycache__: {rel_pyc}")
+    bit_field = int.from_bytes(pyc_bytes[4:8], "little")
+    if bit_field not in (0, 1, 3):
+        raise SwitchError(f"unsupported bytecode header flags in __pycache__: {rel_pyc}")
+    try:
+        src_bytes = src_path.read_bytes()
+        expected_code = compile(src_bytes, str(src_path), "exec", dont_inherit=True)
+    except (OSError, SyntaxError, ValueError) as exc:
+        raise SwitchError(f"failed to compile verified source for {rel_pyc}: {exc}") from exc
+    if pyc_bytes[16:] == marshal.dumps(expected_code):
+        return
+    try:
+        loaded = marshal.loads(pyc_bytes[16:])
+    except (ValueError, TypeError, EOFError, MemoryError) as exc:
+        raise SwitchError(f"corrupt bytecode in __pycache__: {rel_pyc}: {exc}") from exc
+    if not isinstance(loaded, types.CodeType) or loaded != expected_code:
+        raise SwitchError(f"bytecode mismatch in __pycache__ vs verified source: {rel_pyc}")
 
 
 def verify_sha256sums(release_dir: Path, sums_path: Path | None = None) -> dict[str, object]:
@@ -153,16 +187,17 @@ def verify_sha256sums(release_dir: Path, sums_path: Path | None = None) -> dict[
                     raise SwitchError(
                         f"invalid entry in __pycache__: {entry.relative_to(resolved_root)}"
                     )
+                rel_entry = entry.relative_to(resolved_root).as_posix()
+                if rel_entry in seen_paths:
+                    continue
                 if entry.suffix != ".pyc":
-                    raise SwitchError(
-                        f"non-pyc file in __pycache__: {entry.relative_to(resolved_root)}"
-                    )
+                    raise SwitchError(f"non-pyc file in __pycache__: {rel_entry}")
                 stem = entry.name.split(".", 1)[0]
-                src_rel = (current_dir / f"{stem}.py").relative_to(resolved_root).as_posix()
+                src_path = current_dir / f"{stem}.py"
+                src_rel = src_path.relative_to(resolved_root).as_posix()
                 if src_rel not in seen_paths:
-                    raise SwitchError(
-                        f"unbacked bytecode in __pycache__: {entry.relative_to(resolved_root)}"
-                    )
+                    raise SwitchError(f"unbacked bytecode in __pycache__: {rel_entry}")
+                _verify_pycache_file(entry, src_path, resolved_root)
         for fname in filenames:
             fpath = current_dir / fname
             if fpath.is_symlink():
@@ -303,6 +338,56 @@ class SystemdUnits:
 
     def start_units(self, *, timeout: float = 30.0) -> None:
         self._run("start", BROKER_UNIT, REFRESH_TIMER, timeout=timeout)
+
+    def try_read_main_pid(self, *, timeout: float = 10.0) -> int | None:
+        try:
+            out = self._run("show", BROKER_UNIT, "--property=ActiveState,MainPID", timeout=timeout)
+        except SwitchError:
+            return None
+        props: dict[str, str] = {}
+        for line in out.splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                props[k.strip()] = v.strip()
+        try:
+            pid = int(props.get("MainPID", "0"))
+        except ValueError:
+            return None
+        if pid <= 0:
+            return None
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return None
+        return pid
+
+    def verify_running_release(
+        self, expected_release: Path, *, pid: int, forbidden_pid: int | None = None
+    ) -> None:
+        expected_resolved = expected_release.resolve()
+        for unit in (BROKER_UNIT, REFRESH_SERVICE):
+            rel_str, _ = _parse_exec_start(self.systemd_dir / unit, self.systemd_dir / f"{unit}.d")
+            if Path(rel_str).resolve() != expected_resolved:
+                raise SwitchError(
+                    f"{unit} effective release {rel_str} does not match expected {expected_resolved}"
+                )
+        if forbidden_pid is not None and forbidden_pid > 0 and pid == forbidden_pid:
+            raise SwitchError(f"{BROKER_UNIT} MainPID {pid} was not replaced during rollback")
+        cmdline_path = Path(f"/proc/{pid}/cmdline")
+        if cmdline_path.is_file():
+            try:
+                raw_args = cmdline_path.read_bytes().split(b"\x00")
+            except OSError as exc:
+                raise SwitchError(f"{BROKER_UNIT} MainPID {pid} cmdline unreadable: {exc}") from exc
+            for raw_arg in raw_args:
+                if not raw_arg:
+                    continue
+                arg = raw_arg.decode("utf-8", errors="replace")
+                match = _EXEC_RE.match(arg)
+                if match is not None and Path(match.group(1)).resolve() != expected_resolved:
+                    raise SwitchError(
+                        f"{BROKER_UNIT} MainPID {pid} running {arg}, expected {expected_resolved}"
+                    )
 
     def check_broker_active(self, *, timeout: float = 10.0) -> int:
         out = self._run("show", BROKER_UNIT, "--property=ActiveState,MainPID", timeout=timeout)
@@ -694,19 +779,36 @@ def run_switch(args: argparse.Namespace) -> int:
                     )
             if rollback_ok:
                 try:
-                    units.stop_units(timeout=args.systemctl_timeout)
-                except SwitchError as stop_exc:
-                    print(f"switch-release: rollback stop warning: {stop_exc}", file=sys.stderr)
-                try:
-                    units.restore()
-                    units.daemon_reload(timeout=args.systemctl_timeout)
-                    units.start_units(timeout=args.systemctl_timeout)
-                except (SwitchError, OSError) as restore_exc:
-                    rollback_ok = False
-                    print(
-                        f"switch-release: rollback restore error: {restore_exc}",
-                        file=sys.stderr,
-                    )
+                    pre_rollback_pid = units.try_read_main_pid(timeout=args.systemctl_timeout)
+                    try:
+                        units.stop_units(timeout=args.systemctl_timeout)
+                    except SwitchError as stop_exc:
+                        rollback_ok = False
+                        print(f"switch-release: rollback stop error: {stop_exc}", file=sys.stderr)
+                    try:
+                        units.restore()
+                        units.daemon_reload(timeout=args.systemctl_timeout)
+                    except (SwitchError, OSError) as restore_exc:
+                        rollback_ok = False
+                        print(
+                            f"switch-release: rollback restore error: {restore_exc}",
+                            file=sys.stderr,
+                        )
+                    if rollback_ok:
+                        try:
+                            units.start_units(timeout=args.systemctl_timeout)
+                            rb_pid = units.check_broker_active(timeout=args.systemctl_timeout)
+                            units.verify_running_release(
+                                units.previous_release,
+                                pid=rb_pid,
+                                forbidden_pid=pre_rollback_pid,
+                            )
+                        except SwitchError as start_exc:
+                            rollback_ok = False
+                            print(
+                                f"switch-release: rollback start/verify error: {start_exc}",
+                                file=sys.stderr,
+                            )
                 finally:
                     _release_guard(guard_fd)
                     guard_fd = None

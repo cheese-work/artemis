@@ -1390,6 +1390,101 @@ if cmd == "start":
             row = conn.execute("SELECT active FROM broker_maintenance WHERE singleton=1").fetchone()
             self.assertEqual(row[0], 1)
 
+    def test_rollback_stop_failure_leaves_new_broker_alive_and_keeps_barrier_active(self):
+        _write_units(
+            self.systemd_dir, self.new_release, self.state_dir, self.comp_path, self.reg_path
+        )
+        self._start_initial_stub(barrier=True)
+        target = _make_release(self.root, "target_rel_rbstop", revision="targetrb1", barrier=True)
+        bad_log_dir = self.root / "rb_stop_log_dir"
+        bad_log_dir.mkdir()
+        first_stop_done = self.root / "first_stop_done.flag"
+        extra = f"""
+if cmd == "stop":
+    if not Path({str(first_stop_done)!r}).exists():
+        Path({str(first_stop_done)!r}).write_text("1", encoding="utf-8")
+    else:
+        # Rollback stop fails and leaves the new-release stub broker alive!
+        print("rollback stop failed: unit still running", file=sys.stderr)
+        sys.exit(1)
+"""
+        _write_fake_systemctl(
+            self.systemctl,
+            systemd_dir=self.systemd_dir,
+            guard_path=self.guard_path,
+            log_path=self.log_path,
+            pid_file=self.pid_file,
+            stub_broker=self.stub_broker,
+            broker_sock=self.broker_sock,
+            control_sock=self.control_sock,
+            db_path=self.db_path,
+            extra_python=extra,
+        )
+        # Switch fails at switch-log OSError after target broker started, then rollback stop fails.
+        cmd = self._base_cmd(target, "--hold-limit", "15")
+        idx = cmd.index("--switch-log")
+        cmd[idx + 1] = str(bad_log_dir)
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("rollback stop error", res.stderr)
+        # Target broker stayed alive and barrier must NOT be cleared.
+        new_pid = int(self.pid_file.read_text(encoding="utf-8").strip())
+        os.kill(new_pid, 0)
+        status = rpc(self.control_sock, {"op": "maintenance", "args": {"action": "status"}})
+        self.assertTrue(status["active"], msg=status)
+        # Guard must be released on exit.
+        fd = os.open(self.guard_path, os.O_RDWR)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+    def test_rollback_unchanged_main_pid_rejected_and_keeps_barrier_active(self):
+        _write_units(
+            self.systemd_dir, self.new_release, self.state_dir, self.comp_path, self.reg_path
+        )
+        self._start_initial_stub(barrier=True)
+        target = _make_release(self.root, "target_rel_samepid", revision="targetsp1", barrier=True)
+        bad_log_dir = self.root / "rb_samepid_log_dir"
+        bad_log_dir.mkdir()
+        first_stop_done = self.root / "first_stop_sp_done.flag"
+        first_start_done = self.root / "first_start_sp_done.flag"
+        extra = f"""
+if cmd == "stop":
+    if not Path({str(first_stop_done)!r}).exists():
+        Path({str(first_stop_done)!r}).write_text("1", encoding="utf-8")
+    else:
+        # Rollback stop returns 0 without stopping the target broker.
+        sys.exit(0)
+if cmd == "start":
+    if not Path({str(first_start_done)!r}).exists():
+        Path({str(first_start_done)!r}).write_text("1", encoding="utf-8")
+    else:
+        # Rollback start returns 0 without replacing MainPID.
+        sys.exit(0)
+"""
+        _write_fake_systemctl(
+            self.systemctl,
+            systemd_dir=self.systemd_dir,
+            guard_path=self.guard_path,
+            log_path=self.log_path,
+            pid_file=self.pid_file,
+            stub_broker=self.stub_broker,
+            broker_sock=self.broker_sock,
+            control_sock=self.control_sock,
+            db_path=self.db_path,
+            extra_python=extra,
+        )
+        cmd = self._base_cmd(target, "--hold-limit", "15")
+        idx = cmd.index("--switch-log")
+        cmd[idx + 1] = str(bad_log_dir)
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("was not replaced during rollback", res.stderr)
+        status = rpc(self.control_sock, {"op": "maintenance", "args": {"action": "status"}})
+        self.assertTrue(status["active"], msg=status)
+
     def test_incomplete_manifest_and_unverified_or_altered_code_rejected(self):
         self._start_initial_stub(barrier=False)
 
@@ -1459,13 +1554,73 @@ if cmd == "start":
 
     def test_valid_manifest_with_backed_pycache_passes(self):
         self._start_initial_stub(barrier=False)
-        pycache = self.new_release / "tools/device-lease/__pycache__"
-        pycache.mkdir()
-        (pycache / "broker.cpython-312.pyc").write_bytes(b"pyc")
+        broker_py = self.new_release / "tools/device-lease/broker.py"
+        # Compile with python3 (matching switch-release's #!/usr/bin/env python3 interpreter).
+        subprocess.run(
+            ["python3", "-m", "py_compile", str(broker_py)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
         res = subprocess.run(
-            self._base_cmd(self.new_release), capture_output=True, text=True, timeout=10
+            self._base_cmd(self.new_release), capture_output=True, text=True, timeout=15
         )
         self.assertEqual(res.returncode, 0, msg=f"stdout={res.stdout}\nstderr={res.stderr}")
+
+    def test_tampered_valid_pycache_against_verified_source_rejected(self):
+        self._start_initial_stub(barrier=False)
+
+        # Case 1: Timestamp + size valid .pyc whose bytecode executes tampered code.
+        rel_ts = _make_release(self.root, "rel_tampered_ts_pyc")
+        broker_py = rel_ts / "tools/device-lease/broker.py"
+        orig_text = broker_py.read_text(encoding="utf-8")
+        # Same exact length as orig_text so st_size matches the compiled .pyc header.
+        tampered_text = "VERSION = '" + ("X" * len("rel_tampered_ts_pyc")) + "'\n"
+        self.assertEqual(len(orig_text), len(tampered_text))
+        orig_stat = broker_py.stat()
+        broker_py.write_text(tampered_text, encoding="utf-8")
+        os.utime(broker_py, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
+        subprocess.run(
+            ["python3", "-m", "py_compile", str(broker_py)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        # Restore the verified source with identical mtime & size; SHA256SUMS passes on broker.py,
+        # and Python's import loader would trust the tampered .pyc!
+        broker_py.write_text(orig_text, encoding="utf-8")
+        os.utime(broker_py, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
+
+        res_ts = subprocess.run(self._base_cmd(rel_ts), capture_output=True, text=True, timeout=15)
+        self.assertNotEqual(res_ts.returncode, 0)
+        self.assertIn("bytecode mismatch", res_ts.stderr)
+
+        # Case 2: Unchecked-hash valid .pyc whose bytecode executes tampered code.
+        rel_hash = _make_release(self.root, "rel_tampered_hash_pyc")
+        broker_py_h = rel_hash / "tools/device-lease/broker.py"
+        orig_text_h = broker_py_h.read_text(encoding="utf-8")
+        tampered_text_h = "VERSION = 'tampered_hash'\n"
+        broker_py_h.write_text(tampered_text_h, encoding="utf-8")
+        subprocess.run(
+            [
+                "python3",
+                "-c",
+                "import py_compile, sys; "
+                "py_compile.compile(sys.argv[1], doraise=True, invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH)",
+                str(broker_py_h),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        broker_py_h.write_text(orig_text_h, encoding="utf-8")
+
+        res_hash = subprocess.run(
+            self._base_cmd(rel_hash), capture_output=True, text=True, timeout=15
+        )
+        self.assertNotEqual(res_hash.returncode, 0)
+        self.assertIn("bytecode mismatch", res_hash.stderr)
+        self.assertFalse(self.log_path.exists())
 
 
 if __name__ == "__main__":
