@@ -7,12 +7,12 @@ import socket
 MAX_FRAME = 65536
 
 
-def rpc(socket_path, request):
+def rpc(socket_path, request, timeout=15):
     encoded = json.dumps(request).encode() + b"\n"
     if len(encoded) > MAX_FRAME:
         raise ValueError("request is too large")
     with socket.socket(socket.AF_UNIX) as client:
-        client.settimeout(15)
+        client.settimeout(timeout)
         client.connect(str(socket_path))
         client.sendall(encoded)
         with client.makefile("rb") as stream:

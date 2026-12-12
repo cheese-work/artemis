@@ -9,6 +9,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -90,6 +91,9 @@ _DDL = (
     "CREATE TABLE IF NOT EXISTS broker_fence_steps ("
     "seq INTEGER PRIMARY KEY AUTOINCREMENT, lease_id TEXT NOT NULL, recorded_at REAL NOT NULL, "
     "step TEXT NOT NULL, result TEXT NOT NULL, check_name TEXT, details TEXT)",
+    "CREATE TABLE IF NOT EXISTS broker_maintenance ("
+    "singleton INTEGER PRIMARY KEY CHECK(singleton=1), active INTEGER NOT NULL, "
+    "updated_at REAL NOT NULL, reason TEXT, owner TEXT)",
 )
 
 _SNAPSHOT_SETTINGS = frozenset(
@@ -395,6 +399,8 @@ class Broker:
                 raise Refused("lease_not_active")
             if self.draining:
                 raise Refused("draining")
+            if self._maintenance_active(conn):
+                raise Refused("maintenance")
             if self._admission.unavailable or not self._admission.audit_ok:
                 raise Refused("admission_unavailable")
             if group["expires_at"] - now > group["ttl"] / 3:
@@ -602,6 +608,7 @@ class Broker:
                 "snapshot": {
                     "now": now,
                     "draining": self.draining or self._authority(conn)["state"] != "enabled",
+                    "maintenance": self._maintenance_active(conn),
                     "authority": self._authority(conn),
                     "caller_authority": [self.authority_name, self.authority_generation],
                     "tickets": [
@@ -1088,12 +1095,163 @@ class Broker:
         """Named owner supplies recovery evidence; leader verification still follows."""
         self._text(recovery_owner, evidence)
         with self.transaction() as (conn, now):
+            if self._maintenance_active(conn):
+                raise Refused("maintenance")
             group = self._view(conn, lease_id)
             if group["state"] != "quarantine" or group["recovery_owner"] != recovery_owner:
                 raise Refused("recovery_owner_required")
             self._event(conn, "recovery_evidence", now, group, evidence=evidence)
             conn.execute("UPDATE broker_groups SET state='verifying' WHERE lease_id=?", (lease_id,))
             return self._view(conn, lease_id)
+
+    @staticmethod
+    def _maintenance_state(conn):
+        row = conn.execute(
+            "SELECT active, updated_at, reason FROM broker_maintenance WHERE singleton=1"
+        ).fetchone()
+        if row is None:
+            return {"active": False, "updated_at": None, "reason": None}
+        return {
+            "active": bool(row["active"]),
+            "updated_at": row["updated_at"],
+            "reason": row["reason"],
+        }
+
+    @staticmethod
+    def _maintenance_active(conn):
+        row = conn.execute("SELECT active FROM broker_maintenance WHERE singleton=1").fetchone()
+        return bool(row and row[0])
+
+    @staticmethod
+    def _in_flight_groups(conn):
+        return [
+            r[0]
+            for r in conn.execute(
+                "SELECT lease_id FROM broker_groups "
+                "WHERE state IN ('active', 'fencing', 'cleaning', 'verifying') "
+                "ORDER BY lease_id"
+            ).fetchall()
+        ]
+
+    def maintenance(self, *, action, timeout=300, reason=None, owner=None):
+        """Leader control plane: begin, end, or read the persisted maintenance barrier."""
+        if action not in {"begin", "end", "status"}:
+            raise Refused("invalid_request")
+        if reason is not None:
+            self._text(reason)
+        if owner is not None:
+            self._text(owner)
+        if action == "status":
+            with self.transaction(allow_audit_failure=True) as (conn, now):
+                return self._maintenance_state(conn)
+        if action == "end":
+            with self.transaction(allow_audit_failure=True) as (conn, now):
+                current = conn.execute(
+                    "SELECT active, owner FROM broker_maintenance WHERE singleton=1"
+                ).fetchone()
+                if current is not None and current["active"]:
+                    if owner is None or owner != current["owner"]:
+                        raise Refused("maintenance_not_yours")
+                    conn.execute(
+                        "UPDATE broker_maintenance SET active=0, updated_at=?, reason=NULL, "
+                        "owner=NULL WHERE singleton=1",
+                        (now,),
+                    )
+                    audit.enqueue(
+                        conn,
+                        "maintenance_end",
+                        now,
+                        agent="control",
+                        run_id="control",
+                        issue="maintenance",
+                        devices=[],
+                    )
+                    self._schedule(conn, now)
+                return self._maintenance_state(conn)
+        if (
+            isinstance(timeout, bool)
+            or type(timeout) not in (int, float)
+            or not math.isfinite(timeout)
+            or timeout < 0
+        ):
+            raise Refused("invalid_request")
+        self._text(owner)
+
+        deadline = self.monotonic() + timeout
+        acquired_owner = False
+        settled = False
+        try:
+            while True:
+                with self.transaction(allow_audit_failure=True) as (conn, now):
+                    self._expire(conn, now)
+                    current = conn.execute(
+                        "SELECT active, owner FROM broker_maintenance WHERE singleton=1"
+                    ).fetchone()
+                    if not acquired_owner:
+                        if current is not None and current["active"]:
+                            if timeout == 0 or self._mono >= deadline:
+                                settled = True
+                                raise Refused("maintenance_timeout")
+                        else:
+                            conn.execute(
+                                "INSERT INTO broker_maintenance VALUES (1,1,?,?,?) "
+                                "ON CONFLICT(singleton) DO UPDATE SET active=1, "
+                                "updated_at=excluded.updated_at, reason=excluded.reason, "
+                                "owner=excluded.owner",
+                                (now, reason, owner),
+                            )
+                            acquired_owner = True
+                    elif current is None or not current["active"] or current["owner"] != owner:
+                        settled = True
+                        raise Refused("maintenance_interrupted")
+
+                    if acquired_owner:
+                        busy = self._in_flight_groups(conn)
+                        if not busy:
+                            audit.enqueue(
+                                conn,
+                                "maintenance_begin",
+                                now,
+                                agent="control",
+                                run_id="control",
+                                issue="maintenance",
+                                devices=[],
+                                reason=reason,
+                            )
+                            settled = True
+                            return dict(self._maintenance_state(conn), owner=owner)
+                        if timeout == 0 or self._mono >= deadline:
+                            conn.execute(
+                                "UPDATE broker_maintenance SET active=0, updated_at=?, "
+                                "reason=NULL, owner=NULL WHERE singleton=1 AND owner=?",
+                                (now, owner),
+                            )
+                            audit.enqueue(
+                                conn,
+                                "maintenance_timeout",
+                                now,
+                                agent="control",
+                                run_id="control",
+                                issue="maintenance",
+                                devices=[],
+                                in_flight=busy,
+                            )
+                            settled = True
+                            raise Refused("maintenance_timeout", in_flight=busy)
+                remaining = deadline - self._mono
+                if remaining > 0:
+                    time.sleep(min(0.05, remaining))
+        finally:
+            if acquired_owner and not settled:
+                try:
+                    with self.transaction(allow_audit_failure=True) as (conn, now):
+                        conn.execute(
+                            "UPDATE broker_maintenance SET active=0, updated_at=?, "
+                            "reason=NULL, owner=NULL WHERE singleton=1 AND owner=?",
+                            (now, owner),
+                        )
+                except (OSError, sqlite3.Error, Refused):
+                    pass
 
     @staticmethod
     def _text(*values):
@@ -1360,6 +1518,7 @@ class Broker:
                 return
             if (
                 self.draining
+                or self._maintenance_active(conn)
                 or self._admission.unavailable
                 or not self._admission.audit_ok
                 or conn.execute("SELECT 1 FROM broker_reconcile LIMIT 1").fetchone()
@@ -1429,6 +1588,8 @@ class Broker:
                 ticket = self._ticket_view(conn, ticket_id)
             if self.draining:
                 raise Refused("draining")
+            if self._maintenance_active(conn):
+                raise Refused("maintenance")
             if conn.execute("SELECT 1 FROM broker_reconcile LIMIT 1").fetchone():
                 raise Refused("restart_reconcile")
             if ticket["binding"] is not None:
@@ -1526,6 +1687,8 @@ class Broker:
         """Owner-only snapshot; no poll refresh and no client property credential."""
         with self.transaction() as (conn, now):
             self._expire(conn, now)
+            if self._maintenance_active(conn):
+                return []
             return [
                 dict(t)
                 for t in self._tickets(conn)
@@ -1552,6 +1715,8 @@ class Broker:
             raise Refused("invalid_request")
         with self.transaction() as (conn, now):
             self._expire(conn, now)
+            if self._maintenance_active(conn):
+                raise Refused("maintenance")
             ticket = self._ticket_view(conn, ticket_id)
             if ticket["state"] != "offered" or ticket["offer_sequence"] != offer_sequence:
                 raise Refused("offer_stale")
@@ -1581,6 +1746,7 @@ class Broker:
         if (
             self._authority(conn)["state"] != "enabled"
             or self.draining
+            or self._maintenance_active(conn)
             or conn.execute("SELECT 1 FROM broker_reconcile LIMIT 1").fetchone()
         ):
             return
@@ -1862,6 +2028,7 @@ class Broker:
                     return
                 if (
                     self.draining
+                    or self._maintenance_active(conn)
                     or self._admission.unavailable
                     or not self._admission.audit_ok
                     or conn.execute("SELECT 1 FROM broker_reconcile LIMIT 1").fetchone()
@@ -1910,6 +2077,8 @@ class Broker:
                     return self._decide(entry, self._startup_replay(conn, replay))
                 if self.draining:
                     raise Refused("draining")
+                if self._maintenance_active(conn):
+                    raise Refused("maintenance")
                 if self._admission.unavailable or not self._admission.audit_ok:
                     raise Refused("admission_unavailable")
                 if conn.execute("SELECT 1 FROM broker_reconcile LIMIT 1").fetchone():
@@ -2094,6 +2263,7 @@ class Broker:
                 return
             if (
                 self.draining
+                or self._maintenance_active(conn)
                 or self._admission.unavailable
                 or not self._admission.audit_ok
                 or conn.execute("SELECT 1 FROM broker_reconcile LIMIT 1").fetchone()
@@ -2190,6 +2360,8 @@ class Broker:
                 )
             if self.draining:
                 raise Refused("draining")
+            if self._maintenance_active(conn):
+                raise Refused("maintenance")
             if self._admission.unavailable or not self._admission.audit_ok:
                 raise Refused("admission_unavailable")
             if conn.execute("SELECT 1 FROM broker_reconcile LIMIT 1").fetchone():
