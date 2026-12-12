@@ -145,6 +145,7 @@ def _fake_adb_responder(
     account_output=None,
     forward_output="\n",
     reverse_output="\n",
+    date_output="1765526400 +0700",
 ):
     packages = ["com.example.app"] if packages is None else packages
     dumpsys_packages = (
@@ -209,6 +210,8 @@ def _fake_adb_responder(
             return forward_output
         if args == ["reverse", "--list"]:
             return reverse_output
+        if args == ["shell", "date", "+%s %z"]:
+            return date_output + "\n"
         raise AssertionError(f"unexpected adb args: {args}")
 
     return adb
@@ -558,6 +561,7 @@ class AutocleanSnapshotTests(unittest.TestCase):
             "unparseable_setting": {"setting_wifi": "Failure calling service settings\n"},
             "unparseable_account": {"account": "Can't find service: account\n"},
             "malformed_forward": {"forward": "malformed\n"},
+            "invalid_date": {"date": "not-a-clock\n"},
             "adb_timeout": {"raise": subprocess.TimeoutExpired("adb", 5)},
         }
 
@@ -592,6 +596,8 @@ class AutocleanSnapshotTests(unittest.TestCase):
                             return _fault["account"]
                         if args == ["forward", "--list"] and "forward" in _fault:
                             return _fault["forward"]
+                        if args == ["shell", "date", "+%s %z"] and "date" in _fault:
+                            return _fault["date"]
                     return _base(endpoint, args, timeout)
 
                 # Case A: only rig-1 is targeted (rig-2 excluded by device_id); ticket stays queued, no grant.
@@ -979,7 +985,9 @@ class AutocleanCleanupTests(unittest.TestCase):
                 Device("root-1", pool="root", restricted=False, identity_confirmed=True),
             ]
         )
-        self.recovery = OwnedRecovery(self.path, registry=self.registry, monotonic=lambda: self.now)
+        self.recovery = OwnedRecovery(
+            self.path, registry=self.registry, monotonic=lambda: self.now, clock=lambda: self.now
+        )
         self.broker = Broker(
             self.path,
             self.registry,
@@ -1015,6 +1023,7 @@ class AutocleanCleanupTests(unittest.TestCase):
         packages=None,
         dumpsys_packages=None,
         settings=None,
+        date_output=None,
         run_id="run-1",
         idempotency_key="take-1",
     ):
@@ -1022,10 +1031,13 @@ class AutocleanCleanupTests(unittest.TestCase):
             proc, binding = self.worker()
         else:
             proc = None
+        if date_output is None:
+            date_output = f"{int(self.now)} +0700"
         adb = _fake_adb_responder(
             packages=packages,
             dumpsys_packages=dumpsys_packages,
             settings=settings,
+            date_output=date_output,
         )
         with patch.object(self.recovery, "_adb_endpoint", side_effect=adb):
             group = self.broker.acquire(
@@ -1064,6 +1076,7 @@ class AutocleanCleanupTests(unittest.TestCase):
         dumpsys_packages,
         settings,
         tz="+0700",
+        device_epoch=None,
         calls=None,
         uninstall_result="Success",
     ):
@@ -1079,6 +1092,9 @@ class AutocleanCleanupTests(unittest.TestCase):
                 return f"package:{pkg}\n" if pkg in packages else ""
             if args == ["shell", "date", "+%z"]:
                 return tz + "\n"
+            if args == ["shell", "date", "+%s %z"]:
+                epoch = int(self.now) if device_epoch is None else device_epoch
+                return f"{epoch} {tz}\n"
             if args[:3] == ["shell", "dumpsys", "package"] and len(args) == 4:
                 return dumpsys_packages[args[3]]
             if args[:3] == ["shell", "settings", "get"] and len(args) == 5:
@@ -1109,7 +1125,8 @@ class AutocleanCleanupTests(unittest.TestCase):
                 )
             },
         )
-        current_packages = ["com.example.app", "com.example.newapp", "com.example.same_sec"]
+        self.now += 120
+        current_packages = ["com.example.app", "com.example.newapp", "com.example.next_sec"]
         dumpsys_map = {
             "com.example.app": _dumpsys_package(
                 "com.example.app",
@@ -1121,10 +1138,10 @@ class AutocleanCleanupTests(unittest.TestCase):
                 first_install="2026-12-12 15:02:00",
                 last_update="2026-12-12 15:02:00",
             ),
-            "com.example.same_sec": _dumpsys_package(
-                "com.example.same_sec",
-                first_install="2026-12-12 15:00:00",
-                last_update="2026-12-12 15:00:00",
+            "com.example.next_sec": _dumpsys_package(
+                "com.example.next_sec",
+                first_install="2026-12-12 15:00:01",
+                last_update="2026-12-12 15:00:01",
             ),
         }
         settings = {
@@ -1152,7 +1169,276 @@ class AutocleanCleanupTests(unittest.TestCase):
         self.assertTrue(lock_free)
         self.assertEqual(current_packages, ["com.example.app"])
         uninstalled = [c[1][1] for c in calls if c[1][0] == "uninstall"]
-        self.assertEqual(sorted(uninstalled), ["com.example.newapp", "com.example.same_sec"])
+        self.assertEqual(sorted(uninstalled), ["com.example.newapp", "com.example.next_sec"])
+
+    def test_same_second_and_clock_uncertainty_quarantine_without_uninstall(self):
+        grant_dt = datetime(2026, 12, 12, 15, 0, 0, tzinfo=self.ict)
+        grant_epoch = int(grant_dt.timestamp())
+
+        # 1. Same-second gap: grant at 15:00:00.500, omitted package displays 15:00:00 -> quarantine.
+        self.now = grant_epoch + 0.5
+        group_same, worker_same = self.acquire_with_snapshot(
+            packages=["com.example.app"],
+            dumpsys_packages={"com.example.app": _dumpsys_package("com.example.app")},
+            date_output=f"{grant_epoch} +0700",
+            run_id="run-same-sec",
+            idempotency_key="same-sec",
+        )
+        self.now += 30
+        pkgs_same = ["com.example.app", "com.example.ambiguous"]
+        calls_same = []
+        adb_same = self._mutable_adb(
+            packages=pkgs_same,
+            dumpsys_packages={
+                "com.example.app": _dumpsys_package("com.example.app"),
+                "com.example.ambiguous": _dumpsys_package(
+                    "com.example.ambiguous",
+                    first_install="2026-12-12 15:00:00",
+                    last_update="2026-12-12 15:00:00",
+                ),
+            },
+            settings={
+                ("global", "stay_on_while_plugged_in"): "3",
+                ("system", "screen_brightness"): "128",
+            },
+            calls=calls_same,
+        )
+        try:
+            self.assertEqual(
+                self.release_and_maintain(group_same, adb_side_effect=adb_same, worker=worker_same),
+                "quarantine",
+            )
+            self.assertIn("com.example.ambiguous", pkgs_same)
+            self.assertFalse(any(c[1][0] == "uninstall" for c in calls_same))
+        finally:
+            with sqlite3.connect(self.path) as conn:
+                conn.execute(
+                    "UPDATE broker_groups SET state='released' WHERE lease_id=?",
+                    (group_same["lease_id"],),
+                )
+
+        # 2. Device clock ahead of host at grant: omitted package before device grant epoch -> quarantine,
+        #    even though its timestamp is after host grant time.
+        self.now = grant_epoch
+        skewed_grant_epoch = grant_epoch + 600  # device clock is 15:10:00 while host is 15:00:00
+        group_skew, worker_skew = self.acquire_with_snapshot(
+            packages=["com.example.app"],
+            dumpsys_packages={"com.example.app": _dumpsys_package("com.example.app")},
+            date_output=f"{skewed_grant_epoch} +0700",
+            run_id="run-skew",
+            idempotency_key="skew",
+        )
+        self.now += 60
+        pkgs_skew = ["com.example.app", "com.example.pregrant_skew"]
+        calls_skew = []
+        adb_skew = self._mutable_adb(
+            packages=pkgs_skew,
+            dumpsys_packages={
+                "com.example.app": _dumpsys_package("com.example.app"),
+                "com.example.pregrant_skew": _dumpsys_package(
+                    "com.example.pregrant_skew",
+                    first_install="2026-12-12 15:05:00",
+                    last_update="2026-12-12 15:05:00",
+                ),
+            },
+            settings={
+                ("global", "stay_on_while_plugged_in"): "3",
+                ("system", "screen_brightness"): "128",
+            },
+            device_epoch=skewed_grant_epoch + 60,
+            calls=calls_skew,
+        )
+        try:
+            self.assertEqual(
+                self.release_and_maintain(group_skew, adb_side_effect=adb_skew, worker=worker_skew),
+                "quarantine",
+            )
+            self.assertIn("com.example.pregrant_skew", pkgs_skew)
+            self.assertFalse(any(c[1][0] == "uninstall" for c in calls_skew))
+        finally:
+            with sqlite3.connect(self.path) as conn:
+                conn.execute(
+                    "UPDATE broker_groups SET state='released' WHERE lease_id=?",
+                    (group_skew["lease_id"],),
+                )
+
+        # 3. Device clock drift/jump during lease -> quarantine without uninstall.
+        self.now = grant_epoch
+        group_drift, worker_drift = self.acquire_with_snapshot(
+            packages=["com.example.app"],
+            dumpsys_packages={"com.example.app": _dumpsys_package("com.example.app")},
+            date_output=f"{grant_epoch} +0700",
+            run_id="run-drift",
+            idempotency_key="drift",
+        )
+        self.now += 120
+        pkgs_drift = ["com.example.app", "com.example.after"]
+        calls_drift = []
+        adb_drift = self._mutable_adb(
+            packages=pkgs_drift,
+            dumpsys_packages={
+                "com.example.app": _dumpsys_package("com.example.app"),
+                "com.example.after": _dumpsys_package(
+                    "com.example.after",
+                    first_install="2026-12-12 15:02:00",
+                    last_update="2026-12-12 15:02:00",
+                ),
+            },
+            settings={
+                ("global", "stay_on_while_plugged_in"): "3",
+                ("system", "screen_brightness"): "128",
+            },
+            device_epoch=grant_epoch + 30,  # host elapsed 120s, device elapsed 30s
+            calls=calls_drift,
+        )
+        try:
+            self.assertEqual(
+                self.release_and_maintain(
+                    group_drift, adb_side_effect=adb_drift, worker=worker_drift
+                ),
+                "quarantine",
+            )
+            self.assertIn("com.example.after", pkgs_drift)
+            self.assertFalse(any(c[1][0] == "uninstall" for c in calls_drift))
+        finally:
+            with sqlite3.connect(self.path) as conn:
+                conn.execute(
+                    "UPDATE broker_groups SET state='released' WHERE lease_id=?",
+                    (group_drift["lease_id"],),
+                )
+
+        # 4. Timezone change during lease (+0700 -> +0000) -> quarantine without uninstall.
+        self.now = grant_epoch
+        group_tz, worker_tz = self.acquire_with_snapshot(
+            packages=["com.example.app"],
+            dumpsys_packages={"com.example.app": _dumpsys_package("com.example.app")},
+            date_output=f"{grant_epoch} +0700",
+            run_id="run-tz-change",
+            idempotency_key="tz-change",
+        )
+        self.now += 60
+        pkgs_tz = ["com.example.app", "com.example.tz"]
+        calls_tz = []
+        adb_tz = self._mutable_adb(
+            packages=pkgs_tz,
+            dumpsys_packages={
+                "com.example.app": _dumpsys_package("com.example.app"),
+                "com.example.tz": _dumpsys_package(
+                    "com.example.tz",
+                    first_install="2026-12-12 15:01:00",
+                    last_update="2026-12-12 15:01:00",
+                ),
+            },
+            settings={
+                ("global", "stay_on_while_plugged_in"): "3",
+                ("system", "screen_brightness"): "128",
+            },
+            tz="+0000",
+            calls=calls_tz,
+        )
+        try:
+            self.assertEqual(
+                self.release_and_maintain(group_tz, adb_side_effect=adb_tz, worker=worker_tz),
+                "quarantine",
+            )
+            self.assertIn("com.example.tz", pkgs_tz)
+            self.assertFalse(any(c[1][0] == "uninstall" for c in calls_tz))
+        finally:
+            with sqlite3.connect(self.path) as conn:
+                conn.execute(
+                    "UPDATE broker_groups SET state='released' WHERE lease_id=?",
+                    (group_tz["lease_id"],),
+                )
+
+        # 5. Missing grant clock basis row -> quarantine without uninstall.
+        self.now = grant_epoch
+        group_noclock, worker_noclock = self.acquire_with_snapshot(
+            packages=["com.example.app"],
+            dumpsys_packages={"com.example.app": _dumpsys_package("com.example.app")},
+            date_output=f"{grant_epoch} +0700",
+            run_id="run-no-clock",
+            idempotency_key="no-clock",
+        )
+        with sqlite3.connect(self.path) as conn:
+            conn.execute(
+                "DELETE FROM broker_snapshot_clocks WHERE lease_id=?",
+                (group_noclock["lease_id"],),
+            )
+        self.now += 60
+        pkgs_noclock = ["com.example.app", "com.example.noclock"]
+        calls_noclock = []
+        adb_noclock = self._mutable_adb(
+            packages=pkgs_noclock,
+            dumpsys_packages={
+                "com.example.app": _dumpsys_package("com.example.app"),
+                "com.example.noclock": _dumpsys_package(
+                    "com.example.noclock",
+                    first_install="2026-12-12 15:01:00",
+                    last_update="2026-12-12 15:01:00",
+                ),
+            },
+            settings={
+                ("global", "stay_on_while_plugged_in"): "3",
+                ("system", "screen_brightness"): "128",
+            },
+            calls=calls_noclock,
+        )
+        try:
+            self.assertEqual(
+                self.release_and_maintain(
+                    group_noclock, adb_side_effect=adb_noclock, worker=worker_noclock
+                ),
+                "quarantine",
+            )
+            self.assertIn("com.example.noclock", pkgs_noclock)
+            self.assertFalse(any(c[1][0] == "uninstall" for c in calls_noclock))
+        finally:
+            with sqlite3.connect(self.path) as conn:
+                conn.execute(
+                    "UPDATE broker_groups SET state='released' WHERE lease_id=?",
+                    (group_noclock["lease_id"],),
+                )
+
+        # 6. Steady skewed device clock (+600s ahead of host) uninstalls a genuinely post-grant package.
+        self.now = grant_epoch
+        group_steady_skew, worker_steady_skew = self.acquire_with_snapshot(
+            packages=["com.example.app"],
+            dumpsys_packages={"com.example.app": _dumpsys_package("com.example.app")},
+            date_output=f"{skewed_grant_epoch} +0700",
+            run_id="run-steady-skew",
+            idempotency_key="steady-skew",
+        )
+        self.now += 120
+        pkgs_steady_skew = ["com.example.app", "com.example.postgrant_skew"]
+        calls_steady_skew = []
+        adb_steady_skew = self._mutable_adb(
+            packages=pkgs_steady_skew,
+            dumpsys_packages={
+                "com.example.app": _dumpsys_package("com.example.app"),
+                "com.example.postgrant_skew": _dumpsys_package(
+                    "com.example.postgrant_skew",
+                    first_install="2026-12-12 15:11:00",
+                    last_update="2026-12-12 15:11:00",
+                ),
+            },
+            settings={
+                ("global", "stay_on_while_plugged_in"): "3",
+                ("system", "screen_brightness"): "128",
+            },
+            device_epoch=skewed_grant_epoch + 120,
+            calls=calls_steady_skew,
+        )
+        self.assertEqual(
+            self.release_and_maintain(
+                group_steady_skew, adb_side_effect=adb_steady_skew, worker=worker_steady_skew
+            ),
+            "verifying",
+        )
+        self.assertEqual(pkgs_steady_skew, ["com.example.app"])
+        self.assertEqual(
+            [c[1][1] for c in calls_steady_skew if c[1][0] == "uninstall"],
+            ["com.example.postgrant_skew"],
+        )
 
     def test_snapshot_gap_package_before_grant_not_removed_and_quarantines(self):
         # Test both ICT (+0700) and UTC (+0000) device clocks to ensure timezone-aware check.
@@ -1170,6 +1456,7 @@ class AutocleanCleanupTests(unittest.TestCase):
                             "com.example.app", first_install="2026-12-10 08:00:00"
                         )
                     },
+                    date_output=f"{int(self.now)} {tz}",
                     run_id=f"run-gap-{idx}",
                     idempotency_key=f"gap-{idx}",
                 )

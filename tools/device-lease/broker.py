@@ -84,6 +84,9 @@ _DDL = (
     "granted_at REAL NOT NULL, expires_at REAL NOT NULL, PRIMARY KEY(lease_id, device_id))",
     "CREATE TABLE IF NOT EXISTS broker_snapshots (lease_id TEXT NOT NULL, device_id TEXT NOT NULL, "
     "captured_at REAL NOT NULL, snapshot TEXT NOT NULL, PRIMARY KEY(lease_id, device_id))",
+    "CREATE TABLE IF NOT EXISTS broker_snapshot_clocks (lease_id TEXT NOT NULL, "
+    "device_id TEXT NOT NULL, host_time REAL NOT NULL, device_epoch INTEGER NOT NULL, "
+    "device_tz TEXT NOT NULL, PRIMARY KEY(lease_id, device_id))",
 )
 
 _SNAPSHOT_SETTINGS = frozenset(
@@ -2336,6 +2339,18 @@ class Broker:
                             json.dumps(snapshots[device_id], sort_keys=True),
                         ),
                     )
+                    clock_owner = getattr(self.snapshot_io, "__self__", None) or self.recovery_io
+                    consume_clock = getattr(clock_owner, "consume_snapshot_clock", None)
+                    clock_info = (
+                        consume_clock(device_id, self.admitted[device_id])
+                        if callable(consume_clock)
+                        else None
+                    )
+                    if clock_info is not None:
+                        conn.execute(
+                            "INSERT INTO broker_snapshot_clocks VALUES (?,?,?,?,?)",
+                            (lease_id, device_id, now, clock_info[0], clock_info[1]),
+                        )
                 elif self.snapshot_io is not None:
                     raise Refused("snapshot_unavailable")
         self._used(conn, now, devices)

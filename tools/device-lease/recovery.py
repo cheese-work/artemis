@@ -1,5 +1,6 @@
 """Trusted recovery composition. Adapters are owner-supplied; no device commands here."""
 
+import inspect
 import json
 import sqlite3
 
@@ -212,11 +213,12 @@ def recover_pending(broker):
                     broker.snapshot_io is not None or has_snapshot
                 ):
                     clean_snapshot = getattr(broker.recovery_io, "clean_snapshot", None)
-                    if (
-                        not callable(clean_snapshot)
-                        or remaining() <= 0
-                        or clean_snapshot(group, timeout=remaining()) is not True
-                    ):
+                    if not callable(clean_snapshot) or remaining() <= 0:
+                        raise RuntimeError("snapshot cleanup unconfirmed")
+                    clean_kwargs = {"timeout": remaining()}
+                    if "host_now" in inspect.signature(clean_snapshot).parameters:
+                        clean_kwargs["host_now"] = broker.clock()
+                    if clean_snapshot(group, **clean_kwargs) is not True:
                         raise RuntimeError("snapshot cleanup unconfirmed")
                 else:
                     for change in changes:

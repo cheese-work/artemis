@@ -19,6 +19,7 @@ import sqlite3
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 import zipfile
 import zlib
@@ -52,6 +53,7 @@ _PACKAGE_LINE_RE = re.compile(r"package:[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)
 _SETTING_VALUE_RE = re.compile(r"-?\d+(?:\.\d+)?")
 _TIME_RE = r"\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}"
 _TZ_OFFSET_RE = re.compile(r"^([+-])(\d{2}):?(\d{2})$")
+_MAX_CLOCK_DRIFT_SECONDS = 5.0
 _APK_SIG_BLOCK_MAGIC = b"APK Sig Block 42"
 _APK_SIG_V2_ID = 0x7109871A
 _APK_SIG_V3_ID = 0xF05368C0
@@ -275,6 +277,16 @@ def _parse_device_tz(raw_offset):
     return timezone(-delta if sign == "-" else delta)
 
 
+def _parse_device_clock(raw_output):
+    parts = raw_output.strip().split()
+    if len(parts) != 2 or not re.fullmatch(r"\d+", parts[0]):
+        raise ValueError(f"invalid device clock output: {raw_output!r}")
+    device_epoch = int(parts[0])
+    tz_str = parts[1]
+    _parse_device_tz(tz_str)
+    return device_epoch, tz_str
+
+
 def _parse_pm_paths(pm_output, package):
     paths = []
     for raw_line in pm_output.splitlines():
@@ -482,16 +494,30 @@ def _active_package_version_code(dumpsys_text, package):
 
 class OwnedRecovery:
     def __init__(
-        self, db_path, *, registry=None, adb="adb", multica="multica", monotonic=time.monotonic
+        self,
+        db_path,
+        *,
+        registry=None,
+        adb="adb",
+        multica="multica",
+        monotonic=time.monotonic,
+        clock=time.time,
     ):
-        self.db_path, self.adb, self.multica, self.monotonic = (
+        self.db_path, self.adb, self.multica, self.monotonic, self.clock = (
             Path(db_path),
             adb,
             multica,
             monotonic,
+            clock,
         )
         self._fenced = set()
         self.registry = registry
+        self._snapshot_clocks = {}
+        self._clock_lock = threading.Lock()
+
+    def consume_snapshot_clock(self, device_id, endpoint):
+        with self._clock_lock:
+            return self._snapshot_clocks.pop((device_id, endpoint), None)
 
     def _changes(self, group):
         with sqlite3.connect(self.db_path) as conn:
@@ -664,6 +690,11 @@ class OwnedRecovery:
             )
             for direction in ("forward", "reverse")
         }
+        device_epoch, device_tz = _parse_device_clock(
+            self._adb_endpoint(endpoint, ["shell", "date", "+%s %z"], remaining())
+        )
+        with self._clock_lock:
+            self._snapshot_clocks[(device_id, endpoint)] = (device_epoch, device_tz)
         return {
             "packages": packages,
             "settings": settings,
@@ -946,6 +977,14 @@ class OwnedRecovery:
                     (group["lease_id"],),
                 ).fetchall()
             }
+            clock_rows = {
+                r[0]: (r[1], r[2], r[3])
+                for r in conn.execute(
+                    "SELECT device_id, host_time, device_epoch, device_tz "
+                    "FROM broker_snapshot_clocks WHERE lease_id=?",
+                    (group["lease_id"],),
+                ).fetchall()
+            }
         snapshots = {}
         for device in devices:
             device_id = device["device_id"]
@@ -955,10 +994,24 @@ class OwnedRecovery:
             if type(captured_at) not in (int, float) or not math.isfinite(captured_at):
                 raise ValueError(f"invalid snapshot timestamp for {device_id}")
             validate_snapshot(snap)
-            snapshots[device_id] = (captured_at, snap)
+            clock_basis = clock_rows.get(device_id)
+            if clock_basis is not None:
+                host_time, device_epoch, device_tz = clock_basis
+                if (
+                    type(host_time) not in (int, float)
+                    or not math.isfinite(host_time)
+                    or type(device_epoch) is not int
+                    or device_epoch < 0
+                    or not isinstance(device_tz, str)
+                ):
+                    raise ValueError(f"invalid grant clock basis for {device_id}")
+                _parse_device_tz(device_tz)
+            snapshots[device_id] = (captured_at, snap, clock_basis)
         return snapshots
 
-    def _clean_device_snapshot(self, group, device_id, captured_at, snap, remaining):
+    def _clean_device_snapshot(
+        self, group, device_id, captured_at, snap, clock_basis, host_now, remaining
+    ):
         pm_output = self._adb(
             group, device_id, ["shell", "pm", "list", "packages", "-3"], remaining()
         )
@@ -966,23 +1019,38 @@ class OwnedRecovery:
         snap_packages = snap["packages"]
         extra_packages = [pkg for pkg in current_packages if pkg not in snap_packages]
         if extra_packages:
-            device_tz = _parse_device_tz(
-                self._adb(group, device_id, ["shell", "date", "+%z"], remaining())
+            if clock_basis is None:
+                raise ValueError(f"missing grant clock basis for {device_id}")
+            grant_host_time, grant_device_epoch, grant_device_tz = clock_basis
+            clean_host_now = self.clock() if host_now is None else host_now
+            clean_device_epoch, clean_device_tz = _parse_device_clock(
+                self._adb(group, device_id, ["shell", "date", "+%s %z"], remaining())
             )
-            grant_second = int(captured_at)
+            grant_tz = _parse_device_tz(grant_device_tz)
+            clean_tz = _parse_device_tz(clean_device_tz)
+            if clean_tz != grant_tz:
+                raise ValueError(f"device timezone changed for {device_id}")
+            device_elapsed = clean_device_epoch - grant_device_epoch
+            host_elapsed = clean_host_now - grant_host_time
+            if (
+                device_elapsed < 0
+                or host_elapsed < 0
+                or abs(device_elapsed - host_elapsed) > _MAX_CLOCK_DRIFT_SECONDS
+            ):
+                raise ValueError(f"device clock uncertainty for {device_id}")
             to_uninstall = []
             for pkg in extra_packages:
                 dump = self._adb(
                     group, device_id, ["shell", "dumpsys", "package", pkg], remaining()
                 )
                 pkg_info = _parse_package_snapshot(dump, pkg)
-                install_ts = (
+                install_ts = int(
                     datetime.strptime(pkg_info["firstInstallTime"], "%Y-%m-%d %H:%M:%S")
-                    .replace(tzinfo=device_tz)
+                    .replace(tzinfo=grant_tz)
                     .timestamp()
                 )
-                if install_ts < grant_second:
-                    raise ValueError(f"snapshot gap for {pkg}")
+                if install_ts <= grant_device_epoch:
+                    raise ValueError(f"ambiguous or pre-grant install time for {pkg}")
                 to_uninstall.append(pkg)
             for pkg in to_uninstall:
                 if (
@@ -1031,7 +1099,7 @@ class OwnedRecovery:
             if readback != expected:
                 raise RuntimeError(f"failed restoring setting {key}")
 
-    def clean_snapshot(self, group, *, timeout):
+    def clean_snapshot(self, group, *, timeout, host_now=None):
         deadline = self.monotonic() + timeout
 
         def remaining():
@@ -1045,8 +1113,10 @@ class OwnedRecovery:
             snapshots = self._load_snapshots(group)
             for device in group["devices"]:
                 device_id = device["device_id"]
-                captured_at, snap = snapshots[device_id]
-                self._clean_device_snapshot(group, device_id, captured_at, snap, remaining)
+                captured_at, snap, clock_basis = snapshots[device_id]
+                self._clean_device_snapshot(
+                    group, device_id, captured_at, snap, clock_basis, host_now, remaining
+                )
             return True
         except Exception:
             return False
