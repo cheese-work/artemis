@@ -86,7 +86,9 @@ _DDL = (
     "captured_at REAL NOT NULL, snapshot TEXT NOT NULL, PRIMARY KEY(lease_id, device_id))",
     "CREATE TABLE IF NOT EXISTS broker_snapshot_clocks (lease_id TEXT NOT NULL, "
     "device_id TEXT NOT NULL, sample_host_time REAL NOT NULL, grant_host_time REAL NOT NULL, "
-    "device_epoch INTEGER NOT NULL, device_tz TEXT NOT NULL, PRIMARY KEY(lease_id, device_id))",
+    "device_epoch INTEGER NOT NULL, device_tz TEXT NOT NULL, "
+    "device_boot_id TEXT NOT NULL, last_time_change_clock INTEGER NOT NULL, "
+    "last_time_change_realtime TEXT NOT NULL, PRIMARY KEY(lease_id, device_id))",
 )
 
 _SNAPSHOT_SETTINGS = frozenset(
@@ -2387,7 +2389,14 @@ class Broker:
                         else None
                     )
                     if clock_info is not None:
-                        device_epoch, device_tz, sample_host_before = clock_info
+                        (
+                            device_epoch,
+                            device_tz,
+                            sample_host_before,
+                            device_boot_id,
+                            last_change_clock,
+                            last_change_realtime,
+                        ) = clock_info
                         sample_start = (
                             snapshot_sample_bounds[0].get(device_id)
                             if snapshot_sample_bounds is not None
@@ -2409,7 +2418,7 @@ class Broker:
                         else:
                             sample_host_time = now
                         conn.execute(
-                            "INSERT INTO broker_snapshot_clocks VALUES (?,?,?,?,?,?)",
+                            "INSERT INTO broker_snapshot_clocks VALUES (?,?,?,?,?,?,?,?,?)",
                             (
                                 lease_id,
                                 device_id,
@@ -2417,6 +2426,9 @@ class Broker:
                                 now,
                                 device_epoch,
                                 device_tz,
+                                device_boot_id,
+                                last_change_clock,
+                                last_change_realtime,
                             ),
                         )
                 elif self.snapshot_io is not None:

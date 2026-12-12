@@ -133,6 +133,22 @@ def _dumpsys_package(
     )
 
 
+def _alarm_dump(
+    *,
+    last_change_clock=0,
+    last_change_clock_label="1970-01-01 07:00:00.000",
+    last_change_realtime="0",
+    now_rtc=1765526400000,
+    now_elapsed="+1h00m00s000ms",
+):
+    return (
+        "Current Alarm Manager state:\n"
+        f"  nowRTC={now_rtc}=2026-12-12 15:00:00.000 nowELAPSED={now_elapsed}\n"
+        f"  mLastTimeChangeClockTime={last_change_clock}={last_change_clock_label} "
+        f"mLastTimeChangeRealtime={last_change_realtime}\n"
+    )
+
+
 def _fake_adb_responder(
     *,
     packages=None,
@@ -146,6 +162,8 @@ def _fake_adb_responder(
     forward_output="\n",
     reverse_output="\n",
     date_output="1765526400 +0700",
+    boot_id="boot-rig-1",
+    alarm_output=None,
 ):
     packages = ["com.example.app"] if packages is None else packages
     dumpsys_packages = (
@@ -181,6 +199,8 @@ def _fake_adb_responder(
             "    Account {name=secret.user@gmail.com, type=com.google}\n"
             "    Account {name=work@example.com, type=com.example}\n"
         )
+    if alarm_output is None:
+        alarm_output = _alarm_dump()
 
     def adb(endpoint, args, timeout):
         if args == ["shell", "pm", "list", "packages", "-3"]:
@@ -212,6 +232,10 @@ def _fake_adb_responder(
             return reverse_output
         if args == ["shell", "date", "+%s %z"]:
             return date_output + "\n"
+        if args == ["shell", "cat", "/proc/sys/kernel/random/boot_id"]:
+            return boot_id + "\n"
+        if args == ["shell", "dumpsys", "alarm"]:
+            return alarm_output
         raise AssertionError(f"unexpected adb args: {args}")
 
     return adb
@@ -562,14 +586,29 @@ class AutocleanSnapshotTests(unittest.TestCase):
             "unparseable_account": {"account": "Can't find service: account\n"},
             "malformed_forward": {"forward": "malformed\n"},
             "invalid_date": {"date": "not-a-clock\n"},
+            "invalid_boot_id": {"boot_id": "Error: permission denied\n"},
+            "missing_alarm_state": {"alarm": "Current Alarm Manager state:\n"},
+            "clock_changed_during_snapshot": {
+                "alarm_sequence": [
+                    _alarm_dump(),
+                    _alarm_dump(
+                        last_change_clock=1765526405000,
+                        last_change_clock_label="2026-12-12 15:00:05.000",
+                        last_change_realtime="+1h00m01s000ms",
+                    ),
+                ]
+            },
             "adb_timeout": {"raise": subprocess.TimeoutExpired("adb", 5)},
         }
 
         for label, fault in bad_outputs.items():
             with self.subTest(label=label):
                 base_adb = _fake_adb_responder()
+                alarm_calls = [0]
 
-                def faulty_adb(endpoint, args, timeout, _fault=fault, _base=base_adb):
+                def faulty_adb(
+                    endpoint, args, timeout, _fault=fault, _base=base_adb, _ac=alarm_calls
+                ):
                     if endpoint == "usb-rig-1":
                         if "raise" in _fault:
                             raise _fault["raise"]
@@ -598,6 +637,19 @@ class AutocleanSnapshotTests(unittest.TestCase):
                             return _fault["forward"]
                         if args == ["shell", "date", "+%s %z"] and "date" in _fault:
                             return _fault["date"]
+                        if (
+                            args == ["shell", "cat", "/proc/sys/kernel/random/boot_id"]
+                            and "boot_id" in _fault
+                        ):
+                            return _fault["boot_id"]
+                        if args == ["shell", "dumpsys", "alarm"]:
+                            if "alarm" in _fault:
+                                return _fault["alarm"]
+                            if "alarm_sequence" in _fault:
+                                seq = _fault["alarm_sequence"]
+                                idx = _ac[0] % len(seq)
+                                _ac[0] += 1
+                                return seq[idx]
                     return _base(endpoint, args, timeout)
 
                 # Case A: only rig-1 is targeted (rig-2 excluded by device_id); ticket stays queued, no grant.
@@ -1024,6 +1076,8 @@ class AutocleanCleanupTests(unittest.TestCase):
         dumpsys_packages=None,
         settings=None,
         date_output=None,
+        boot_id="boot-rig-1",
+        alarm_output=None,
         run_id="run-1",
         idempotency_key="take-1",
     ):
@@ -1038,6 +1092,8 @@ class AutocleanCleanupTests(unittest.TestCase):
             dumpsys_packages=dumpsys_packages,
             settings=settings,
             date_output=date_output,
+            boot_id=boot_id,
+            alarm_output=alarm_output,
         )
         with patch.object(self.recovery, "_adb_endpoint", side_effect=adb):
             group = self.broker.acquire(
@@ -1077,9 +1133,14 @@ class AutocleanCleanupTests(unittest.TestCase):
         settings,
         tz="+0700",
         device_epoch=None,
+        boot_id="boot-rig-1",
+        alarm_output=None,
         calls=None,
         uninstall_result="Success",
     ):
+        if alarm_output is None:
+            alarm_output = _alarm_dump()
+
         def adb(endpoint, args, timeout):
             if calls is not None:
                 calls.append((endpoint, list(args)))
@@ -1095,6 +1156,10 @@ class AutocleanCleanupTests(unittest.TestCase):
             if args == ["shell", "date", "+%s %z"]:
                 epoch = int(self.now) if device_epoch is None else device_epoch
                 return f"{epoch} {tz}\n"
+            if args == ["shell", "cat", "/proc/sys/kernel/random/boot_id"]:
+                return boot_id + "\n"
+            if args == ["shell", "dumpsys", "alarm"]:
+                return alarm_output
             if args[:3] == ["shell", "dumpsys", "package"] and len(args) == 4:
                 return dumpsys_packages[args[3]]
             if args[:3] == ["shell", "settings", "get"] and len(args) == 5:
@@ -1555,6 +1620,169 @@ class AutocleanCleanupTests(unittest.TestCase):
         self.assertEqual(
             [c[1][1] for c in calls_delay_ok if c[1][0] == "uninstall"],
             ["com.example.postgrant_after_delay"],
+        )
+        with sqlite3.connect(self.path) as conn:
+            conn.execute(
+                "UPDATE broker_groups SET state='released' WHERE lease_id=?",
+                (group_delay_ok["lease_id"],),
+            )
+
+        # 9. Forward-and-back clock change between sample and cleanup (net drift = 0):
+        #    sample at 15:00:00 -> clock +10s -> pre-grant install at real 15:00:02 (15:00:12)
+        #    -> grant at real 15:00:03 -> clock -10s before cleanup -> must quarantine without uninstalling.
+        self.now = grant_epoch
+        base_fb_adb = _fake_adb_responder(
+            packages=["com.example.app"],
+            dumpsys_packages={"com.example.app": _dumpsys_package("com.example.app")},
+            date_output=f"{grant_epoch} +0700",
+        )
+
+        def forward_back_grant_adb(endpoint, args, timeout):
+            out = base_fb_adb(endpoint, args, timeout)
+            if args == ["shell", "date", "+%s %z"]:
+                self.now += 3
+            return out
+
+        proc_fb, binding_fb = self.worker()
+        with patch.object(self.recovery, "_adb_endpoint", side_effect=forward_back_grant_adb):
+            group_fb = self.broker.acquire(
+                principal="agent",
+                run_id="run-forward-back",
+                purpose="CHE-12520",
+                pool="rig",
+                device_id="rig-1",
+                ttl=300,
+                binding=binding_fb,
+                idempotency_key="forward-back",
+            )
+        self.now += 60  # 15:01:03
+        pkgs_fb = ["com.example.app", "com.example.forward_back_gap"]
+        calls_fb = []
+        adb_fb = self._mutable_adb(
+            packages=pkgs_fb,
+            dumpsys_packages={
+                "com.example.app": _dumpsys_package("com.example.app"),
+                "com.example.forward_back_gap": _dumpsys_package(
+                    "com.example.forward_back_gap",
+                    first_install="2026-12-12 15:00:12",
+                    last_update="2026-12-12 15:00:12",
+                ),
+            },
+            settings={
+                ("global", "stay_on_while_plugged_in"): "3",
+                ("system", "screen_brightness"): "128",
+            },
+            device_epoch=grant_epoch + 63,
+            alarm_output=_alarm_dump(
+                last_change_clock=(grant_epoch + 30) * 1000,
+                last_change_clock_label="2026-12-12 15:00:30.000",
+                last_change_realtime="+1h00m30s000ms",
+            ),
+            calls=calls_fb,
+        )
+        try:
+            self.assertEqual(
+                self.release_and_maintain(group_fb, adb_side_effect=adb_fb, worker=proc_fb),
+                "quarantine",
+            )
+            self.assertIn("com.example.forward_back_gap", pkgs_fb)
+            self.assertFalse(any(c[1][0] == "uninstall" for c in calls_fb))
+        finally:
+            with sqlite3.connect(self.path) as conn:
+                conn.execute(
+                    "UPDATE broker_groups SET state='released' WHERE lease_id=?",
+                    (group_fb["lease_id"],),
+                )
+
+        # 10. Reboot between grant and cleanup (boot_id changed, alarm reset to 0) -> quarantine.
+        self.now = grant_epoch
+        group_reboot, worker_reboot = self.acquire_with_snapshot(
+            packages=["com.example.app"],
+            dumpsys_packages={"com.example.app": _dumpsys_package("com.example.app")},
+            date_output=f"{grant_epoch} +0700",
+            boot_id="boot-1",
+            run_id="run-reboot",
+            idempotency_key="reboot",
+        )
+        self.now += 60
+        pkgs_reboot = ["com.example.app", "com.example.after_reboot"]
+        calls_reboot = []
+        adb_reboot = self._mutable_adb(
+            packages=pkgs_reboot,
+            dumpsys_packages={
+                "com.example.app": _dumpsys_package("com.example.app"),
+                "com.example.after_reboot": _dumpsys_package(
+                    "com.example.after_reboot",
+                    first_install="2026-12-12 15:01:00",
+                    last_update="2026-12-12 15:01:00",
+                ),
+            },
+            settings={
+                ("global", "stay_on_while_plugged_in"): "3",
+                ("system", "screen_brightness"): "128",
+            },
+            boot_id="boot-2",
+            calls=calls_reboot,
+        )
+        try:
+            self.assertEqual(
+                self.release_and_maintain(
+                    group_reboot, adb_side_effect=adb_reboot, worker=worker_reboot
+                ),
+                "quarantine",
+            )
+            self.assertIn("com.example.after_reboot", pkgs_reboot)
+            self.assertFalse(any(c[1][0] == "uninstall" for c in calls_reboot))
+        finally:
+            with sqlite3.connect(self.path) as conn:
+                conn.execute(
+                    "UPDATE broker_groups SET state='released' WHERE lease_id=?",
+                    (group_reboot["lease_id"],),
+                )
+
+        # 11. Prior boot-time clock change unchanged across lease -> post-grant package uninstalls cleanly.
+        self.now = grant_epoch
+        prior_alarm = _alarm_dump(
+            last_change_clock=(grant_epoch - 3600) * 1000,
+            last_change_clock_label="2026-12-12 14:00:00.000",
+            last_change_realtime="+12s345ms",
+        )
+        group_prior, worker_prior = self.acquire_with_snapshot(
+            packages=["com.example.app"],
+            dumpsys_packages={"com.example.app": _dumpsys_package("com.example.app")},
+            date_output=f"{grant_epoch} +0700",
+            alarm_output=prior_alarm,
+            run_id="run-prior-change",
+            idempotency_key="prior-change",
+        )
+        self.now += 60
+        pkgs_prior = ["com.example.app", "com.example.post_prior"]
+        calls_prior = []
+        adb_prior = self._mutable_adb(
+            packages=pkgs_prior,
+            dumpsys_packages={
+                "com.example.app": _dumpsys_package("com.example.app"),
+                "com.example.post_prior": _dumpsys_package(
+                    "com.example.post_prior",
+                    first_install="2026-12-12 15:00:30",
+                    last_update="2026-12-12 15:00:30",
+                ),
+            },
+            settings={
+                ("global", "stay_on_while_plugged_in"): "3",
+                ("system", "screen_brightness"): "128",
+            },
+            alarm_output=prior_alarm,
+            calls=calls_prior,
+        )
+        self.assertEqual(
+            self.release_and_maintain(group_prior, adb_side_effect=adb_prior, worker=worker_prior),
+            "verifying",
+        )
+        self.assertEqual(pkgs_prior, ["com.example.app"])
+        self.assertEqual(
+            [c[1][1] for c in calls_prior if c[1][0] == "uninstall"],
+            ["com.example.post_prior"],
         )
 
     def test_snapshot_gap_package_before_grant_not_removed_and_quarantines(self):

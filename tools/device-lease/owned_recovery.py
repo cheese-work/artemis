@@ -53,6 +53,12 @@ _PACKAGE_LINE_RE = re.compile(r"package:[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)
 _SETTING_VALUE_RE = re.compile(r"-?\d+(?:\.\d+)?")
 _TIME_RE = r"\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}"
 _TZ_OFFSET_RE = re.compile(r"^([+-])(\d{2}):?(\d{2})$")
+_BOOT_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,128}")
+_ALARM_CLOCK_CHANGE_RE = re.compile(r"\bmLastTimeChangeClockTime=(-?\d+)(?:=|\s|$)")
+_ALARM_REALTIME_VALUE_RE = re.compile(r"--|[+-]?(?:\d+(?:d|h|m|s|ms))+|\d+")
+_ALARM_REALTIME_CHANGE_RE = re.compile(
+    rf"\bmLastTimeChangeRealtime=({_ALARM_REALTIME_VALUE_RE.pattern})(?=\s|$)"
+)
 _MAX_CLOCK_DRIFT_SECONDS = 5.0
 _APK_SIG_BLOCK_MAGIC = b"APK Sig Block 42"
 _APK_SIG_V2_ID = 0x7109871A
@@ -285,6 +291,29 @@ def _parse_device_clock(raw_output):
     tz_str = parts[1]
     _parse_device_tz(tz_str)
     return device_epoch, tz_str
+
+
+def _parse_boot_id(raw_output):
+    boot_id = raw_output.strip()
+    if (
+        not boot_id
+        or "\n" in boot_id
+        or _ACCOUNT_ERROR_RE.match(boot_id)
+        or not _BOOT_ID_RE.fullmatch(boot_id)
+    ):
+        raise ValueError(f"invalid device boot_id: {raw_output!r}")
+    return boot_id
+
+
+def _parse_alarm_clock_state(alarm_output):
+    lines = [line.strip() for line in alarm_output.splitlines() if line.strip()]
+    if not lines or _ACCOUNT_ERROR_RE.match(lines[0]):
+        raise ValueError("error in dumpsys alarm output")
+    clock_matches = _ALARM_CLOCK_CHANGE_RE.findall(alarm_output)
+    rt_matches = _ALARM_REALTIME_CHANGE_RE.findall(alarm_output)
+    if len(clock_matches) != 1 or len(rt_matches) != 1:
+        raise ValueError("missing or ambiguous time-change state in dumpsys alarm")
+    return int(clock_matches[0]), rt_matches[0]
 
 
 def _parse_pm_paths(pm_output, package):
@@ -645,6 +674,14 @@ class OwnedRecovery:
                 raise TimeoutError("snapshot timeout")
             return left
 
+        boot_id_before = _parse_boot_id(
+            self._adb_endpoint(
+                endpoint, ["shell", "cat", "/proc/sys/kernel/random/boot_id"], remaining()
+            )
+        )
+        alarm_before = _parse_alarm_clock_state(
+            self._adb_endpoint(endpoint, ["shell", "dumpsys", "alarm"], remaining())
+        )
         pm_output = self._adb_endpoint(
             endpoint, ["shell", "pm", "list", "packages", "-3"], remaining()
         )
@@ -694,11 +731,25 @@ class OwnedRecovery:
         device_epoch, device_tz = _parse_device_clock(
             self._adb_endpoint(endpoint, ["shell", "date", "+%s %z"], remaining())
         )
+        boot_id_after = _parse_boot_id(
+            self._adb_endpoint(
+                endpoint, ["shell", "cat", "/proc/sys/kernel/random/boot_id"], remaining()
+            )
+        )
+        alarm_after = _parse_alarm_clock_state(
+            self._adb_endpoint(endpoint, ["shell", "dumpsys", "alarm"], remaining())
+        )
+        if boot_id_before != boot_id_after or alarm_before != alarm_after:
+            raise ValueError(f"device boot or clock changed during snapshot for {device_id}")
+        last_change_clock, last_change_realtime = alarm_after
         with self._clock_lock:
             self._snapshot_clocks[(device_id, endpoint)] = (
                 device_epoch,
                 device_tz,
                 sample_host_before,
+                boot_id_after,
+                last_change_clock,
+                last_change_realtime,
             )
         return {
             "packages": packages,
@@ -983,10 +1034,11 @@ class OwnedRecovery:
                 ).fetchall()
             }
             clock_rows = {
-                r[0]: (r[1], r[2], r[3], r[4])
+                r[0]: (r[1], r[2], r[3], r[4], r[5], r[6], r[7])
                 for r in conn.execute(
-                    "SELECT device_id, sample_host_time, grant_host_time, device_epoch, device_tz "
-                    "FROM broker_snapshot_clocks WHERE lease_id=?",
+                    "SELECT device_id, sample_host_time, grant_host_time, device_epoch, "
+                    "device_tz, device_boot_id, last_time_change_clock, "
+                    "last_time_change_realtime FROM broker_snapshot_clocks WHERE lease_id=?",
                     (group["lease_id"],),
                 ).fetchall()
             }
@@ -1001,7 +1053,15 @@ class OwnedRecovery:
             validate_snapshot(snap)
             clock_basis = clock_rows.get(device_id)
             if clock_basis is not None:
-                sample_host_time, grant_host_time, device_epoch, device_tz = clock_basis
+                (
+                    sample_host_time,
+                    grant_host_time,
+                    device_epoch,
+                    device_tz,
+                    device_boot_id,
+                    last_change_clock,
+                    last_change_realtime,
+                ) = clock_basis
                 if (
                     type(sample_host_time) not in (int, float)
                     or not math.isfinite(sample_host_time)
@@ -1010,9 +1070,14 @@ class OwnedRecovery:
                     or type(device_epoch) is not int
                     or device_epoch < 0
                     or not isinstance(device_tz, str)
+                    or not isinstance(device_boot_id, str)
+                    or type(last_change_clock) is not int
+                    or not isinstance(last_change_realtime, str)
+                    or not _ALARM_REALTIME_VALUE_RE.fullmatch(last_change_realtime)
                 ):
                     raise ValueError(f"invalid grant clock basis for {device_id}")
                 _parse_device_tz(device_tz)
+                _parse_boot_id(device_boot_id)
             snapshots[device_id] = (captured_at, snap, clock_basis)
         return snapshots
 
@@ -1028,8 +1093,32 @@ class OwnedRecovery:
         if extra_packages:
             if clock_basis is None:
                 raise ValueError(f"missing grant clock basis for {device_id}")
-            sample_host_time, grant_host_time, grant_device_epoch, grant_device_tz = clock_basis
+            (
+                sample_host_time,
+                grant_host_time,
+                grant_device_epoch,
+                grant_device_tz,
+                grant_boot_id,
+                grant_change_clock,
+                grant_change_realtime,
+            ) = clock_basis
             clean_host_now = self.clock() if host_now is None else host_now
+            clean_boot_id = _parse_boot_id(
+                self._adb(
+                    group,
+                    device_id,
+                    ["shell", "cat", "/proc/sys/kernel/random/boot_id"],
+                    remaining(),
+                )
+            )
+            clean_change_clock, clean_change_realtime = _parse_alarm_clock_state(
+                self._adb(group, device_id, ["shell", "dumpsys", "alarm"], remaining())
+            )
+            if clean_boot_id != grant_boot_id or (
+                clean_change_clock,
+                clean_change_realtime,
+            ) != (grant_change_clock, grant_change_realtime):
+                raise ValueError(f"device boot or clock change detected for {device_id}")
             clean_device_epoch, clean_device_tz = _parse_device_clock(
                 self._adb(group, device_id, ["shell", "date", "+%s %z"], remaining())
             )
