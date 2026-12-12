@@ -11,7 +11,9 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
+import subprocess
 import time
 import threading
 import uuid
@@ -80,7 +82,115 @@ _DDL = (
     "CREATE TABLE IF NOT EXISTS broker_claim_grants (lease_id TEXT NOT NULL, device_id TEXT NOT NULL, "
     "agent_id TEXT NOT NULL, issue_id TEXT NOT NULL, run_id TEXT NOT NULL, reference TEXT NOT NULL, "
     "granted_at REAL NOT NULL, expires_at REAL NOT NULL, PRIMARY KEY(lease_id, device_id))",
+    "CREATE TABLE IF NOT EXISTS broker_snapshots (lease_id TEXT NOT NULL, device_id TEXT NOT NULL, "
+    "captured_at REAL NOT NULL, snapshot TEXT NOT NULL, PRIMARY KEY(lease_id, device_id))",
 )
+
+_SNAPSHOT_SETTINGS = frozenset(
+    {
+        "airplane_mode_on",
+        "wifi_on",
+        "stay_on_while_plugged_in",
+        "screen_brightness",
+        "screen_off_timeout",
+        "auto_time",
+        "adb_enabled",
+    }
+)
+_SNAPSHOT_SETTING_RE = re.compile(r"-?\d+(?:\.\d+)?")
+_SNAPSHOT_SIGNER_RE = re.compile(r"[0-9a-f]{64}(?:,[0-9a-f]{64})*")
+_SNAPSHOT_ERRORS = (
+    OSError,
+    ValueError,
+    RuntimeError,
+    subprocess.SubprocessError,
+    TypeError,
+    KeyError,
+    IndexError,
+)
+
+
+def is_device_autoclean_scoped(device, *, pool, binding, starting=False):
+    return (
+        not starting
+        and pool == "rig"
+        and isinstance(binding, dict)
+        and binding.get("mode") in {"local", "managed"}
+        and device is not None
+        and device.kind == "physical"
+        and device.pool == "rig"
+        and not device.restricted
+    )
+
+
+def is_autoclean_scoped(group, registry):
+    if not isinstance(group, dict) or group.get("startup") is not None:
+        return False
+    if group.get("recovery_owner") is not None:
+        return False
+    if "pool" in group and group["pool"] != "rig":
+        return False
+    binding = group.get("binding")
+    if not isinstance(binding, dict) or binding.get("mode") not in {"local", "managed"}:
+        return False
+    devices = group.get("devices") or []
+    if not devices:
+        return False
+    for item in devices:
+        if item.get("restricted"):
+            return False
+        device = registry.resolve(item.get("device_id"))
+        if device is None or device.kind != "physical" or device.pool != "rig" or device.restricted:
+            return False
+    return True
+
+
+def validate_snapshot(snapshot):
+    if not isinstance(snapshot, dict) or set(snapshot) != {
+        "packages",
+        "settings",
+        "account_count",
+        "forwards",
+    }:
+        raise ValueError("incomplete snapshot")
+    packages = snapshot["packages"]
+    if not isinstance(packages, dict):
+        raise ValueError("invalid packages snapshot")
+    for pkg, info in packages.items():
+        if (
+            not isinstance(pkg, str)
+            or not pkg.strip()
+            or not isinstance(info, dict)
+            or set(info) != {"versionCode", "firstInstallTime", "lastUpdateTime", "signer"}
+            or type(info["versionCode"]) is not int
+            or info["versionCode"] < 0
+            or not isinstance(info["signer"], str)
+            or not _SNAPSHOT_SIGNER_RE.fullmatch(info["signer"])
+        ):
+            raise ValueError("invalid package entry in snapshot")
+        for key in ("firstInstallTime", "lastUpdateTime"):
+            if not isinstance(info[key], str):
+                raise ValueError("invalid package timestamp")
+            datetime.strptime(info[key], "%Y-%m-%d %H:%M:%S")
+    settings = snapshot["settings"]
+    if not isinstance(settings, dict) or set(settings) != _SNAPSHOT_SETTINGS:
+        raise ValueError("invalid settings snapshot")
+    for value in settings.values():
+        if value is not None and (
+            not isinstance(value, str) or not _SNAPSHOT_SETTING_RE.fullmatch(value)
+        ):
+            raise ValueError("invalid setting value in snapshot")
+    if type(snapshot["account_count"]) is not int or snapshot["account_count"] < 0:
+        raise ValueError("invalid account_count in snapshot")
+    forwards = snapshot["forwards"]
+    if not isinstance(forwards, dict) or set(forwards) != {"forward", "reverse"}:
+        raise ValueError("invalid forwards snapshot")
+    for mapping in forwards.values():
+        if not isinstance(mapping, dict) or any(
+            not isinstance(k, str) or not k.strip() or not isinstance(v, str) or not v.strip()
+            for k, v in mapping.items()
+        ):
+            raise ValueError("invalid forward entry in snapshot")
 
 
 def process_identity(pid):
@@ -132,6 +242,7 @@ class Broker:
         startup_snapshot=None,
         startup_io=None,
         avd_grants=dict,
+        snapshot_io=None,
         authority_name="broker",
         authority_generation=1,
         leader_id="5cd75ce5-d323-4004-9779-7e2ccf16bde4",
@@ -164,6 +275,7 @@ class Broker:
         self.startup_snapshot = startup_snapshot
         self.startup_io = startup_io
         self.avd_grants = avd_grants
+        self.snapshot_io = snapshot_io
         if recovery_io is not None:
             self._text(recovery_owner, ops_issue)
 
@@ -179,6 +291,20 @@ class Broker:
         ):
             raise Refused("authority_stale")
         if authority["state"] != "enabled" or self.draining:
+            raise Refused("draining")
+
+    def _require_authority_if_present(self, conn):
+        row = conn.execute("SELECT * FROM broker_authority WHERE singleton=1").fetchone()
+        if row is not None:
+            authority = dict(row)
+            if (authority["name"], authority["generation"]) != (
+                self.authority_name,
+                self.authority_generation,
+            ):
+                raise Refused("authority_stale")
+            if authority["state"] != "enabled":
+                raise Refused("draining")
+        if self.draining:
             raise Refused("draining")
 
     def _owned(self, conn, lease_id, principal, run_id):
@@ -343,9 +469,12 @@ class Broker:
         return response
 
     @contextmanager
-    def decision(self, operation, arguments, *, allow_audit_failure=False):
+    def decision(self, operation, arguments, *, allow_audit_failure=False, prepare=None):
         """Journal the committed outcome and its inputs, never invoke the shadow."""
-        with self.transaction(allow_audit_failure=allow_audit_failure) as (conn, now):
+        with self.transaction(allow_audit_failure=allow_audit_failure, prepare=prepare) as (
+            conn,
+            now,
+        ):
             # ponytail: full development snapshots; bound retention before live rollout.
             inventory = {d.device_id: asdict(d) for d in self.registry._aliases.values()}
             entry = {
@@ -502,13 +631,15 @@ class Broker:
                 )
 
     @contextmanager
-    def transaction(self, *, allow_audit_failure=False):
+    def transaction(self, *, allow_audit_failure=False, prepare=None):
         with self.admission_guard():
-            with self._transaction(allow_audit_failure=allow_audit_failure) as value:
+            with self._transaction(
+                allow_audit_failure=allow_audit_failure, prepare=prepare
+            ) as value:
                 yield value
 
     @contextmanager
-    def _transaction(self, *, allow_audit_failure=False):
+    def _transaction(self, *, allow_audit_failure=False, prepare=None):
         conn = sqlite3.connect(self.db_path, timeout=10, isolation_level=None)
         conn.row_factory = sqlite3.Row
         try:
@@ -590,6 +721,8 @@ class Broker:
             from startup import active_faults
 
             startup_faults = active_faults(self, conn, observations)
+            if prepare is not None:
+                prepare(conn)
             try:
                 with write_transaction(conn, self.clock, refusals=(Refused,)) as value:
                     conn.execute(
@@ -1088,7 +1221,60 @@ class Broker:
             ["claim-startup" if starting else "claim", ticket_id, agent_id, issue_id, binding],
             sort_keys=True,
         )
-        with self.transaction() as (conn, now):
+        snapshot_state = {"snapshots": {}, "failed": set()}
+
+        def prepare_snapshots(conn):
+            if self.snapshot_io is None or starting or binding["mode"] not in {"local", "managed"}:
+                return
+            try:
+                self._require_authority_if_present(conn)
+                if self._replay(conn, principal, run_id, idempotency_key, fingerprint) is not None:
+                    return
+                ticket = self._ticket_owned(conn, ticket_id, principal, agent_id, issue_id)
+            except Refused:
+                return
+            if (
+                self.draining
+                or self._admission.unavailable
+                or not self._admission.audit_ok
+                or conn.execute("SELECT 1 FROM broker_reconcile LIMIT 1").fetchone()
+            ):
+                return
+            if (
+                ticket["pool"] != "rig"
+                or ticket["state"] != "offered"
+                or ticket["binding"] is not None
+            ):
+                return
+            if conn.execute(
+                "SELECT 1 FROM broker_parked_runs WHERE ticket_id=? AND run_id=?",
+                (ticket_id, run_id),
+            ).fetchone():
+                return
+            if conn.execute(
+                "SELECT 1 FROM broker_groups WHERE principal=? AND run_id=? AND state != 'released'",
+                (principal, run_id),
+            ).fetchone():
+                return
+            for dev_id in ticket["reserved"]:
+                dev = self.registry.resolve(dev_id)
+                if not is_device_autoclean_scoped(
+                    dev, pool=ticket["pool"], binding=binding, starting=False
+                ):
+                    continue
+                endpoint = self.admitted.get(dev_id)
+                if not endpoint:
+                    snapshot_state["failed"].add(dev_id)
+                    continue
+                try:
+                    snap = self.snapshot_io(dev_id, endpoint)
+                    validate_snapshot(snap)
+                except _SNAPSHOT_ERRORS:
+                    snapshot_state["failed"].add(dev_id)
+                else:
+                    snapshot_state["snapshots"][dev_id] = snap
+
+        with self.transaction(prepare=prepare_snapshots) as (conn, now):
             self._require_authority(conn)
             self._expire(conn, now)
             replay = self._replay(conn, principal, run_id, idempotency_key, fingerprint)
@@ -1141,6 +1327,32 @@ class Broker:
                 devices = [target]
             elif ticket["state"] != "offered":
                 raise Refused("ticket_not_offered")
+            if (
+                self.snapshot_io is not None
+                and not starting
+                and transfer is None
+                and any(
+                    is_device_autoclean_scoped(
+                        self.registry.resolve(dev_id),
+                        pool=ticket["pool"],
+                        binding=binding,
+                        starting=False,
+                    )
+                    and (
+                        dev_id in snapshot_state["failed"]
+                        or dev_id not in snapshot_state["snapshots"]
+                    )
+                    for dev_id in devices
+                )
+            ):
+                conn.execute(
+                    "UPDATE broker_tickets SET state='queued', reserved='[]', offer_expires_at=NULL "
+                    "WHERE ticket_id=?",
+                    (ticket_id,),
+                )
+                conn.execute("DELETE FROM broker_offer_clock WHERE ticket_id=?", (ticket_id,))
+                self._schedule(conn, now, excluded=snapshot_state["failed"])
+                raise Refused("device_busy", ticket=self._ticket_view(conn, ticket_id), holder=None)
             purpose = conn.execute(
                 "SELECT purpose FROM broker_ticket_wait WHERE ticket_id=?", (ticket_id,)
             ).fetchone()[0]
@@ -1157,6 +1369,7 @@ class Broker:
                 agent_id=agent_id,
                 issue_id=issue_id,
                 starting=starting,
+                snapshots=snapshot_state["snapshots"],
             )
             conn.execute(
                 "UPDATE broker_tickets SET state='claimed', reserved='[]' WHERE ticket_id=?",
@@ -1229,7 +1442,7 @@ class Broker:
             )
             return self._ticket_view(conn, ticket_id)
 
-    def _schedule(self, conn, now, startup_claim=None):
+    def _schedule(self, conn, now, startup_claim=None, excluded=()):
         conn.execute(
             "UPDATE broker_tickets SET state='cancelled', reserved='[]', offer_expires_at=NULL "
             "WHERE state IN ('queued','offered') AND ticket_id IN "
@@ -1267,6 +1480,7 @@ class Broker:
                     "DELETE FROM broker_offer_clock WHERE ticket_id=?", (ticket["ticket_id"],)
                 )
         occupied = self._occupied(conn)
+        excluded_set = set(excluded)
         blocked = set()
         # ponytail: linear queue scan; index conflict sets if measured queue size requires it.
         for ticket in self._tickets(conn):
@@ -1279,7 +1493,9 @@ class Broker:
                     [
                         d
                         for d in candidates
-                        if d not in occupied and d not in self._admission.blocked
+                        if d not in occupied
+                        and d not in self._admission.blocked
+                        and d not in excluded_set
                     ],
                 )
                 if not conflict
@@ -1472,9 +1688,76 @@ class Broker:
         a refusal leaves the claim, the queue and every reservation untouched. `actor`
         is an unverified label of who operates this call, distinct from the claim owner.
         """
+        request_args = dict(locals())
+        snapshot_state = {"snapshots": {}, "failed": set()}
         with self.admission_guard():
-            with self.decision("transfer_physical", locals()) as (conn, now, entry):
-                self._require_authority(conn)
+            target_early = self._canonical(device_id)
+
+            def prepare_transfer(conn):
+                if self.snapshot_io is None or not target_early:
+                    return
+                device = self.registry.resolve(target_early)
+                if not is_device_autoclean_scoped(
+                    device, pool=device.pool if device else None, binding=binding, starting=False
+                ):
+                    return
+                try:
+                    self._require_authority_if_present(conn)
+                    self._text(principal, agent_id, issue_id, run_id, device_id, idempotency_key)
+                    self._text(actor, actor_run_id)
+                    self._ttl(ttl)
+                    if not isinstance(consent, dict) or set(consent) != self._CONSENT:
+                        return
+                    if not isinstance(binding, dict) or binding.get("mode") != "managed":
+                        return
+                    bound = self._binding(binding, run_id, principal, agent_id, issue_id)
+                    fp = json.dumps(
+                        [
+                            "transfer-physical",
+                            target_early,
+                            ttl,
+                            agent_id,
+                            issue_id,
+                            bound,
+                            consent,
+                        ],
+                        sort_keys=True,
+                    )
+                    if self._replay(conn, principal, run_id, idempotency_key, fp) is not None:
+                        return
+                except Refused:
+                    return
+                if (
+                    self.draining
+                    or self._admission.unavailable
+                    or not self._admission.audit_ok
+                    or conn.execute("SELECT 1 FROM broker_reconcile LIMIT 1").fetchone()
+                    or target_early in self._occupied(conn)
+                    or any(
+                        target_early in self._ticket_candidates(conn, t)
+                        or target_early in json.loads(t["reserved"])
+                        for t in self._tickets(conn)
+                    )
+                ):
+                    return
+                endpoint = self.admitted.get(target_early)
+                if not endpoint:
+                    snapshot_state["failed"].add(target_early)
+                    return
+                try:
+                    snap = self.snapshot_io(target_early, endpoint)
+                    validate_snapshot(snap)
+                except _SNAPSHOT_ERRORS:
+                    snapshot_state["failed"].add(target_early)
+                else:
+                    snapshot_state["snapshots"][target_early] = snap
+
+            with self.decision("transfer_physical", request_args, prepare=prepare_transfer) as (
+                conn,
+                now,
+                entry,
+            ):
+                self._require_authority_if_present(conn)
                 self._text(principal, agent_id, issue_id, run_id, device_id, idempotency_key)
                 self._text(actor, actor_run_id)
                 self._ttl(ttl)
@@ -1533,6 +1816,14 @@ class Broker:
                     for ticket in self._tickets(conn)
                 ):
                     raise Refused("device_busy")
+                if (
+                    self.snapshot_io is not None
+                    and is_device_autoclean_scoped(
+                        device, pool=device.pool, binding=binding, starting=False
+                    )
+                    and target not in snapshot_state["snapshots"]
+                ):
+                    raise Refused("snapshot_unavailable")
                 response = self._grant(
                     conn,
                     now,
@@ -1546,6 +1837,7 @@ class Broker:
                     agent_id=agent_id,
                     issue_id=issue_id,
                     physical=(claim, consent, actor, actor_run_id),
+                    snapshots=snapshot_state["snapshots"],
                 )
                 self._record(conn, principal, run_id, idempotency_key, fingerprint, response)
                 self._decide(entry, response)
@@ -1623,7 +1915,112 @@ class Broker:
         agent_id = principal if agent_id is None else agent_id
         issue_id = purpose if issue_id is None else issue_id
         binding = self._binding(binding, run_id, principal, agent_id, issue_id)
-        with self.decision("start" if starting else "acquire", locals()) as (conn, now, entry):
+        request_args = dict(locals())
+        snapshot_state = {"snapshots": {}, "failed": set()}
+
+        def prepare_snapshots(conn):
+            if (
+                self.snapshot_io is None
+                or starting
+                or pool != "rig"
+                or binding["mode"] not in {"local", "managed"}
+            ):
+                return
+            try:
+                self._require_authority_if_present(conn)
+                self._text(principal, run_id, purpose, pool, idempotency_key)
+                self._text(agent_id, issue_id)
+                self._ttl(ttl, 1800 if pool == "root" else 3600)
+                if type(count) is not int or count < 1:
+                    return
+                if device_id is not None:
+                    self._text(device_id)
+                if model is not None:
+                    self._text(model)
+                if api is not None and (type(api) is not int or api < 1):
+                    return
+                target = self._canonical(device_id) if device_id else None
+                fp = json.dumps(
+                    [
+                        "acquire",
+                        pool,
+                        target or device_id,
+                        count,
+                        ttl,
+                        purpose,
+                        agent_id,
+                        issue_id,
+                        binding,
+                    ]
+                    + ([model, api] if model is not None or api is not None else []),
+                    sort_keys=True,
+                )
+                if self._replay(conn, principal, run_id, idempotency_key, fp) is not None:
+                    return
+            except Refused:
+                return
+            if (
+                self.draining
+                or self._admission.unavailable
+                or not self._admission.audit_ok
+                or conn.execute("SELECT 1 FROM broker_reconcile LIMIT 1").fetchone()
+                or conn.execute(
+                    "SELECT 1 FROM broker_tickets WHERE issue_id=? AND state IN ('queued','offered')",
+                    (issue_id,),
+                ).fetchone()
+                or conn.execute(
+                    "SELECT 1 FROM broker_groups WHERE principal=? AND run_id=? AND state != 'released'",
+                    (principal, run_id),
+                ).fetchone()
+            ):
+                return
+            candidates = self._candidates(
+                pool, target or device_id, starting=starting, model=model, api=api
+            )
+            if count > len(candidates):
+                return
+            occupied = self._occupied(conn)
+            free = self._idle_order(
+                conn,
+                [d for d in candidates if d not in occupied and d not in self._admission.blocked],
+            )
+            conflict = any(
+                set(candidates)
+                & (set(self._ticket_candidates(conn, t)) | set(json.loads(t["reserved"])))
+                for t in self._tickets(conn)
+            )
+            if len(free) < count or conflict:
+                return
+            grantable = 0
+            for dev_id in free:
+                dev = self.registry.resolve(dev_id)
+                if not is_device_autoclean_scoped(
+                    dev, pool=pool, binding=binding, starting=starting
+                ):
+                    grantable += 1
+                else:
+                    endpoint = self.admitted.get(dev_id)
+                    if not endpoint:
+                        snapshot_state["failed"].add(dev_id)
+                        continue
+                    try:
+                        snap = self.snapshot_io(dev_id, endpoint)
+                        validate_snapshot(snap)
+                    except _SNAPSHOT_ERRORS:
+                        snapshot_state["failed"].add(dev_id)
+                    else:
+                        snapshot_state["snapshots"][dev_id] = snap
+                        grantable += 1
+                if grantable >= count:
+                    break
+
+        with self.decision(
+            "start" if starting else "acquire", request_args, prepare=prepare_snapshots
+        ) as (
+            conn,
+            now,
+            entry,
+        ):
             self._require_authority(conn)
             self._text(principal, run_id, purpose, pool, idempotency_key)
             self._text(agent_id, issue_id)
@@ -1704,6 +2101,14 @@ class Broker:
                     for d in candidates
                     if d not in occupied
                     and (d not in self._admission.blocked or transfer is not None)
+                    and d not in snapshot_state["failed"]
+                    and (
+                        self.snapshot_io is None
+                        or not is_device_autoclean_scoped(
+                            self.registry.resolve(d), pool=pool, binding=binding, starting=starting
+                        )
+                        or d in snapshot_state["snapshots"]
+                    )
                 ],
             )
             conflict = any(
@@ -1742,7 +2147,7 @@ class Broker:
                 )
                 if starting:
                     conn.execute("INSERT INTO broker_startup_tickets VALUES (?)", (ticket_id,))
-                self._schedule(conn, now)
+                self._schedule(conn, now, excluded=snapshot_state["failed"])
                 holders = [self._view(conn, occupied[d]) for d in candidates if d in occupied]
                 raise Refused(
                     "device_busy",
@@ -1762,6 +2167,7 @@ class Broker:
                 agent_id=agent_id,
                 issue_id=issue_id,
                 starting=starting,
+                snapshots=snapshot_state["snapshots"],
             )
             self._record(conn, principal, run_id, idempotency_key, fingerprint, response)
             self._decide(entry, response)
@@ -1843,6 +2249,7 @@ class Broker:
         issue_id,
         starting=False,
         physical=None,
+        snapshots=None,
     ):
         if self._admission.unavailable or not self._admission.audit_ok:
             raise Refused("admission_unavailable")
@@ -1918,6 +2325,19 @@ class Broker:
                         grant["expires_at"],
                     ),
                 )
+            if is_device_autoclean_scoped(device, pool=pool, binding=binding, starting=starting):
+                if snapshots and device_id in snapshots:
+                    conn.execute(
+                        "INSERT INTO broker_snapshots VALUES (?,?,?,?)",
+                        (
+                            lease_id,
+                            device_id,
+                            now,
+                            json.dumps(snapshots[device_id], sort_keys=True),
+                        ),
+                    )
+                elif self.snapshot_io is not None:
+                    raise Refused("snapshot_unavailable")
         self._used(conn, now, devices)
         conn.execute(
             "INSERT INTO broker_runs VALUES (?,?,?,?) ON CONFLICT(principal,run_id) "

@@ -192,7 +192,25 @@ class LiveTests(unittest.TestCase):
             observed.append(server.broker.inventory()["admission_available"])
             identity = {"mode": "local", "pid": 1234, "process_start": "42", "boot_id": "fixture"}
             server.broker.run_probe = lambda binding: True
-            group = self.take(server.broker, device_id="usb-rig-1", binding=identity)
+            with patch.object(
+                server.broker,
+                "snapshot_io",
+                return_value={
+                    "packages": {},
+                    "settings": {
+                        "airplane_mode_on": "0",
+                        "wifi_on": "1",
+                        "stay_on_while_plugged_in": "3",
+                        "screen_brightness": "128",
+                        "screen_off_timeout": "60000",
+                        "auto_time": "1",
+                        "adb_enabled": "1",
+                    },
+                    "account_count": 0,
+                    "forwards": {"forward": {}, "reverse": {}},
+                },
+            ):
+                group = self.take(server.broker, device_id="usb-rig-1", binding=identity)
             change = {
                 "kind": "work",
                 "device_id": "rig-1",

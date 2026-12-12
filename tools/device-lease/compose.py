@@ -502,6 +502,7 @@ def compose(config_path, registry, *, db_path=None, initialize=True):
             "recovery_io": recovery_io,
             "recovery_owner": owner,
             "ops_issue": ops_issue,
+            "snapshot_io": recovery_io.snapshot,
             "leader_id": leader_id,
         },
         "guard": guard,
