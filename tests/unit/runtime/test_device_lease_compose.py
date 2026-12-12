@@ -115,6 +115,20 @@ class ComposeTests(unittest.TestCase):
             self.config_file(), device_registry, db_path=self.root / "leases.sqlite3"
         )
         broker = Broker(self.root / "leases.sqlite3", device_registry, **composed["broker"])
+        broker.snapshot_io = lambda device_id, endpoint: {
+            "packages": {},
+            "settings": {
+                "airplane_mode_on": "0",
+                "wifi_on": "1",
+                "stay_on_while_plugged_in": "3",
+                "screen_brightness": "128",
+                "screen_off_timeout": "60000",
+                "auto_time": "1",
+                "adb_enabled": "1",
+            },
+            "account_count": 0,
+            "forwards": {"forward": {}, "reverse": {}},
+        }
         broker.inventory()
         composed["ledger"].census(
             generation=1,

@@ -336,6 +336,20 @@ class RefreshTests(unittest.TestCase):
         self.pool_config()
         self.ledger.release(self.claim, owner="other", run_id="retained-run", actor="cli:fixture")
         self.assertEqual(self.refresh(b"rig-1\tdevice\nrig-2\tdevice\n"), 0)
+        self.broker.snapshot_io = lambda device_id, endpoint: {
+            "packages": {},
+            "settings": {
+                "airplane_mode_on": "0",
+                "wifi_on": "1",
+                "stay_on_while_plugged_in": "3",
+                "screen_brightness": "128",
+                "screen_off_timeout": "60000",
+                "auto_time": "1",
+                "adb_enabled": "1",
+            },
+            "account_count": 0,
+            "forwards": {"forward": {}, "reverse": {}},
+        }
         groups = [
             self.broker.acquire(
                 principal="executor",

@@ -6,9 +6,11 @@ This adapter accepts local bindings only. Neither successful cleanup nor TTL
 releases a device.
 """
 
+from datetime import datetime
 import json
 import os
 from pathlib import Path
+import re
 import select
 import signal
 import sqlite3
@@ -23,6 +25,86 @@ SETTINGS = {
     "screen_brightness": ("system", "screen_brightness"),
     "stay_on_while_plugged_in": ("global", "stay_on_while_plugged_in"),
 }
+
+DETECT_ONLY_SETTINGS = {
+    "airplane_mode_on": ("global", "airplane_mode_on"),
+    "wifi_on": ("global", "wifi_on"),
+    "stay_on_while_plugged_in": ("global", "stay_on_while_plugged_in"),
+    "screen_brightness": ("system", "screen_brightness"),
+    "screen_off_timeout": ("system", "screen_off_timeout"),
+    "auto_time": ("global", "auto_time"),
+    "adb_enabled": ("global", "adb_enabled"),
+}
+
+_PACKAGE_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+")
+_SETTING_VALUE_RE = re.compile(r"-?\d+(?:\.\d+)?")
+_TIME_RE = r"\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}"
+
+
+def _parse_package_snapshot(dumpsys_text, package):
+    pkg_header_re = re.compile(r"^\s*Package\s+\[([^\]]+)\]")
+    in_active_packages = False
+    in_target = False
+    target_indent = 0
+    version_code = None
+    first_install = None
+    last_update = None
+    signer = None
+    for raw_line in dumpsys_text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        if indent == 0 and stripped.endswith(":"):
+            in_active_packages = stripped == "Packages:"
+            in_target = False
+            continue
+        if not in_active_packages:
+            continue
+        header = pkg_header_re.match(raw_line)
+        if header:
+            in_target = header.group(1) == package
+            target_indent = indent
+            continue
+        if in_target and indent <= target_indent:
+            in_target = False
+        if not in_target:
+            continue
+        if version_code is None:
+            m_ver = re.search(r"\bversionCode=(\d+)\b", stripped)
+            if m_ver:
+                version_code = int(m_ver.group(1))
+        if first_install is None:
+            m_first = re.search(rf"\bfirstInstallTime=({_TIME_RE})\b", stripped)
+            if m_first:
+                dt = datetime.strptime(" ".join(m_first.group(1).split()), "%Y-%m-%d %H:%M:%S")
+                first_install = dt.strftime("%Y-%m-%d %H:%M:%S")
+        if last_update is None:
+            m_last = re.search(rf"\blastUpdateTime=({_TIME_RE})\b", stripped)
+            if m_last:
+                dt = datetime.strptime(" ".join(m_last.group(1).split()), "%Y-%m-%d %H:%M:%S")
+                last_update = dt.strftime("%Y-%m-%d %H:%M:%S")
+        if signer is None and "PackageSignatures{" in stripped:
+            m_sig = re.search(r"(?<!past )signatures:\[([^\]]+)\]", stripped)
+            if m_sig is None and "signatures:[" not in stripped:
+                m_sig = re.search(r"PackageSignatures\{[^}]*\[([^\]]+)\]", stripped)
+            if m_sig and m_sig.group(1).strip():
+                signer = m_sig.group(1).strip()
+    if version_code is None or first_install is None or last_update is None or signer is None:
+        raise ValueError(f"incomplete package snapshot for {package}")
+    return {
+        "versionCode": version_code,
+        "firstInstallTime": first_install,
+        "lastUpdateTime": last_update,
+        "signer": signer,
+    }
+
+
+def _parse_account_count(dumpsys_text):
+    counts = re.findall(r"^\s*Accounts:\s*(\d+)\s*$", dumpsys_text, flags=re.MULTILINE)
+    if not counts:
+        raise ValueError("unparseable account census")
+    return sum(int(count) for count in counts)
 
 
 def _active_package_version_code(dumpsys_text, package):
@@ -144,9 +226,7 @@ class OwnedRecovery:
         finally:
             os.close(fd)
 
-    def _adb(self, group, device_id, args, timeout):
-        endpoints = {d["device_id"]: d["endpoint"] for d in group["devices"]}
-        endpoint = endpoints[device_id]
+    def _adb_endpoint(self, endpoint, args, timeout):
         if not isinstance(endpoint, str) or not endpoint or endpoint.startswith("-"):
             raise ValueError("invalid recovery endpoint")
         result = subprocess.run(
@@ -158,9 +238,11 @@ class OwnedRecovery:
         )
         return result.stdout
 
-    def _forwards(self, group, device, direction, timeout):
-        data = self._adb(group, device, [direction, "--list"], timeout)
-        endpoint = next(d["endpoint"] for d in group["devices"] if d["device_id"] == device)
+    def _adb(self, group, device_id, args, timeout):
+        endpoints = {d["device_id"]: d["endpoint"] for d in group["devices"]}
+        return self._adb_endpoint(endpoints[device_id], args, timeout)
+
+    def _parse_forwards_output(self, data, device, endpoint, direction):
         result = {}
         for line in data.splitlines():
             if not line.strip():
@@ -181,6 +263,69 @@ class OwnedRecovery:
                     raise ValueError("ambiguous forward")
                 result[local] = remote
         return result
+
+    def _forwards(self, group, device, direction, timeout):
+        data = self._adb(group, device, [direction, "--list"], timeout)
+        endpoint = next(d["endpoint"] for d in group["devices"] if d["device_id"] == device)
+        return self._parse_forwards_output(data, device, endpoint, direction)
+
+    def snapshot(self, device_id, endpoint, *, timeout=15):
+        """Capture grant-time device state; fail closed on any failed or partial read."""
+        deadline = self.monotonic() + timeout
+
+        def remaining():
+            left = deadline - self.monotonic()
+            if left <= 0:
+                raise TimeoutError("snapshot timeout")
+            return left
+
+        pm_output = self._adb_endpoint(
+            endpoint, ["shell", "pm", "list", "packages", "-3"], remaining()
+        )
+        package_names = []
+        for raw_line in pm_output.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            if not line.startswith("package:"):
+                raise ValueError("invalid third-party package listing")
+            pkg = line[len("package:") :]
+            if not _PACKAGE_NAME_RE.fullmatch(pkg):
+                raise ValueError("invalid package name")
+            package_names.append(pkg)
+        packages = {}
+        for pkg in sorted(set(package_names)):
+            dump = self._adb_endpoint(endpoint, ["shell", "dumpsys", "package", pkg], remaining())
+            packages[pkg] = _parse_package_snapshot(dump, pkg)
+        settings = {}
+        for key, (namespace, name) in DETECT_ONLY_SETTINGS.items():
+            raw = self._adb_endpoint(
+                endpoint, ["shell", "settings", "get", namespace, name], remaining()
+            ).strip()
+            if raw == "null":
+                settings[key] = None
+            elif _SETTING_VALUE_RE.fullmatch(raw):
+                settings[key] = raw
+            else:
+                raise ValueError(f"unparseable setting {key}")
+        account_count = _parse_account_count(
+            self._adb_endpoint(endpoint, ["shell", "dumpsys", "account"], remaining())
+        )
+        forwards = {
+            direction: self._parse_forwards_output(
+                self._adb_endpoint(endpoint, [direction, "--list"], remaining()),
+                device_id,
+                endpoint,
+                direction,
+            )
+            for direction in ("forward", "reverse")
+        }
+        return {
+            "packages": packages,
+            "settings": settings,
+            "account_count": account_count,
+            "forwards": forwards,
+        }
 
     def fence_startup(self, group, *, timeout):
         """Fence a startup-origin AVD without ADB or userdata mutations."""
