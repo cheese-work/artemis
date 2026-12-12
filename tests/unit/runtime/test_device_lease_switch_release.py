@@ -1552,16 +1552,41 @@ if cmd == "start":
 
         self.assertFalse(self.log_path.exists())
 
-    def test_valid_manifest_with_backed_pycache_passes(self):
-        self._start_initial_stub(barrier=False)
-        broker_py = self.new_release / "tools/device-lease/broker.py"
-        # Compile with python3 (matching switch-release's #!/usr/bin/env python3 interpreter).
-        subprocess.run(
-            ["python3", "-m", "py_compile", str(broker_py)],
+    def _compile_local_pyc(self, src_path: Path, *, unchecked_hash: bool = False) -> Path:
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in {"PYTHONPYCACHEPREFIX", "PYTHONDONTWRITEBYTECODE"}
+        }
+        mode = (
+            "py_compile.PycInvalidationMode.UNCHECKED_HASH"
+            if unchecked_hash
+            else "py_compile.PycInvalidationMode.TIMESTAMP"
+        )
+        proc = subprocess.run(
+            [
+                "python3",
+                "-c",
+                "import py_compile, sys; "
+                "sys.pycache_prefix = None; "
+                f"print(py_compile.compile(sys.argv[1], doraise=True, invalidation_mode={mode}))",
+                str(src_path),
+            ],
+            env=env,
             check=True,
             capture_output=True,
             text=True,
         )
+        pyc_path = Path(proc.stdout.strip())
+        self.assertEqual(pyc_path.parent, src_path.parent / "__pycache__")
+        self.assertTrue(pyc_path.is_file())
+        return pyc_path
+
+    def test_valid_manifest_with_backed_pycache_passes(self):
+        self._start_initial_stub(barrier=False)
+        broker_py = self.new_release / "tools/device-lease/broker.py"
+        # Compile with python3 into release-local __pycache__ (ignoring any PYTHONPYCACHEPREFIX).
+        self._compile_local_pyc(broker_py)
         res = subprocess.run(
             self._base_cmd(self.new_release), capture_output=True, text=True, timeout=15
         )
@@ -1580,12 +1605,7 @@ if cmd == "start":
         orig_stat = broker_py.stat()
         broker_py.write_text(tampered_text, encoding="utf-8")
         os.utime(broker_py, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
-        subprocess.run(
-            ["python3", "-m", "py_compile", str(broker_py)],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
+        self._compile_local_pyc(broker_py)
         # Restore the verified source with identical mtime & size; SHA256SUMS passes on broker.py,
         # and Python's import loader would trust the tampered .pyc!
         broker_py.write_text(orig_text, encoding="utf-8")
@@ -1601,18 +1621,7 @@ if cmd == "start":
         orig_text_h = broker_py_h.read_text(encoding="utf-8")
         tampered_text_h = "VERSION = 'tampered_hash'\n"
         broker_py_h.write_text(tampered_text_h, encoding="utf-8")
-        subprocess.run(
-            [
-                "python3",
-                "-c",
-                "import py_compile, sys; "
-                "py_compile.compile(sys.argv[1], doraise=True, invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH)",
-                str(broker_py_h),
-            ],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
+        self._compile_local_pyc(broker_py_h, unchecked_hash=True)
         broker_py_h.write_text(orig_text_h, encoding="utf-8")
 
         res_hash = subprocess.run(
