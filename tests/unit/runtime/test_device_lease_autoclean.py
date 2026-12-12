@@ -25,6 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import compose
 import test_device_lease_broker as fixtures
 import test_device_lease_managed_runs as managed_fixture
+import broker as broker_mod
 from broker import (
     Broker,
     Device,
@@ -34,6 +35,7 @@ from broker import (
     process_identity,
     validate_snapshot,
 )
+from managed_runs import ManagedRuns
 from owned_recovery import OwnedRecovery
 
 _FIXTURE_APK = ROOT / "packages/smartqa-fixture/smartqa-fixture.apk"
@@ -957,6 +959,580 @@ class AutocleanSnapshotTests(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0][0], "rig-1")
         self.assertEqual(json.loads(rows[0][1])["account_count"], 2)
+
+
+class AutocleanRunEndedTests(unittest.TestCase):
+    """D2b run-ended decision and fencing wait tests (CHE-12517 / CHE-12410)."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / "leases.db"
+        self.now = 100_000.0
+        self.claim_guard = threading.RLock()
+        self.registry = DeviceRegistry(
+            [
+                Device(
+                    "rig-1", ("usb-rig-1",), pool="rig", restricted=False, identity_confirmed=True
+                ),
+            ]
+        )
+        self.bindings_dir = Path(self.temp.name) / "bindings"
+        self.bindings_dir.mkdir(mode=0o700)
+        self.recovery = OwnedRecovery(self.path, registry=self.registry)
+        self.broker = self._make_broker()
+
+    def _make_broker(self):
+        return Broker(
+            self.path,
+            self.registry,
+            clock=lambda: self.now,
+            monotonic=lambda: self.now,
+            managed_runs=ManagedRuns(self.bindings_dir),
+            admitted={"rig-1": "usb-rig-1"},
+            admission_sources={"artemis": lambda: [], "android": lambda: []},
+            admission_guard=lambda: self.claim_guard,
+            recovery_io=self.recovery,
+            recovery_owner="ops-fixture",
+            ops_issue="CHE-fixture",
+            snapshot_io=self.recovery.snapshot,
+        )
+
+    def _spawn_root(self):
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import sys; sys.stdin.read()"],
+            stdin=subprocess.PIPE,
+        )
+
+        def cleanup():
+            if proc.stdin and not proc.stdin.closed:
+                proc.stdin.close()
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=5)
+
+        self.addCleanup(cleanup)
+        return proc
+
+    def _write_managed_binding(
+        self, proc, *, binding_id="b" * 64, run_id="run-1", issue_id="CHE-fixture"
+    ):
+        ident = dict(process_identity(proc.pid))
+        ident.pop("mode")
+        ident.update(
+            version=1,
+            binding_id=binding_id,
+            agent_id="agent",
+            principal="agent",
+            task_id=run_id,
+            issue_id=issue_id,
+            pid_namespace=os.readlink("/proc/self/ns/pid"),
+        )
+        record_path = self.bindings_dir / f"{binding_id}.json"
+        record_path.write_text(json.dumps(ident))
+        record_path.chmod(0o600)
+        self.addCleanup(lambda: record_path.exists() and record_path.chmod(0o600))
+        return {"mode": "managed", "binding_id": binding_id}, record_path, ident
+
+    def _acquire_rig(self, *, binding, run_id="run-1", idempotency_key="take-1"):
+        with patch.object(self.recovery, "_adb_endpoint", side_effect=_fake_adb_responder()):
+            return self.broker.acquire(
+                principal="agent",
+                agent_id="agent",
+                issue_id="CHE-fixture",
+                run_id=run_id,
+                purpose="CHE-fixture",
+                pool="rig",
+                device_id="rig-1",
+                ttl=300,
+                binding=binding,
+                idempotency_key=idempotency_key,
+            )
+
+    def _stored_identity(self, lease_id):
+        with sqlite3.connect(self.path) as conn:
+            row = conn.execute(
+                "SELECT pid, process_start, boot_id FROM broker_run_identity WHERE lease_id=?",
+                (lease_id,),
+            ).fetchone()
+        self.assertIsNotNone(row)
+        return {"pid": row[0], "process_start": row[1], "boot_id": row[2]}
+
+    def _audit_events(self):
+        audit_path = Path(str(self.path) + ".audit.jsonl")
+        if not audit_path.exists():
+            return []
+        return [json.loads(line) for line in audit_path.read_text(encoding="utf-8").splitlines()]
+
+    def test_1_release_while_run_root_alive_stays_fencing_and_blocks_regrant(self):
+        proc = self._spawn_root()
+        binding, _, _ = self._write_managed_binding(proc)
+        group = self._acquire_rig(binding=binding)
+        stored = self._stored_identity(group["lease_id"])
+        self.assertEqual(stored["pid"], proc.pid)
+
+        released = self.broker.release(
+            lease_id=group["lease_id"], principal="agent", run_id="run-1"
+        )
+        self.assertEqual(released["state"], "fencing")
+
+        with patch.object(
+            self.recovery, "fence", side_effect=AssertionError("must wait while root alive")
+        ):
+            self.broker.maintain()
+
+        status = self.broker.status(lease_id=group["lease_id"], principal="agent", run_id="run-1")
+        self.assertEqual(status["state"], "fencing")
+
+        proc2 = self._spawn_root()
+        binding2, _, _ = self._write_managed_binding(
+            proc2, binding_id="c" * 64, run_id="run-2", issue_id="CHE-other"
+        )
+        with patch.object(self.recovery, "_adb_endpoint", side_effect=_fake_adb_responder()):
+            with self.assertRaises(Refused) as caught:
+                self.broker.acquire(
+                    principal="agent",
+                    agent_id="agent",
+                    issue_id="CHE-other",
+                    run_id="run-2",
+                    purpose="CHE-other",
+                    pool="rig",
+                    device_id="rig-1",
+                    ttl=300,
+                    binding=binding2,
+                    idempotency_key="take-2",
+                )
+        self.assertEqual(caught.exception.code, "device_busy")
+
+    def test_2_live_run_root_with_deleted_binding_record_stays_fencing(self):
+        proc = self._spawn_root()
+        binding, record_path, _ = self._write_managed_binding(proc)
+        group = self._acquire_rig(binding=binding)
+        self.broker.release(lease_id=group["lease_id"], principal="agent", run_id="run-1")
+        record_path.unlink()
+
+        with (
+            patch.object(
+                self.broker.managed_runs,
+                "alive",
+                side_effect=AssertionError("fencing decision must not read binding file"),
+            ),
+            patch.object(
+                self.recovery, "fence", side_effect=AssertionError("must wait while root alive")
+            ),
+        ):
+            self.broker.maintain()
+
+        status = self.broker.status(lease_id=group["lease_id"], principal="agent", run_id="run-1")
+        self.assertEqual(status["state"], "fencing")
+
+    def test_3_live_run_root_with_unreadable_binding_record_stays_fencing(self):
+        proc = self._spawn_root()
+        binding, record_path, _ = self._write_managed_binding(proc)
+        group = self._acquire_rig(binding=binding)
+        self.broker.release(lease_id=group["lease_id"], principal="agent", run_id="run-1")
+        record_path.chmod(0o000)
+
+        with patch.object(
+            self.recovery, "fence", side_effect=AssertionError("must wait while root alive")
+        ):
+            self.broker.maintain()
+
+        status = self.broker.status(lease_id=group["lease_id"], principal="agent", run_id="run-1")
+        self.assertEqual(status["state"], "fencing")
+
+    def test_4_proc_read_or_parse_error_is_unknown_and_quarantines_15m_after_expiry(self):
+        proc = self._spawn_root()
+        binding, _, _ = self._write_managed_binding(proc)
+        group = self._acquire_rig(binding=binding)
+        stored = self._stored_identity(group["lease_id"])
+        self.broker.release(lease_id=group["lease_id"], principal="agent", run_id="run-1")
+
+        orig_read_text = Path.read_text
+        stat_path = Path(f"/proc/{proc.pid}/stat")
+        boot_path = Path("/proc/sys/kernel/random/boot_id")
+
+        # Direct classification checks for permission error, parse error, unreadable boot_id.
+        def perm_read(path_self, *args, **kwargs):
+            if path_self == stat_path:
+                raise PermissionError(13, "permission denied")
+            return orig_read_text(path_self, *args, **kwargs)
+
+        def parse_read(path_self, *args, **kwargs):
+            if path_self == stat_path:
+                return f"{proc.pid} (python) S broken"
+            return orig_read_text(path_self, *args, **kwargs)
+
+        def boot_err_read(path_self, *args, **kwargs):
+            if path_self == boot_path:
+                raise PermissionError(13, "boot_id denied")
+            return orig_read_text(path_self, *args, **kwargs)
+
+        with patch.object(Path, "read_text", perm_read):
+            self.assertEqual(broker_mod.run_root_liveness(stored), "unknown")
+        with patch.object(Path, "read_text", parse_read):
+            self.assertEqual(broker_mod.run_root_liveness(stored), "unknown")
+        with patch.object(Path, "read_text", boot_err_read):
+            self.assertEqual(broker_mod.run_root_liveness(stored), "unknown")
+
+        # Stays fencing before expiry + 15 min when /proc/<pid>/stat fails, then quarantines.
+        with patch.object(Path, "read_text", perm_read):
+            self.broker.maintain()
+            self.assertEqual(
+                self.broker.status(lease_id=group["lease_id"], principal="agent", run_id="run-1")[
+                    "state"
+                ],
+                "fencing",
+            )
+            self.now = group["expires_at"] + 899
+            self.broker.maintain()
+            self.assertEqual(
+                self.broker.status(lease_id=group["lease_id"], principal="agent", run_id="run-1")[
+                    "state"
+                ],
+                "fencing",
+            )
+            self.now = group["expires_at"] + 900
+            self.broker.maintain()
+
+        quarantined = self.broker.status(
+            lease_id=group["lease_id"], principal="agent", run_id="run-1"
+        )
+        self.assertEqual(quarantined["state"], "quarantine")
+        self.assertEqual(quarantined["check_name"], "quiescence")
+        self.assertEqual(quarantined["recovery_owner"], "ops-fixture")
+        self.assertEqual(quarantined["ops_issue"], "CHE-fixture")
+
+        # Parse error also triggers quarantine 15 min after expiry with check_name=quiescence.
+        proc2 = self._spawn_root()
+        binding2, _, _ = self._write_managed_binding(proc2, binding_id="d" * 64, run_id="run-2")
+        with sqlite3.connect(self.path) as conn:
+            conn.execute("UPDATE broker_groups SET state='released'")
+        group2 = self._acquire_rig(binding=binding2, run_id="run-2", idempotency_key="take-2")
+        self.broker.release(lease_id=group2["lease_id"], principal="agent", run_id="run-2")
+        stat_path2 = Path(f"/proc/{proc2.pid}/stat")
+
+        def parse_read2(path_self, *args, **kwargs):
+            if path_self == stat_path2:
+                return "unparseable-no-parens"
+            return orig_read_text(path_self, *args, **kwargs)
+
+        with patch.object(Path, "read_text", parse_read2):
+            self.now = group2["expires_at"] + 900
+            self.broker.maintain()
+        q2 = self.broker.status(lease_id=group2["lease_id"], principal="agent", run_id="run-2")
+        self.assertEqual(q2["state"], "quarantine")
+        self.assertEqual(q2["check_name"], "quiescence")
+
+    def test_5_pid_reuse_zombie_missing_and_boot_id_change_return_ended(self):
+        proc = self._spawn_root()
+        binding, _, ident = self._write_managed_binding(proc)
+        group = self._acquire_rig(binding=binding)
+        stored = self._stored_identity(group["lease_id"])
+        self.assertEqual(broker_mod.run_root_liveness(stored), "alive")
+
+        # Root exits and a new process reuses the same PID with a different start time.
+        proc.stdin.close()
+        proc.wait(timeout=5)
+        self.assertEqual(broker_mod.run_root_liveness(stored), "ended")
+
+        fake_proc = Path(self.temp.name) / "fake_proc"
+        (fake_proc / "sys/kernel/random").mkdir(parents=True)
+        (fake_proc / "sys/kernel/random/boot_id").write_text(stored["boot_id"] + "\n")
+        (fake_proc / str(stored["pid"])).mkdir(parents=True)
+        new_start = str(int(stored["process_start"]) + 100)
+        stat_fields = ["1"] * 18 + [new_start]
+        (fake_proc / str(stored["pid"]) / "stat").write_text(
+            f"{stored['pid']} (other) S " + " ".join(stat_fields)
+        )
+        self.assertEqual(broker_mod.run_root_liveness(stored, proc_dir=fake_proc), "ended")
+
+        # Zombie process with same start time also returns ended.
+        same_fields = ["1"] * 18 + [stored["process_start"]]
+        (fake_proc / str(stored["pid"]) / "stat").write_text(
+            f"{stored['pid']} (python) Z " + " ".join(same_fields)
+        )
+        self.assertEqual(broker_mod.run_root_liveness(stored, proc_dir=fake_proc), "ended")
+
+        # Different boot_id returns ended.
+        (fake_proc / str(stored["pid"]) / "stat").write_text(
+            f"{stored['pid']} (python) S " + " ".join(same_fields)
+        )
+        (fake_proc / "sys/kernel/random/boot_id").write_text("different-boot-id\n")
+        self.assertEqual(broker_mod.run_root_liveness(stored, proc_dir=fake_proc), "ended")
+
+        # Same boot_id and same start_time returns alive.
+        (fake_proc / "sys/kernel/random/boot_id").write_text(stored["boot_id"] + "\n")
+        self.assertEqual(broker_mod.run_root_liveness(stored, proc_dir=fake_proc), "alive")
+
+        # End-to-end: broker.maintain() sees PID reuse as ended and advances past quiescence wait.
+        self.broker.release(lease_id=group["lease_id"], principal="agent", run_id="run-1")
+        self.broker.proc_dir = fake_proc
+        (fake_proc / str(stored["pid"]) / "stat").write_text(
+            f"{stored['pid']} (other) S " + " ".join(stat_fields)
+        )
+
+        def fence_ok(grp, *, timeout):
+            self.assertGreater(timeout, 0)
+            self.recovery._fenced.add(grp["lease_id"])
+            return True
+
+        with patch.object(self.recovery, "fence", side_effect=fence_ok) as mocked_fence:
+            self.broker.maintain()
+        mocked_fence.assert_called_once()
+        self.assertEqual(
+            self.broker.status(lease_id=group["lease_id"], principal="agent", run_id="run-1")[
+                "state"
+            ],
+            "verifying",
+        )
+
+    def test_6_broker_restart_while_fencing_waits_on_same_stored_identity(self):
+        proc = self._spawn_root()
+        binding, record_path, _ = self._write_managed_binding(proc)
+        group = self._acquire_rig(binding=binding)
+        stored_before = self._stored_identity(group["lease_id"])
+
+        self.broker.release(lease_id=group["lease_id"], principal="agent", run_id="run-1")
+        self.broker.maintain()
+        self.assertEqual(
+            self.broker.status(lease_id=group["lease_id"], principal="agent", run_id="run-1")[
+                "state"
+            ],
+            "fencing",
+        )
+        record_path.unlink()
+
+        # Simulate broker restart with a fresh Broker + OwnedRecovery instance.
+        self.recovery = OwnedRecovery(self.path, registry=self.registry)
+        restarted = self._make_broker()
+        restarted.restart()
+        with patch.object(
+            self.recovery, "fence", side_effect=AssertionError("must wait after restart")
+        ):
+            restarted.maintain()
+
+        self.assertEqual(self._stored_identity(group["lease_id"]), stored_before)
+        self.assertEqual(
+            restarted.status(lease_id=group["lease_id"], principal="agent", run_id="run-1")[
+                "state"
+            ],
+            "fencing",
+        )
+
+        # Once the root exits after restart, fencing proceeds and finishes reconcile.
+        proc.stdin.close()
+        proc.wait(timeout=5)
+
+        def fence_ok(grp, *, timeout):
+            self.assertGreater(timeout, 0)
+            self.recovery._fenced.add(grp["lease_id"])
+            return True
+
+        with patch.object(self.recovery, "fence", side_effect=fence_ok) as mocked_fence:
+            restarted.maintain()
+        mocked_fence.assert_called_once()
+        self.assertEqual(
+            restarted.status(lease_id=group["lease_id"], principal="agent", run_id="run-1")[
+                "state"
+            ],
+            "verifying",
+        )
+        with sqlite3.connect(self.path) as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM broker_reconcile").fetchone()[0], 0)
+
+    def test_7_ttl_expiry_with_run_alive_quarantines_15_min_later_if_not_ended(self):
+        proc = self._spawn_root()
+        binding, _, _ = self._write_managed_binding(proc)
+        group = self._acquire_rig(binding=binding)
+
+        # TTL expires while root is still alive -> moves active -> fencing and waits.
+        self.now = group["expires_at"]
+        with patch.object(
+            self.recovery, "fence", side_effect=AssertionError("must wait while root alive")
+        ):
+            self.broker.maintain()
+        self.assertEqual(
+            self.broker.status(lease_id=group["lease_id"], principal="agent", run_id="run-1")[
+                "state"
+            ],
+            "fencing",
+        )
+
+        # 14m59s after expiry: still alive -> still fencing.
+        self.now = group["expires_at"] + 899
+        with patch.object(
+            self.recovery, "fence", side_effect=AssertionError("must wait before 15m")
+        ):
+            self.broker.maintain()
+        self.assertEqual(
+            self.broker.status(lease_id=group["lease_id"], principal="agent", run_id="run-1")[
+                "state"
+            ],
+            "fencing",
+        )
+
+        # 15m after expiry with run still alive -> quarantine with check_name quiescence.
+        self.now = group["expires_at"] + 900
+        self.broker.maintain()
+        status = self.broker.status(lease_id=group["lease_id"], principal="agent", run_id="run-1")
+        self.assertEqual(status["state"], "quarantine")
+        self.assertEqual(status["check_name"], "quiescence")
+
+        # Contrast: if the run ends by 15m after expiry, it proceeds instead of quarantining.
+        proc2 = self._spawn_root()
+        binding2, _, _ = self._write_managed_binding(proc2, binding_id="e" * 64, run_id="run-2")
+        with sqlite3.connect(self.path) as conn:
+            conn.execute("UPDATE broker_groups SET state='released'")
+        group2 = self._acquire_rig(binding=binding2, run_id="run-2", idempotency_key="take-2")
+        self.now = group2["expires_at"]
+        self.broker.maintain()
+        self.assertEqual(
+            self.broker.status(lease_id=group2["lease_id"], principal="agent", run_id="run-2")[
+                "state"
+            ],
+            "fencing",
+        )
+        proc2.stdin.close()
+        proc2.wait(timeout=5)
+        self.now = group2["expires_at"] + 900
+
+        def fence_ok(grp, *, timeout):
+            self.assertGreater(timeout, 0)
+            self.recovery._fenced.add(grp["lease_id"])
+            return True
+
+        with patch.object(self.recovery, "fence", side_effect=fence_ok) as mocked_fence:
+            self.broker.maintain()
+        mocked_fence.assert_called_once()
+        self.assertEqual(
+            self.broker.status(lease_id=group2["lease_id"], principal="agent", run_id="run-2")[
+                "state"
+            ],
+            "verifying",
+        )
+
+    def test_8_registry_change_after_grant_keeps_fencing_without_signal_or_regrant(self):
+        cases = (
+            (
+                "reclassified_pool",
+                DeviceRegistry(
+                    [
+                        Device(
+                            "rig-1",
+                            ("usb-rig-1",),
+                            pool="root",
+                            restricted=False,
+                            identity_confirmed=True,
+                        )
+                    ]
+                ),
+                "root",
+                "device_busy",
+            ),
+            (
+                "restricted",
+                DeviceRegistry(
+                    [
+                        Device(
+                            "rig-1",
+                            ("usb-rig-1",),
+                            pool="rig",
+                            restricted=True,
+                            identity_confirmed=True,
+                            restricted_policy="che-2129",
+                        )
+                    ]
+                ),
+                "rig",
+                "impossible_batch",
+            ),
+            ("removed", DeviceRegistry([]), "rig", "impossible_batch"),
+        )
+        for idx, (label, new_registry, regrant_pool, expected_refusal) in enumerate(cases):
+            with self.subTest(case=label):
+                if idx > 0:
+                    with sqlite3.connect(self.path) as conn:
+                        conn.execute("UPDATE broker_groups SET state='released'")
+                self.broker.registry = DeviceRegistry(
+                    [
+                        Device(
+                            "rig-1",
+                            ("usb-rig-1",),
+                            pool="rig",
+                            restricted=False,
+                            identity_confirmed=True,
+                        )
+                    ]
+                )
+                self.recovery.registry = self.broker.registry
+                proc = self._spawn_root()
+                binding, _, _ = self._write_managed_binding(
+                    proc, binding_id=f"{idx + 1}" * 64, run_id=f"run-reg-{idx}"
+                )
+                group = self._acquire_rig(
+                    binding=binding, run_id=f"run-reg-{idx}", idempotency_key=f"take-reg-{idx}"
+                )
+
+                # Mutate registry after grant before release/maintain.
+                self.broker.registry = new_registry
+                self.recovery.registry = new_registry
+
+                self.broker.release(
+                    lease_id=group["lease_id"], principal="agent", run_id=f"run-reg-{idx}"
+                )
+                with patch.object(
+                    self.recovery,
+                    "_stop",
+                    side_effect=AssertionError("must not signal live root"),
+                ):
+                    self.broker.maintain()
+
+                self.assertIsNone(proc.poll())
+                status = self.broker.status(
+                    lease_id=group["lease_id"], principal="agent", run_id=f"run-reg-{idx}"
+                )
+                self.assertEqual(status["state"], "fencing")
+
+                proc2 = self._spawn_root()
+                binding2, _, _ = self._write_managed_binding(
+                    proc2,
+                    binding_id=f"{idx + 4}" * 64,
+                    run_id=f"run-regrant-{idx}",
+                    issue_id=f"CHE-other-{idx}",
+                )
+                with patch.object(
+                    self.recovery, "_adb_endpoint", side_effect=_fake_adb_responder()
+                ):
+                    with self.assertRaises(Refused) as caught:
+                        self.broker.acquire(
+                            principal="agent",
+                            agent_id="agent",
+                            issue_id=f"CHE-other-{idx}",
+                            run_id=f"run-regrant-{idx}",
+                            purpose=f"CHE-other-{idx}",
+                            pool=regrant_pool,
+                            device_id="rig-1",
+                            ttl=300,
+                            binding=binding2,
+                            idempotency_key=f"regrant-{idx}",
+                        )
+                self.assertEqual(caught.exception.code, expected_refusal)
+
+                # Still alive at expiry + 15 min -> quarantines with quiescence, never signals root.
+                self.now = group["expires_at"] + 900
+                with patch.object(
+                    self.recovery,
+                    "_stop",
+                    side_effect=AssertionError("must not signal live root on quiescence timeout"),
+                ):
+                    self.broker.maintain()
+                self.assertIsNone(proc.poll())
+                q = self.broker.status(
+                    lease_id=group["lease_id"], principal="agent", run_id=f"run-reg-{idx}"
+                )
+                self.assertEqual(q["state"], "quarantine")
+                self.assertEqual(q["check_name"], "quiescence")
 
 
 if __name__ == "__main__":

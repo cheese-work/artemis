@@ -169,6 +169,66 @@ def recover_pending(broker):
                     "SELECT deadline_mono FROM broker_recovery_deadlines WHERE lease_id=?",
                     (lease_id,),
                 ).fetchone()
+                has_snapshot = (
+                    conn.execute(
+                        "SELECT 1 FROM broker_snapshots WHERE lease_id=? LIMIT 1",
+                        (lease_id,),
+                    ).fetchone()
+                    is not None
+                )
+                identity_row = conn.execute(
+                    "SELECT pid, process_start, boot_id, autoclean_scoped "
+                    "FROM broker_run_identity WHERE lease_id=?",
+                    (lease_id,),
+                ).fetchone()
+                last_run_ended = conn.execute(
+                    "SELECT result FROM broker_fence_steps "
+                    "WHERE lease_id=? AND step='run_ended' ORDER BY seq DESC LIMIT 1",
+                    (lease_id,),
+                ).fetchone()
+
+            grant_scoped = (
+                group["startup"] is None
+                and group["recovery_owner"] is None
+                and isinstance(group["binding"], dict)
+                and group["binding"].get("mode") in {"local", "managed"}
+                and (
+                    (identity_row is not None and bool(identity_row[3]))
+                    or (identity_row is None and has_snapshot)
+                )
+            )
+            if state == "fencing" and has_snapshot and grant_scoped:
+                identity = (
+                    {
+                        "pid": identity_row[0],
+                        "process_start": identity_row[1],
+                        "boot_id": identity_row[2],
+                    }
+                    if identity_row is not None
+                    else None
+                )
+                liveness = broker.run_root_liveness(identity)
+                if liveness != "ended":
+                    if last_run_ended is None or last_run_ended[0] != liveness:
+                        broker.record_fence_step(lease_id, "run_ended", liveness)
+                    if broker.clock() >= group["expires_at"] + 900:
+                        broker.recovery(
+                            lease_id,
+                            state,
+                            "quarantine",
+                            recovery_owner=broker.recovery_owner,
+                            ops_issue=broker.ops_issue,
+                            check_name="quiescence",
+                        )
+                        broker.finish_reconcile(lease_id)
+                    continue
+                if last_run_ended is None or last_run_ended[0] != "ended":
+                    broker.record_fence_step(lease_id, "run_ended", "ended", refresh_deadline=True)
+                    with sqlite3.connect(broker.db_path) as conn:
+                        deadline = conn.execute(
+                            "SELECT deadline_mono FROM broker_recovery_deadlines WHERE lease_id=?",
+                            (lease_id,),
+                        ).fetchone()
 
             def remaining():
                 return deadline[0] - broker.monotonic() if deadline else 0

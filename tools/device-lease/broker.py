@@ -85,6 +85,12 @@ _DDL = (
     "granted_at REAL NOT NULL, expires_at REAL NOT NULL, PRIMARY KEY(lease_id, device_id))",
     "CREATE TABLE IF NOT EXISTS broker_snapshots (lease_id TEXT NOT NULL, device_id TEXT NOT NULL, "
     "captured_at REAL NOT NULL, snapshot TEXT NOT NULL, PRIMARY KEY(lease_id, device_id))",
+    "CREATE TABLE IF NOT EXISTS broker_run_identity (lease_id TEXT PRIMARY KEY, "
+    "pid INTEGER NOT NULL, process_start TEXT NOT NULL, boot_id TEXT NOT NULL, "
+    "captured_at REAL NOT NULL, autoclean_scoped INTEGER NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS broker_fence_steps ("
+    "seq INTEGER PRIMARY KEY AUTOINCREMENT, lease_id TEXT NOT NULL, recorded_at REAL NOT NULL, "
+    "step TEXT NOT NULL, result TEXT NOT NULL, check_name TEXT, details TEXT)",
     "CREATE TABLE IF NOT EXISTS broker_maintenance ("
     "singleton INTEGER PRIMARY KEY CHECK(singleton=1), active INTEGER NOT NULL, "
     "updated_at REAL NOT NULL, reason TEXT, owner TEXT)",
@@ -218,6 +224,55 @@ def local_run_alive(binding):
         return False
 
 
+def run_root_liveness(identity, *, proc_dir=Path("/proc")):
+    """Classify a pinned run root as 'ended', 'alive', or 'unknown'.
+
+    Reads /proc directly without conflating read/parse errors with 'ended'.
+    """
+    if (
+        not isinstance(identity, dict)
+        or type(identity.get("pid")) is not int
+        or identity["pid"] < 1
+        or not isinstance(identity.get("process_start"), str)
+        or not identity["process_start"].strip()
+        or not isinstance(identity.get("boot_id"), str)
+        or not identity["boot_id"].strip()
+    ):
+        return "unknown"
+    proc_root = Path(proc_dir)
+    try:
+        current_boot_id = (
+            (proc_root / "sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
+        )
+    except (OSError, UnicodeError):
+        return "unknown"
+    if not current_boot_id:
+        return "unknown"
+    if current_boot_id != identity["boot_id"]:
+        return "ended"
+    try:
+        stat_text = (proc_root / str(identity["pid"]) / "stat").read_text(encoding="utf-8")
+    except (FileNotFoundError, ProcessLookupError):
+        return "ended"
+    except (OSError, UnicodeError):
+        return "unknown"
+    if ")" not in stat_text:
+        return "unknown"
+    fields = stat_text.rsplit(")", 1)[1].split()
+    if (
+        len(fields) < 20
+        or len(fields[0]) != 1
+        or not fields[0].isalpha()
+        or not fields[19].isdigit()
+    ):
+        return "unknown"
+    if fields[0] in {"Z", "X"}:
+        return "ended"
+    if fields[19] != identity["process_start"]:
+        return "ended"
+    return "alive"
+
+
 class Refused(Exception):
     def __init__(self, code, **details):
         self.code, self.details = code, details
@@ -247,6 +302,7 @@ class Broker:
         startup_io=None,
         avd_grants=dict,
         snapshot_io=None,
+        proc_dir=Path("/proc"),
         authority_name="broker",
         authority_generation=1,
         leader_id="5cd75ce5-d323-4004-9779-7e2ccf16bde4",
@@ -280,6 +336,7 @@ class Broker:
         self.startup_io = startup_io
         self.avd_grants = avd_grants
         self.snapshot_io = snapshot_io
+        self.proc_dir = Path(proc_dir)
         if recovery_io is not None:
             self._text(recovery_owner, ops_issue)
 
@@ -445,7 +502,16 @@ class Broker:
                 "devices": devices,
             }
 
-    def recovery(self, lease_id, expected, target, *, recovery_owner=None, ops_issue=None):
+    def recovery(
+        self,
+        lease_id,
+        expected,
+        target,
+        *,
+        recovery_owner=None,
+        ops_issue=None,
+        check_name=None,
+    ):
         """Trusted recovery-worker CAS, never a holder RPC. No automatic free path.
 
         Only the trusted recovery worker calls this after its actions succeed.
@@ -453,6 +519,10 @@ class Broker:
         """
         with self.decision("recovery", locals(), allow_audit_failure=True) as (conn, now, entry):
             allowed = {("fencing", "cleaning"), ("cleaning", "verifying")}
+            if check_name is not None:
+                if target != "quarantine":
+                    raise Refused("invalid_request")
+                self._text(check_name)
             if target == "quarantine" and expected in {"fencing", "cleaning", "verifying"}:
                 if not recovery_owner or not ops_issue:
                     raise Refused("recovery_owner_required")
@@ -467,7 +537,52 @@ class Broker:
                 "UPDATE broker_groups SET state=?, recovery_owner=?, ops_issue=? WHERE lease_id=?",
                 (target, recovery_owner, ops_issue, lease_id),
             )
+            if check_name is not None:
+                conn.execute(
+                    "INSERT INTO broker_fence_steps("
+                    "lease_id, recorded_at, step, result, check_name, details) "
+                    "VALUES (?,?,?,?,?,?)",
+                    (lease_id, now, check_name, "quarantine", check_name, None),
+                )
             return self._decide(entry, self._view(conn, lease_id))
+
+    def record_fence_step(
+        self,
+        lease_id,
+        step,
+        result,
+        *,
+        check_name=None,
+        details=None,
+        refresh_deadline=False,
+    ):
+        """Record a fence step/liveness observation and audit event; owner-only."""
+        self._text(lease_id, step, result)
+        if check_name is not None:
+            self._text(check_name)
+        with self.transaction(allow_audit_failure=True) as (conn, now):
+            group = self._view(conn, lease_id)
+            encoded_details = json.dumps(details, sort_keys=True) if details is not None else None
+            conn.execute(
+                "INSERT INTO broker_fence_steps("
+                "lease_id, recorded_at, step, result, check_name, details) "
+                "VALUES (?,?,?,?,?,?)",
+                (lease_id, now, step, result, check_name, encoded_details),
+            )
+            if refresh_deadline:
+                conn.execute(
+                    "INSERT OR REPLACE INTO broker_recovery_deadlines VALUES (?,?)",
+                    (lease_id, self._mono + 120),
+                )
+            audit_extra = {"step": step, "result": result}
+            if check_name is not None:
+                audit_extra["check_name"] = check_name
+            if details is not None:
+                audit_extra["details"] = details
+            self._event(conn, "fence_step", now, group, **audit_extra)
+
+    def run_root_liveness(self, identity):
+        return run_root_liveness(identity, proc_dir=self.proc_dir)
 
     @staticmethod
     def _decide(entry, response):
@@ -823,6 +938,15 @@ class Broker:
                         "INSERT OR REPLACE INTO broker_recovery_deadlines VALUES (?,?)",
                         (key, start + 120),
                     )
+                extra = {}
+                if row["state"] == "quarantine":
+                    check_row = conn.execute(
+                        "SELECT check_name FROM broker_fence_steps "
+                        "WHERE lease_id=? AND check_name IS NOT NULL ORDER BY seq DESC LIMIT 1",
+                        (key,),
+                    ).fetchone()
+                    if check_row is not None:
+                        extra["check_name"] = check_row[0]
                 self._event(
                     conn,
                     event,
@@ -830,6 +954,7 @@ class Broker:
                     self._view(conn, key),
                     recovery_owner=row["recovery_owner"],
                     ops_issue=row["ops_issue"],
+                    **extra,
                 )
         for key, row in tickets.items():
             old = before[1].get(key)
@@ -1723,6 +1848,14 @@ class Broker:
                 (lease_id,),
             )
         ]
+        if group["state"] == "quarantine":
+            check_row = conn.execute(
+                "SELECT check_name FROM broker_fence_steps "
+                "WHERE lease_id=? AND check_name IS NOT NULL ORDER BY seq DESC LIMIT 1",
+                (lease_id,),
+            ).fetchone()
+            if check_row is not None:
+                group["check_name"] = check_row[0]
         return group
 
     @staticmethod
@@ -2530,6 +2663,28 @@ class Broker:
             (lease_id, "starting" if starting else "work", json.dumps(proof) if proof else None),
         )
         if not starting and binding["mode"] in {"local", "managed"}:
+            grant_scoped = int(
+                pool == "rig"
+                and bool(devices)
+                and all(
+                    is_device_autoclean_scoped(
+                        self.registry.resolve(d), pool=pool, binding=binding, starting=starting
+                    )
+                    for d in devices
+                )
+                and self.snapshot_io is not None
+            )
+            conn.execute(
+                "INSERT INTO broker_run_identity VALUES (?,?,?,?,?,?)",
+                (
+                    lease_id,
+                    binding["pid"],
+                    binding["process_start"],
+                    binding["boot_id"],
+                    now,
+                    grant_scoped,
+                ),
+            )
             # Ordinary run: journal the broker-attested root as the `work` manifest, so
             # fencing needs no leader-socket record-change. Unknown descendants or
             # forwards still fail closed in OwnedRecovery.fence.
