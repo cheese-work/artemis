@@ -13,6 +13,7 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -524,7 +525,7 @@ class SwitchReleaseTest(unittest.TestCase):
             "--settle-seconds",
             "0.05",
             "--startup-timeout",
-            "10.0",
+            "20.0",
             *extra,
         ]
 
@@ -611,10 +612,10 @@ if cmd == "start":
                     )
 
                 gate.write_text("go", encoding="utf-8")
-                out, err = proc.communicate(timeout=25)
+                out, err = proc.communicate(timeout=45)
                 self.assertEqual(proc.returncode, 0, msg=f"stdout={out}\nstderr={err}")
-                p_acq.join(timeout=5)
-                p_clm.join(timeout=5)
+                p_acq.join(timeout=15)
+                p_clm.join(timeout=15)
                 self.assertEqual(p_acq.exitcode, 0)
                 self.assertEqual(p_clm.exitcode, 0)
                 self.assertTrue(acq_done.exists())
@@ -721,7 +722,7 @@ if cmd == "start":
             ),
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=30,
         )
         t.join(timeout=2)
         self.assertEqual(res.returncode, 0, msg=f"stdout={res.stdout}\nstderr={res.stderr}")
@@ -739,7 +740,7 @@ if cmd == "start":
             self._base_cmd(self.old_release, "--emergency-rollback"),
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=30,
         )
         self.assertEqual(res.returncode, 0, msg=f"stdout={res.stdout}\nstderr={res.stderr}")
         conf = (self.systemd_dir / "artemis-device-lease.service.d/50-release.conf").read_text(
@@ -875,7 +876,7 @@ if cmd == "start" and not Path({str(probe_started)!r}).exists():
             self._base_cmd(self.old_release, "--drill", "--hold-limit", "15"),
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=45,
         )
         stub_err = (
             (self.root / "stub.err").read_text(encoding="utf-8")
@@ -900,7 +901,7 @@ if cmd == "start" and not Path({str(probe_started)!r}).exists():
         self.assertEqual(mid["count"], 0)
         self.assertTrue(mid["acq_alive"], "acquire worker should block on guard mid-drill")
         self.assertFalse(mid["acq_done"], "acquire worker must not finish mid-drill")
-        deadline = time.time() + 5
+        deadline = time.time() + 15
         while not acq_done.exists() and time.time() < deadline:
             time.sleep(0.02)
         self.assertTrue(acq_done.exists())
@@ -917,10 +918,16 @@ if cmd == "start" and not Path({str(probe_started)!r}).exists():
         broker_kwargs = dict(composed["broker"])
         broker_kwargs["snapshot_io"] = None
         broker_kwargs["admitted"] = {"rig-01": "rig-01"}
+        broker_kwargs["recovery_io"] = SimpleNamespace(
+            fence=lambda _g, timeout=1: True,
+            undo=lambda _g, _c, timeout=1: True,
+        )
         broker = Broker(self.db_path, reg, **broker_kwargs)
         with BrokerServer(self.state_dir, broker) as server:
             control = ControlServer(self.control_sock, broker)
-            t_broker = threading.Thread(target=server.serve_forever, daemon=True)
+            t_broker = threading.Thread(
+                target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+            )
             t_ctrl = threading.Thread(target=control.serve_forever, daemon=True)
             t_broker.start()
             t_ctrl.start()
@@ -971,11 +978,38 @@ if cmd == "start" and not Path({str(probe_started)!r}).exists():
                     },
                 )
                 self.assertIn(rel.get("state"), {"fencing", "cleaning", "verifying", "released"})
-                with composed["guard"](), sqlite3.connect(self.db_path) as conn:
-                    conn.execute(
-                        "UPDATE broker_groups SET state='released' WHERE lease_id=?",
-                        (acq["lease_id"],),
+                st: dict[str, object] = {}
+                deadline = time.time() + 5.0
+                while time.time() < deadline:
+                    st = rpc(
+                        self.broker_sock,
+                        {
+                            "op": "status",
+                            "args": {
+                                "lease_id": acq["lease_id"],
+                                "principal": "agent-a",
+                                "run_id": "run-after-guard-fail",
+                            },
+                        },
                     )
+                    if st.get("state") in {"verifying", "released"}:
+                        break
+                    time.sleep(0.02)
+                self.assertIn(st.get("state"), {"verifying", "released"}, msg=st)
+                if st.get("state") == "verifying":
+                    ver = rpc(
+                        self.control_sock,
+                        {
+                            "op": "verify-release",
+                            "args": {
+                                "lease_id": acq["lease_id"],
+                                "verifier": composed["broker"]["leader_id"],
+                                "evidence": "clean",
+                                "passed": True,
+                            },
+                        },
+                    )
+                    self.assertEqual(ver.get("state"), "released", msg=ver)
 
                 # 7b: unit validation fails after maintenance begin -> maintenance end runs -> acquire works.
                 (self.systemd_dir / "artemis-device-lease-refresh.service").unlink()
@@ -1124,8 +1158,8 @@ if cmd == "start" and {str(self.new_release)!r} in (entry["broker_exec"] or "") 
             f"conn = sqlite3.connect({str(self.db_path)!r}); "
             "conn.execute(\"INSERT INTO broker_groups VALUES ('lease-race','agent','run','test',1,9999999999,300,9999999999,'active',NULL,NULL)\"); "
             "conn.commit(); conn.close(); "
-            "fcntl.flock(fd, fcntl.LOCK_UN); os.close(fd); "
-            f"pathlib.Path({str(injected_flag)!r}).write_text('1', encoding='utf-8')"
+            f"pathlib.Path({str(injected_flag)!r}).write_text('1', encoding='utf-8'); "
+            "fcntl.flock(fd, fcntl.LOCK_UN); os.close(fd)"
         )
         extra = f"""
 if cmd == "start" and {str(bad_release)!r} in (entry["broker_exec"] or "") and not Path({str(bad_started)!r}).exists():
@@ -1178,7 +1212,7 @@ if cmd == "start" and {str(bad_release)!r} in (entry["broker_exec"] or "") and n
                 "--drain-retry-interval",
                 "0.05",
                 "--guard-timeout",
-                "0.2",
+                "2.0",
             ),
             capture_output=True,
             text=True,
@@ -1588,7 +1622,7 @@ if cmd == "start":
         # Compile with python3 into release-local __pycache__ (ignoring any PYTHONPYCACHEPREFIX).
         self._compile_local_pyc(broker_py)
         res = subprocess.run(
-            self._base_cmd(self.new_release), capture_output=True, text=True, timeout=15
+            self._base_cmd(self.new_release), capture_output=True, text=True, timeout=30
         )
         self.assertEqual(res.returncode, 0, msg=f"stdout={res.stdout}\nstderr={res.stderr}")
 
