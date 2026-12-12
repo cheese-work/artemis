@@ -526,6 +526,8 @@ def main(argv=None):
             rpc_timeout = 15
             if op == "maintenance":
                 if args["action"] == "begin":
+                    if not isinstance(args.get("owner"), str) or not args["owner"].strip():
+                        parser.error("maintenance begin requires --owner")
                     rpc_timeout = max(15.0, args["timeout"] + 5.0)
                 else:
                     args.pop("timeout", None)

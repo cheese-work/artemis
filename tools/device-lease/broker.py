@@ -1050,8 +1050,8 @@ class Broker:
             or timeout < 0
         ):
             raise Refused("invalid_request")
+        self._text(owner)
 
-        token = owner if owner is not None else uuid.uuid4().hex
         deadline = self.monotonic() + timeout
         acquired_owner = False
         settled = False
@@ -1073,10 +1073,10 @@ class Broker:
                                 "ON CONFLICT(singleton) DO UPDATE SET active=1, "
                                 "updated_at=excluded.updated_at, reason=excluded.reason, "
                                 "owner=excluded.owner",
-                                (now, reason, token),
+                                (now, reason, owner),
                             )
                             acquired_owner = True
-                    elif current is None or not current["active"] or current["owner"] != token:
+                    elif current is None or not current["active"] or current["owner"] != owner:
                         settled = True
                         raise Refused("maintenance_interrupted")
 
@@ -1094,12 +1094,12 @@ class Broker:
                                 reason=reason,
                             )
                             settled = True
-                            return dict(self._maintenance_state(conn), owner=token)
+                            return dict(self._maintenance_state(conn), owner=owner)
                         if timeout == 0 or self._mono >= deadline:
                             conn.execute(
                                 "UPDATE broker_maintenance SET active=0, updated_at=?, "
                                 "reason=NULL, owner=NULL WHERE singleton=1 AND owner=?",
-                                (now, token),
+                                (now, owner),
                             )
                             audit.enqueue(
                                 conn,
@@ -1123,7 +1123,7 @@ class Broker:
                         conn.execute(
                             "UPDATE broker_maintenance SET active=0, updated_at=?, "
                             "reason=NULL, owner=NULL WHERE singleton=1 AND owner=?",
-                            (now, token),
+                            (now, owner),
                         )
                 except (OSError, sqlite3.Error, Refused):
                     pass

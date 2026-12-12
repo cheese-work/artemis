@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools/device-lease"))
 from broker import Broker, Device, DeviceRegistry, Refused
+from compose import FileGuard
 from daemon import BrokerServer, ControlServer
 from device_lease.claims import ClaimLedger
 from device_lease.transport import rpc
@@ -345,7 +346,7 @@ class MaintenanceBarrierTests(unittest.TestCase):
         def run_begin():
             try:
                 begin_outcome["result"] = self.broker.maintenance(
-                    action="begin", timeout=2.0, reason="D4a test"
+                    action="begin", timeout=2.0, reason="D4a test", owner="test-owner-1"
                 )
             except BaseException as exc:
                 begin_outcome["error"] = exc
@@ -480,7 +481,9 @@ class MaintenanceBarrierTests(unittest.TestCase):
 
                 def call_begin():
                     try:
-                        outcome["result"] = broker.maintenance(action="begin", timeout=2.0)
+                        outcome["result"] = broker.maintenance(
+                            action="begin", timeout=2.0, owner=f"wait-owner-{wait_state}"
+                        )
                     except BaseException as exc:
                         outcome["error"] = exc
                     finally:
@@ -541,7 +544,9 @@ class MaintenanceBarrierTests(unittest.TestCase):
 
                 self.refused(
                     "maintenance_timeout",
-                    lambda: broker.maintenance(action="begin", timeout=0.05),
+                    lambda: broker.maintenance(
+                        action="begin", timeout=0.05, owner=f"timeout-{stuck_state}"
+                    ),
                 )
                 self.assertFalse(broker.maintenance(action="status")["active"])
                 # Subsequent acquire on free device b must succeed because timeout had no effect.
@@ -581,6 +586,8 @@ class MaintenanceBarrierTests(unittest.TestCase):
                     "2",
                     "--reason",
                     "restart-test",
+                    "--owner",
+                    "restart-owner-1",
                 ],
                 capture_output=True,
                 text=True,
@@ -771,7 +778,14 @@ class MaintenanceBarrierTests(unittest.TestCase):
                 try:
                     outcome["begin"] = rpc(
                         ctrl_sock,
-                        {"op": "maintenance", "args": {"action": "begin", "timeout": 3.0}},
+                        {
+                            "op": "maintenance",
+                            "args": {
+                                "action": "begin",
+                                "timeout": 3.0,
+                                "owner": "conc-owner-1",
+                            },
+                        },
                     )
                 except BaseException as exc:
                     outcome["error"] = exc
@@ -903,7 +917,11 @@ class MaintenanceBarrierTests(unittest.TestCase):
         t_c.start()
         try:
             begun = rpc(
-                ctrl_sock, {"op": "maintenance", "args": {"action": "begin", "timeout": 1.0}}
+                ctrl_sock,
+                {
+                    "op": "maintenance",
+                    "args": {"action": "begin", "timeout": 1.0, "owner": "quar-owner-1"},
+                },
             )
             self.assertTrue(begun["active"])
 
@@ -972,16 +990,23 @@ class MaintenanceBarrierTests(unittest.TestCase):
         try:
             watchdog = rpc(
                 ctrl_sock,
-                {"op": "maintenance", "args": {"action": "begin", "timeout": 1.0}},
+                {
+                    "op": "maintenance",
+                    "args": {"action": "begin", "timeout": 1.0, "owner": "watchdog-tok"},
+                },
             )
             self.assertTrue(watchdog["active"])
             watchdog_owner = watchdog["owner"]
+            self.assertEqual(watchdog_owner, "watchdog-tok")
 
             # A second caller cannot begin while watchdog holds the barrier (and failed begin
             # must NOT clear watchdog's barrier).
             switch_try = rpc(
                 ctrl_sock,
-                {"op": "maintenance", "args": {"action": "begin", "timeout": 0.05}},
+                {
+                    "op": "maintenance",
+                    "args": {"action": "begin", "timeout": 0.05, "owner": "switch-tok"},
+                },
             )
             self.assertEqual(switch_try["code"], "maintenance_timeout")
             self.assertTrue(
@@ -1014,7 +1039,10 @@ class MaintenanceBarrierTests(unittest.TestCase):
         try:
             switch_after_restart = rpc(
                 ctrl_sock,
-                {"op": "maintenance", "args": {"action": "begin", "timeout": 0.05}},
+                {
+                    "op": "maintenance",
+                    "args": {"action": "begin", "timeout": 0.05, "owner": "switch-tok"},
+                },
             )
             self.assertEqual(switch_after_restart["code"], "maintenance_timeout")
             wrong_end = rpc(
@@ -1031,7 +1059,10 @@ class MaintenanceBarrierTests(unittest.TestCase):
             self.assertFalse(ended["active"])
             switch_ok = rpc(
                 ctrl_sock,
-                {"op": "maintenance", "args": {"action": "begin", "timeout": 1.0}},
+                {
+                    "op": "maintenance",
+                    "args": {"action": "begin", "timeout": 1.0, "owner": "switch-tok"},
+                },
             )
             self.assertTrue(switch_ok["active"])
             self.assertNotEqual(switch_ok["owner"], watchdog_owner)
@@ -1047,6 +1078,357 @@ class MaintenanceBarrierTests(unittest.TestCase):
             t_b2.join(timeout=5)
             ctrl2.server_close()
             server2.server_close()
+
+    def test_begin_requires_caller_owner_token(self):
+        self.refused(
+            "invalid_request", lambda: self.broker.maintenance(action="begin", timeout=0.1)
+        )
+        done = subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "tools/device-lease/device-lease"),
+                "--control-socket",
+                str(Path(self.temp.name) / "unused.sock"),
+                "maintenance",
+                "begin",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("--owner", done.stderr)
+
+    def test_broker_kill_during_drain_wait_and_restart_recovers_with_caller_token(self):
+        state_dir = Path(self.temp.name) / "kill-state"
+        ctrl_sock = Path(self.temp.name) / "kill-ctrl/control.sock"
+        db_path = state_dir / "leases.sqlite3"
+        guard_path = Path(self.temp.name) / "claims.guard"
+        runner_script = Path(self.temp.name) / "serve_fixture.py"
+        runner_script.write_text(
+            "\n".join(
+                [
+                    "import signal, sys, threading",
+                    f"sys.path.insert(0, {str(ROOT)!r})",
+                    f"sys.path.insert(0, {str(ROOT / 'tools/device-lease')!r})",
+                    "from broker import Broker, Device, DeviceRegistry",
+                    "from compose import FileGuard",
+                    "from daemon import BrokerServer, ControlServer",
+                    f"state_dir = {str(state_dir)!r}",
+                    f"ctrl_sock = {str(ctrl_sock)!r}",
+                    f"db_path = {str(db_path)!r}",
+                    f"guard_path = {str(guard_path)!r}",
+                    "registry = DeviceRegistry([",
+                    "    Device('a', ('usb-a',), restricted=False, identity_confirmed=True),",
+                    "    Device('b', ('usb-b',), restricted=False, identity_confirmed=True),",
+                    "])",
+                    "broker = Broker(",
+                    "    db_path,",
+                    "    registry,",
+                    "    admitted={'a': 'usb-a', 'b': 'usb-b'},",
+                    "    admission_sources={'artemis': lambda: [], 'android': lambda: []},",
+                    "    admission_guard=FileGuard(guard_path),",
+                    "    recovery_owner='ops-fixture',",
+                    "    ops_issue='CHE-fixture',",
+                    ")",
+                    "server = BrokerServer(state_dir, broker)",
+                    "ctrl = ControlServer(ctrl_sock, broker)",
+                    "t_c = threading.Thread(target=ctrl.serve_forever, kwargs={'poll_interval': 0.01}, daemon=True)",
+                    "t_c.start()",
+                    "signal.signal(signal.SIGTERM, lambda *_: server.shutdown())",
+                    "try:",
+                    "    server.serve_forever(poll_interval=0.01)",
+                    "finally:",
+                    "    ctrl.shutdown()",
+                    "    t_c.join(timeout=2)",
+                    "    ctrl.server_close()",
+                    "    server.server_close()",
+                ]
+            ),
+            encoding="utf-8",
+        )
+
+        def start_broker_proc():
+            proc = subprocess.Popen(
+                [sys.executable, str(runner_script)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            deadline = time.monotonic() + 20.0
+            last_exc = None
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    out, err = proc.communicate()
+                    raise AssertionError(f"broker exited early: {out}\n{err}")
+                try:
+                    rpc(ctrl_sock, {"op": "maintenance", "args": {"action": "status"}})
+                    return proc
+                except OSError as exc:
+                    last_exc = exc
+                    time.sleep(0.02)
+            proc.kill()
+            out, err = proc.communicate(timeout=5)
+            raise AssertionError(
+                f"broker control socket never became ready ({last_exc}): out={out!r} err={err!r}"
+            )
+
+        proc1 = start_broker_proc()
+        begin_proc = None
+        proc2 = None
+        try:
+            acquired = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "tools/device-lease/device-lease"),
+                    "--socket",
+                    str(state_dir / "broker.sock"),
+                    "acquire",
+                    "--principal",
+                    "agent",
+                    "--run-id",
+                    "run-kill-1",
+                    "--purpose",
+                    "CHE-fixture",
+                    "--device-id",
+                    "a",
+                    "--ttl",
+                    "300",
+                    "--idempotency-key",
+                    "kill-1",
+                    "--pid",
+                    str(os.getpid()),
+                    "--agent-id",
+                    "agent",
+                    "--issue-id",
+                    "CHE-fixture",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(acquired.returncode, 0, acquired.stderr)
+            lease_id = json.loads(acquired.stdout)["lease_id"]
+            released = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "tools/device-lease/device-lease"),
+                    "--socket",
+                    str(state_dir / "broker.sock"),
+                    "release",
+                    "--principal",
+                    "agent",
+                    "--run-id",
+                    "run-kill-1",
+                    "--lease-id",
+                    lease_id,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(released.returncode, 0, released.stderr)
+            self.assertEqual(json.loads(released.stdout)["state"], "fencing")
+
+            # Start maintenance begin with caller token; it blocks waiting for the fencing group.
+            begin_proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(ROOT / "tools/device-lease/device-lease"),
+                    "--control-socket",
+                    str(ctrl_sock),
+                    "maintenance",
+                    "begin",
+                    "--timeout",
+                    "10",
+                    "--owner",
+                    "caller-tok-1",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            wait_deadline = time.monotonic() + 5.0
+            persisted = False
+            while time.monotonic() < wait_deadline:
+                self.assertIsNone(begin_proc.poll(), "begin returned while group still fencing")
+                with sqlite3.connect(db_path) as conn:
+                    row = conn.execute(
+                        "SELECT active, owner FROM broker_maintenance WHERE singleton=1"
+                    ).fetchone()
+                if row == (1, "caller-tok-1"):
+                    persisted = True
+                    break
+                time.sleep(0.02)
+            self.assertTrue(persisted, "maintenance barrier was not persisted during drain wait")
+
+            # Kill the broker process mid-drain so begin never returns to the caller.
+            proc1.kill()
+            proc1.wait(timeout=5)
+            proc1 = None
+            begin_proc.wait(timeout=5)
+            self.assertNotEqual(begin_proc.returncode, 0)
+            begin_proc = None
+
+            # Restart broker process on the same database.
+            proc2 = start_broker_proc()
+
+            # 1) Plain begin with a new token is refused until caller-tok-1 ends the barrier.
+            new_begin = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "tools/device-lease/device-lease"),
+                    "--control-socket",
+                    str(ctrl_sock),
+                    "maintenance",
+                    "begin",
+                    "--timeout",
+                    "0.05",
+                    "--owner",
+                    "caller-tok-2",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(new_begin.returncode, 1)
+            self.assertEqual(json.loads(new_begin.stdout)["code"], "maintenance_timeout")
+
+            # 2) end with a wrong token is refused with maintenance_not_yours.
+            wrong_end = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "tools/device-lease/device-lease"),
+                    "--control-socket",
+                    str(ctrl_sock),
+                    "maintenance",
+                    "end",
+                    "--owner",
+                    "wrong-tok",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(wrong_end.returncode, 1)
+            self.assertEqual(json.loads(wrong_end.stdout)["code"], "maintenance_not_yours")
+
+            # Grants remain refused while barrier holds.
+            acq_blocked = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "tools/device-lease/device-lease"),
+                    "--socket",
+                    str(state_dir / "broker.sock"),
+                    "acquire",
+                    "--principal",
+                    "agent",
+                    "--run-id",
+                    "run-while-held",
+                    "--purpose",
+                    "CHE-fixture",
+                    "--device-id",
+                    "b",
+                    "--ttl",
+                    "300",
+                    "--idempotency-key",
+                    "held-1",
+                    "--pid",
+                    str(os.getpid()),
+                    "--agent-id",
+                    "agent",
+                    "--issue-id",
+                    "CHE-fixture",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(acq_blocked.returncode, 1)
+            self.assertEqual(json.loads(acq_blocked.stdout)["code"], "maintenance")
+
+            # 3) end with caller-tok-1 clears the barrier; once fenced group finishes recovery,
+            # grants resume.
+            right_end = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "tools/device-lease/device-lease"),
+                    "--control-socket",
+                    str(ctrl_sock),
+                    "maintenance",
+                    "end",
+                    "--owner",
+                    "caller-tok-1",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(right_end.returncode, 0, right_end.stderr)
+            self.assertFalse(json.loads(right_end.stdout)["active"])
+
+            # Finish fencing group recovery (clears broker_reconcile) so grants on a/b can resume.
+            rec_broker = Broker(db_path, self.registry, admission_guard=FileGuard(guard_path))
+            rec_broker.recovery(lease_id, "fencing", "cleaning")
+            rec_broker.recovery(lease_id, "cleaning", "verifying")
+            verified = rpc(
+                ctrl_sock,
+                {
+                    "op": "verify-release",
+                    "args": {
+                        "lease_id": lease_id,
+                        "verifier": rec_broker.leader_id,
+                        "evidence": "clean",
+                        "passed": True,
+                    },
+                },
+            )
+            self.assertEqual(verified["state"], "released")
+
+            acq_resumed = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "tools/device-lease/device-lease"),
+                    "--socket",
+                    str(state_dir / "broker.sock"),
+                    "acquire",
+                    "--principal",
+                    "agent",
+                    "--run-id",
+                    "run-resumed",
+                    "--purpose",
+                    "CHE-fixture",
+                    "--device-id",
+                    "b",
+                    "--ttl",
+                    "300",
+                    "--idempotency-key",
+                    "resumed-1",
+                    "--pid",
+                    str(os.getpid()),
+                    "--agent-id",
+                    "agent",
+                    "--issue-id",
+                    "CHE-fixture",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(acq_resumed.returncode, 0, acq_resumed.stderr)
+            self.assertEqual(json.loads(acq_resumed.stdout)["state"], "active")
+        finally:
+            if begin_proc is not None and begin_proc.poll() is None:
+                begin_proc.kill()
+                begin_proc.wait(timeout=5)
+            for proc in (proc1, proc2):
+                if proc is not None and proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=5)
 
 
 if __name__ == "__main__":
