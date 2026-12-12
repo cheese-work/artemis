@@ -1,0 +1,777 @@
+"""D4a maintenance barrier and 3db7d90b schema-rule tests. Synthetic devices only."""
+
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tools/device-lease"))
+from broker import Broker, Device, DeviceRegistry, Refused
+from daemon import BrokerServer, ControlServer
+from device_lease.claims import ClaimLedger
+from device_lease.transport import rpc
+
+
+# Exact PRAGMA table_info(table) snapshot of every table in leases.sqlite3 at 3db7d90b.
+SCHEMA_AT_3DB7D90B = {
+    "android_claim_handoffs": [
+        (0, "claim_id", "TEXT", 0, None, 1),
+        (1, "lease_id", "TEXT", 1, None, 0),
+        (2, "claim", "TEXT", 1, None, 0),
+        (3, "consent", "TEXT", 1, None, 0),
+        (4, "transferred_at", "REAL", 1, None, 0),
+    ],
+    "android_claim_lifecycle": [
+        (0, "singleton", "INTEGER", 0, None, 1),
+        (1, "digest", "TEXT", 1, None, 0),
+    ],
+    "android_claim_source": [
+        (0, "singleton", "INTEGER", 0, None, 1),
+        (1, "generation", "INTEGER", 1, None, 0),
+        (2, "complete", "INTEGER", 1, None, 0),
+        (3, "observed_at", "REAL", 1, None, 0),
+        (4, "max_age", "INTEGER", 1, None, 0),
+        (5, "aliases", "TEXT", 1, None, 0),
+        (6, "guard_path", "TEXT", 1, None, 0),
+        (7, "lock_dir", "TEXT", 1, None, 0),
+    ],
+    "android_claims": [
+        (0, "claim_id", "TEXT", 0, None, 1),
+        (1, "device_id", "TEXT", 1, None, 0),
+        (2, "owner", "TEXT", 1, None, 0),
+        (3, "run_id", "TEXT", 1, None, 0),
+        (4, "reference", "TEXT", 1, None, 0),
+    ],
+    "broker_access": [
+        (0, "lease_id", "TEXT", 0, None, 1),
+        (1, "phase", "TEXT", 1, None, 0),
+        (2, "startup", "TEXT", 0, None, 0),
+    ],
+    "broker_audit": [
+        (0, "seq", "INTEGER", 0, None, 1),
+        (1, "payload", "TEXT", 1, None, 0),
+    ],
+    "broker_authority": [
+        (0, "singleton", "INTEGER", 0, None, 1),
+        (1, "name", "TEXT", 1, None, 0),
+        (2, "generation", "INTEGER", 1, None, 0),
+        (3, "state", "TEXT", 1, None, 0),
+        (4, "fenced", "INTEGER", 1, None, 0),
+    ],
+    "broker_avd_work": [
+        (0, "lease_id", "TEXT", 0, None, 1),
+        (1, "grant", "TEXT", 1, None, 0),
+        (2, "lock_path", "TEXT", 1, None, 0),
+        (3, "owner", "TEXT", 1, None, 0),
+        (4, "peer", "TEXT", 1, None, 0),
+    ],
+    "broker_bindings": [
+        (0, "lease_id", "TEXT", 0, None, 1),
+        (1, "binding", "TEXT", 1, None, 0),
+        (2, "heartbeat_mono", "REAL", 1, None, 0),
+        (3, "expiry_mono", "REAL", 1, None, 0),
+    ],
+    "broker_changes": [
+        (0, "seq", "INTEGER", 0, None, 1),
+        (1, "lease_id", "TEXT", 1, None, 0),
+        (2, "change", "TEXT", 1, None, 0),
+    ],
+    "broker_claim_grants": [
+        (0, "lease_id", "TEXT", 1, None, 1),
+        (1, "device_id", "TEXT", 1, None, 2),
+        (2, "agent_id", "TEXT", 1, None, 0),
+        (3, "issue_id", "TEXT", 1, None, 0),
+        (4, "run_id", "TEXT", 1, None, 0),
+        (5, "reference", "TEXT", 1, None, 0),
+        (6, "granted_at", "REAL", 1, None, 0),
+        (7, "expires_at", "REAL", 1, None, 0),
+    ],
+    "broker_claim_latency": [
+        (0, "ticket_id", "TEXT", 0, None, 1),
+        (1, "offer_sequence", "INTEGER", 1, None, 0),
+        (2, "readback_at", "REAL", 1, None, 0),
+        (3, "claimed_at", "REAL", 1, None, 0),
+        (4, "latency_seconds", "REAL", 1, None, 0),
+        (5, "run_id", "TEXT", 1, None, 0),
+    ],
+    "broker_context": [
+        (0, "lease_id", "TEXT", 0, None, 1),
+        (1, "agent", "TEXT", 1, None, 0),
+        (2, "issue", "TEXT", 1, None, 0),
+    ],
+    "broker_decisions": [
+        (0, "sequence", "INTEGER", 0, None, 1),
+        (1, "entry", "TEXT", 1, None, 0),
+    ],
+    "broker_device_usage": [
+        (0, "device_id", "TEXT", 0, None, 1),
+        (1, "last_used_at", "REAL", 1, None, 0),
+    ],
+    "broker_devices": [
+        (0, "lease_id", "TEXT", 1, None, 1),
+        (1, "device_id", "TEXT", 1, None, 2),
+        (2, "endpoint", "TEXT", 1, None, 0),
+        (3, "restricted", "INTEGER", 1, None, 0),
+        (4, "space_epoch", "INTEGER", 0, None, 0),
+    ],
+    "broker_groups": [
+        (0, "lease_id", "TEXT", 0, None, 1),
+        (1, "principal", "TEXT", 1, None, 0),
+        (2, "run_id", "TEXT", 1, None, 0),
+        (3, "purpose", "TEXT", 1, None, 0),
+        (4, "started_at", "REAL", 1, None, 0),
+        (5, "expires_at", "REAL", 1, None, 0),
+        (6, "ttl", "INTEGER", 1, None, 0),
+        (7, "hard_deadline", "REAL", 1, None, 0),
+        (8, "state", "TEXT", 1, None, 0),
+        (9, "recovery_owner", "TEXT", 0, None, 0),
+        (10, "ops_issue", "TEXT", 0, None, 0),
+    ],
+    "broker_launches": [
+        (0, "lease_id", "TEXT", 0, None, 1),
+        (1, "generation", "INTEGER", 1, None, 0),
+        (2, "grant_ref", "TEXT", 1, None, 0),
+        (3, "state", "TEXT", 1, None, 0),
+        (4, "journal", "TEXT", 0, None, 0),
+        (5, "identity", "TEXT", 0, None, 0),
+    ],
+    "broker_offer_clock": [
+        (0, "ticket_id", "TEXT", 0, None, 1),
+        (1, "expires_mono", "REAL", 1, None, 0),
+    ],
+    "broker_parked_runs": [
+        (0, "ticket_id", "TEXT", 1, None, 1),
+        (1, "run_id", "TEXT", 1, None, 2),
+    ],
+    "broker_reconcile": [
+        (0, "lease_id", "TEXT", 0, None, 1),
+    ],
+    "broker_recovery_deadlines": [
+        (0, "lease_id", "TEXT", 0, None, 1),
+        (1, "deadline_mono", "REAL", 1, None, 0),
+    ],
+    "broker_requests": [
+        (0, "principal", "TEXT", 1, None, 1),
+        (1, "run_id", "TEXT", 1, None, 2),
+        (2, "key", "TEXT", 1, None, 3),
+        (3, "fingerprint", "TEXT", 1, None, 0),
+        (4, "response", "TEXT", 1, None, 0),
+    ],
+    "broker_runs": [
+        (0, "principal", "TEXT", 1, None, 1),
+        (1, "run_id", "TEXT", 1, None, 2),
+        (2, "started_at", "REAL", 1, None, 0),
+        (3, "hard_deadline", "REAL", 1, None, 0),
+    ],
+    "broker_startup_tickets": [
+        (0, "ticket_id", "TEXT", 0, None, 1),
+    ],
+    "broker_ticket_filters": [
+        (0, "ticket_id", "TEXT", 0, None, 1),
+        (1, "model", "TEXT", 0, None, 0),
+        (2, "api", "INTEGER", 0, None, 0),
+    ],
+    "broker_ticket_origins": [
+        (0, "ticket_id", "TEXT", 0, None, 1),
+        (1, "run_id", "TEXT", 1, None, 0),
+    ],
+    "broker_ticket_wait": [
+        (0, "ticket_id", "TEXT", 0, None, 1),
+        (1, "purpose", "TEXT", 1, None, 0),
+        (2, "last_activity", "REAL", 1, None, 0),
+        (3, "binding", "TEXT", 0, None, 0),
+    ],
+    "broker_tickets": [
+        (0, "ticket_id", "TEXT", 0, None, 1),
+        (1, "principal", "TEXT", 1, None, 0),
+        (2, "agent_id", "TEXT", 1, None, 0),
+        (3, "issue_id", "TEXT", 1, None, 0),
+        (4, "pool", "TEXT", 1, None, 0),
+        (5, "device_id", "TEXT", 0, None, 0),
+        (6, "count", "INTEGER", 1, None, 0),
+        (7, "ttl", "INTEGER", 1, None, 0),
+        (8, "position", "INTEGER", 1, None, 0),
+        (9, "state", "TEXT", 1, None, 0),
+        (10, "reserved", "TEXT", 1, "'[]'", 0),
+        (11, "offer_sequence", "INTEGER", 1, "0", 0),
+        (12, "offer_expires_at", "REAL", 0, None, 0),
+        (13, "missed_offers", "INTEGER", 1, "0", 0),
+    ],
+    "broker_verifications": [
+        (0, "lease_id", "TEXT", 0, None, 1),
+        (1, "verifier", "TEXT", 1, None, 0),
+        (2, "evidence", "TEXT", 1, None, 0),
+    ],
+}
+
+
+def assert_3db7d90b_schema_unchanged(conn):
+    existing = {
+        row[0]
+        for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+        )
+    }
+    for table, expected_cols in SCHEMA_AT_3DB7D90B.items():
+        if table not in existing:
+            raise AssertionError(f"missing 3db7d90b table: {table}")
+        actual_cols = [tuple(row) for row in conn.execute(f"PRAGMA table_info({table})")]
+        if actual_cols != expected_cols:
+            raise AssertionError(
+                f"schema rule violated on {table}: expected {expected_cols}, got {actual_cols}"
+            )
+
+
+class MaintenanceBarrierTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / "leases.db"
+        self.lock_dir = Path(self.temp.name) / "locks"
+        self.lock_dir.mkdir(mode=0o700)
+        self.now = 100_000.0
+        self.claim_guard = threading.RLock()
+        self.registry = DeviceRegistry(
+            [
+                Device("a", ("usb-a",), restricted=False, identity_confirmed=True),
+                Device("b", ("usb-b",), restricted=False, identity_confirmed=True),
+            ]
+        )
+        self.broker = self.new_broker()
+
+    def new_broker(self, **kwargs):
+        defaults = dict(
+            clock=lambda: self.now,
+            monotonic=time.monotonic,
+            admitted={"a": "usb-a", "b": "usb-b"},
+            recovery_owner="ops-fixture",
+            ops_issue="CHE-fixture",
+        )
+        defaults.update(kwargs)
+        broker = Broker(self.path, self.registry, **defaults)
+        broker.admission_sources = {"artemis": lambda: [], "android": lambda: []}
+        broker.admission_guard = lambda: self.claim_guard
+        return broker
+
+    def take(self, broker=None, **changes):
+        request = dict(
+            principal="agent",
+            run_id="run-1",
+            purpose="CHE-fixture",
+            pool="rig",
+            count=1,
+            ttl=300,
+            idempotency_key="take-1",
+            binding={"mode": "remote"},
+        )
+        request.update(changes)
+        return (broker or self.broker).acquire(**request)
+
+    def refused(self, code, operation):
+        with self.assertRaises(Refused) as caught:
+            operation()
+        self.assertEqual(caught.exception.code, code)
+        return caught.exception
+
+    def test_acquire_offers_and_claims_refused_during_barrier_and_tickets_keep_waiting(self):
+        holder = self.take(device_id="a")
+        # Queue a waiting ticket while device a is busy, and park it so it gets offered after release.
+        self.refused(
+            "device_busy",
+            lambda: self.take(
+                run_id="waiter-1",
+                agent_id="waiter",
+                issue_id="CHE-wait-1",
+                device_id="a",
+                idempotency_key="wait-1",
+            ),
+        )
+        queued_ticket = self.broker.ticket_status(
+            ticket_id=self._ticket_id("CHE-wait-1"),
+            principal="agent",
+            agent_id="waiter",
+            issue_id="CHE-wait-1",
+        )
+        self.broker.park(
+            ticket_id=queued_ticket["ticket_id"],
+            principal="agent",
+            agent_id="waiter",
+            issue_id="CHE-wait-1",
+            run_id="waiter-1",
+        )
+        # Release and verify holder so device a offers to queued_ticket, while holding a second queued ticket on b.
+        self.broker.release(lease_id=holder["lease_id"], principal="agent", run_id="run-1")
+        self.broker.recovery(holder["lease_id"], "fencing", "cleaning")
+        self.broker.recovery(holder["lease_id"], "cleaning", "verifying")
+        self.broker.verify_release(
+            holder["lease_id"], verifier=self.broker.leader_id, evidence="clean", passed=True
+        )
+        offered = self.broker.ticket_status(
+            ticket_id=queued_ticket["ticket_id"],
+            principal="agent",
+            agent_id="waiter",
+            issue_id="CHE-wait-1",
+        )
+        self.assertEqual(offered["state"], "offered")
+
+        # Hold device b busy -> quarantine b, queue waiter-2 on b, enter maintenance
+        # (quarantine does NOT block begin), then verify b during maintenance:
+        # waiter-2 must stay queued (not offered) until maintenance ends.
+        holder_b = self.take(
+            device_id="b", run_id="holder-b", purpose="CHE-b", idempotency_key="take-b"
+        )
+        self.refused(
+            "device_busy",
+            lambda: self.take(
+                run_id="waiter-2",
+                agent_id="waiter2",
+                issue_id="CHE-wait-2",
+                device_id="b",
+                idempotency_key="wait-2",
+            ),
+        )
+        waiter2_id = self._ticket_id("CHE-wait-2")
+        self.broker.release(lease_id=holder_b["lease_id"], principal="agent", run_id="holder-b")
+        self.broker.recovery(
+            holder_b["lease_id"],
+            "fencing",
+            "quarantine",
+            recovery_owner="ops-fixture",
+            ops_issue="CHE-fixture",
+        )
+        # Enter maintenance when no group is active/fencing/cleaning/verifying (quarantine allowed).
+        result = self.broker.maintenance(action="begin", timeout=1.0, reason="D4a test")
+        self.assertTrue(result["active"])
+        # Recover & verify b while barrier is on: waiter-2 must remain queued, not offered.
+        self.broker.recover_quarantine(
+            holder_b["lease_id"], recovery_owner="ops-fixture", evidence="fixed"
+        )
+        self.broker.verify_release(
+            holder_b["lease_id"], verifier=self.broker.leader_id, evidence="clean", passed=True
+        )
+
+        # Acquire during barrier is refused with maintenance and creates no ticket/grant.
+        self.refused(
+            "maintenance",
+            lambda: self.take(
+                run_id="new-run",
+                agent_id="new",
+                issue_id="CHE-new",
+                device_id="a",
+                idempotency_key="new-acquire",
+            ),
+        )
+        self.assertIsNone(self._ticket_id("CHE-new", allow_missing=True))
+
+        # Claims and offer-window starts are refused with maintenance; pending_offers is empty.
+        self.refused(
+            "maintenance",
+            lambda: self.broker.claim(
+                ticket_id=offered["ticket_id"],
+                principal="agent",
+                agent_id="waiter",
+                issue_id="CHE-wait-1",
+                run_id="successor-1",
+                binding={"mode": "remote"},
+                idempotency_key="claim-1",
+            ),
+        )
+        self.refused(
+            "maintenance",
+            lambda: self.broker.start_offer_window(offered["ticket_id"], offered["offer_sequence"]),
+        )
+        self.assertEqual(self.broker.pending_offers(), [])
+        # Tickets keep waiting (offered stays offered, queued stays queued).
+        self.assertEqual(
+            self.broker.ticket_status(
+                ticket_id=offered["ticket_id"],
+                principal="agent",
+                agent_id="waiter",
+                issue_id="CHE-wait-1",
+            )["state"],
+            "offered",
+        )
+        self.assertEqual(
+            self.broker.ticket_status(
+                ticket_id=waiter2_id,
+                principal="agent",
+                agent_id="waiter2",
+                issue_id="CHE-wait-2",
+            )["state"],
+            "queued",
+        )
+
+        # End maintenance -> queued ticket gets offered and offered ticket can be claimed.
+        ended = self.broker.maintenance(action="end")
+        self.assertFalse(ended["active"])
+        self.assertEqual(
+            self.broker.ticket_status(
+                ticket_id=waiter2_id,
+                principal="agent",
+                agent_id="waiter2",
+                issue_id="CHE-wait-2",
+            )["state"],
+            "offered",
+        )
+        claimed = self.broker.claim(
+            ticket_id=offered["ticket_id"],
+            principal="agent",
+            agent_id="waiter",
+            issue_id="CHE-wait-1",
+            run_id="successor-1",
+            binding={"mode": "remote"},
+            idempotency_key="claim-1",
+        )
+        self.assertEqual(claimed["state"], "active")
+
+    def _ticket_id(self, issue_id, *, allow_missing=False):
+        with sqlite3.connect(self.path) as conn:
+            row = conn.execute(
+                "SELECT ticket_id FROM broker_tickets WHERE issue_id=?", (issue_id,)
+            ).fetchone()
+        if row is None:
+            if allow_missing:
+                return None
+            raise AssertionError(f"missing ticket for {issue_id}")
+        return row[0]
+
+    def test_begin_waits_while_group_is_fencing_or_verifying(self):
+        for wait_state in ("fencing", "verifying"):
+            with self.subTest(wait_state=wait_state):
+                temp_path = Path(self.temp.name) / f"wait-{wait_state}.db"
+                broker = Broker(
+                    temp_path,
+                    self.registry,
+                    clock=lambda: self.now,
+                    monotonic=time.monotonic,
+                    admitted={"a": "usb-a", "b": "usb-b"},
+                    recovery_owner="ops-fixture",
+                    ops_issue="CHE-fixture",
+                )
+                broker.admission_sources = {"artemis": lambda: [], "android": lambda: []}
+                broker.admission_guard = lambda: self.claim_guard
+
+                group = self.take(broker, device_id="a", idempotency_key=f"take-{wait_state}")
+                broker.release(lease_id=group["lease_id"], principal="agent", run_id="run-1")
+                if wait_state == "verifying":
+                    broker.recovery(group["lease_id"], "fencing", "cleaning")
+                    broker.recovery(group["lease_id"], "cleaning", "verifying")
+
+                outcome = {}
+                done = threading.Event()
+
+                def call_begin():
+                    try:
+                        outcome["result"] = broker.maintenance(action="begin", timeout=2.0)
+                    except BaseException as exc:
+                        outcome["error"] = exc
+                    finally:
+                        done.set()
+
+                worker = threading.Thread(target=call_begin)
+                worker.start()
+                try:
+                    # Wait briefly so begin enters its drain loop; it must not finish yet.
+                    self.assertFalse(done.wait(0.1), f"begin returned while group in {wait_state}")
+                    # While waiting, new acquires are refused with maintenance.
+                    self.refused(
+                        "maintenance",
+                        lambda: self.take(
+                            broker,
+                            device_id="b",
+                            run_id="rival",
+                            idempotency_key="rival",
+                        ),
+                    )
+                    if wait_state == "fencing":
+                        broker.recovery(group["lease_id"], "fencing", "cleaning")
+                        broker.recovery(group["lease_id"], "cleaning", "verifying")
+                    broker.verify_release(
+                        group["lease_id"],
+                        verifier=broker.leader_id,
+                        evidence="clean",
+                        passed=True,
+                    )
+                    self.assertTrue(done.wait(2.0), "begin did not complete after drain")
+                finally:
+                    worker.join(timeout=2.0)
+
+                self.assertNotIn("error", outcome)
+                self.assertTrue(outcome["result"]["active"])
+
+    def test_begin_times_out_without_effect(self):
+        for stuck_state in ("fencing", "verifying"):
+            with self.subTest(stuck_state=stuck_state):
+                temp_path = Path(self.temp.name) / f"timeout-{stuck_state}.db"
+                broker = Broker(
+                    temp_path,
+                    self.registry,
+                    clock=lambda: self.now,
+                    monotonic=time.monotonic,
+                    admitted={"a": "usb-a", "b": "usb-b"},
+                    recovery_owner="ops-fixture",
+                    ops_issue="CHE-fixture",
+                )
+                broker.admission_sources = {"artemis": lambda: [], "android": lambda: []}
+                broker.admission_guard = lambda: self.claim_guard
+
+                group = self.take(broker, device_id="a", idempotency_key=f"take-{stuck_state}")
+                broker.release(lease_id=group["lease_id"], principal="agent", run_id="run-1")
+                if stuck_state == "verifying":
+                    broker.recovery(group["lease_id"], "fencing", "cleaning")
+                    broker.recovery(group["lease_id"], "cleaning", "verifying")
+
+                self.refused(
+                    "maintenance_timeout",
+                    lambda: broker.maintenance(action="begin", timeout=0.05),
+                )
+                self.assertFalse(broker.maintenance(action="status")["active"])
+                # Subsequent acquire on free device b must succeed because timeout had no effect.
+                got_b = self.take(
+                    broker, device_id="b", run_id="after-timeout", idempotency_key="after-timeout"
+                )
+                self.assertEqual(got_b["state"], "active")
+
+    def test_barrier_survives_broker_restart_and_is_control_only(self):
+        state = Path(self.temp.name) / "state"
+        ctrl_dir = Path(self.temp.name) / "ctrl"
+        ctrl_sock = ctrl_dir / "control.sock"
+
+        server1 = BrokerServer(state, self.broker)
+        ctrl1 = ControlServer(ctrl_sock, self.broker)
+        t_b1 = threading.Thread(target=server1.serve_forever, kwargs={"poll_interval": 0.01})
+        t_c1 = threading.Thread(target=ctrl1.serve_forever, kwargs={"poll_interval": 0.01})
+        t_b1.start()
+        t_c1.start()
+        try:
+            # Holder socket must never expose maintenance.
+            holder_resp = rpc(
+                state / "broker.sock", {"op": "maintenance", "args": {"action": "begin"}}
+            )
+            self.assertEqual(holder_resp["code"], "invalid_request")
+
+            # Enable barrier via CLI on control socket.
+            done = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "tools/device-lease/device-lease"),
+                    "--control-socket",
+                    str(ctrl_sock),
+                    "maintenance",
+                    "begin",
+                    "--timeout",
+                    "2",
+                    "--reason",
+                    "restart-test",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertTrue(json.loads(done.stdout)["active"])
+        finally:
+            ctrl1.shutdown()
+            server1.shutdown()
+            t_c1.join(timeout=5)
+            t_b1.join(timeout=5)
+            ctrl1.server_close()
+            server1.server_close()
+
+        # Restart broker and control servers on the same DB.
+        restarted_broker = self.new_broker()
+        server2 = BrokerServer(state, restarted_broker)
+        ctrl2 = ControlServer(ctrl_sock, restarted_broker)
+        t_b2 = threading.Thread(target=server2.serve_forever, kwargs={"poll_interval": 0.01})
+        t_c2 = threading.Thread(target=ctrl2.serve_forever, kwargs={"poll_interval": 0.01})
+        t_b2.start()
+        t_c2.start()
+        try:
+            status = rpc(ctrl_sock, {"op": "maintenance", "args": {"action": "status"}})
+            self.assertTrue(status["active"])
+            acq_valid = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "tools/device-lease/device-lease"),
+                    "--socket",
+                    str(state / "broker.sock"),
+                    "acquire",
+                    "--principal",
+                    "agent",
+                    "--run-id",
+                    "run-after-restart",
+                    "--purpose",
+                    "CHE-fixture",
+                    "--ttl",
+                    "300",
+                    "--idempotency-key",
+                    "after-restart",
+                    "--pid",
+                    str(os.getpid()),
+                    "--agent-id",
+                    "agent",
+                    "--issue-id",
+                    "CHE-fixture",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(acq_valid.returncode, 1)
+            self.assertEqual(json.loads(acq_valid.stdout)["code"], "maintenance")
+
+            # End maintenance via control CLI, then acquire succeeds.
+            end_done = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "tools/device-lease/device-lease"),
+                    "--control-socket",
+                    str(ctrl_sock),
+                    "maintenance",
+                    "end",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(end_done.returncode, 0, end_done.stderr)
+            self.assertFalse(json.loads(end_done.stdout)["active"])
+            acq_open = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "tools/device-lease/device-lease"),
+                    "--socket",
+                    str(state / "broker.sock"),
+                    "acquire",
+                    "--principal",
+                    "agent",
+                    "--run-id",
+                    "run-after-end",
+                    "--purpose",
+                    "CHE-fixture",
+                    "--ttl",
+                    "300",
+                    "--idempotency-key",
+                    "after-end",
+                    "--pid",
+                    str(os.getpid()),
+                    "--agent-id",
+                    "agent",
+                    "--issue-id",
+                    "CHE-fixture",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(acq_open.returncode, 0, acq_open.stderr)
+            self.assertEqual(json.loads(acq_open.stdout)["state"], "active")
+        finally:
+            ctrl2.shutdown()
+            server2.shutdown()
+            t_c2.join(timeout=5)
+            t_b2.join(timeout=5)
+            ctrl2.server_close()
+            server2.server_close()
+
+    def test_schema_rule_preserves_3db7d90b_tables_and_rejects_column_changes(self):
+        self.broker.ensure_schema()
+        ClaimLedger(self.path, lambda: self.claim_guard, self.registry, self.lock_dir)
+        with sqlite3.connect(self.path) as conn:
+            assert_3db7d90b_schema_unchanged(conn)
+            self.assertIsNotNone(
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='broker_maintenance'"
+                ).fetchone()
+            )
+
+        # Prove the schema-rule check catches add, drop, rename, and retype on a 3db7d90b table.
+        mutations = {
+            "add_column": ["ALTER TABLE broker_groups ADD COLUMN extra TEXT"],
+            "drop_column": ["ALTER TABLE broker_groups DROP COLUMN ops_issue"],
+            "rename_column": ["ALTER TABLE broker_groups RENAME COLUMN purpose TO label"],
+            "retype_column": [
+                "CREATE TABLE broker_device_usage_new (device_id TEXT PRIMARY KEY, last_used_at TEXT NOT NULL)",
+                "DROP TABLE broker_device_usage",
+                "ALTER TABLE broker_device_usage_new RENAME TO broker_device_usage",
+            ],
+        }
+        for kind, statements in mutations.items():
+            with self.subTest(kind=kind):
+                mutated_db = Path(self.temp.name) / f"mutated-{kind}.db"
+                Broker(mutated_db, self.registry).ensure_schema()
+                ClaimLedger(mutated_db, lambda: self.claim_guard, self.registry, self.lock_dir)
+                with sqlite3.connect(mutated_db) as conn:
+                    for stmt in statements:
+                        conn.execute(stmt)
+                    with self.assertRaises(AssertionError):
+                        assert_3db7d90b_schema_unchanged(conn)
+
+    def test_control_server_serves_verify_release_while_maintenance_begin_waits(self):
+        state = Path(self.temp.name) / "conc-state"
+        ctrl_sock = Path(self.temp.name) / "conc-ctrl/control.sock"
+        group = self.take(device_id="a")
+        self.broker.release(lease_id=group["lease_id"], principal="agent", run_id="run-1")
+        self.broker.recovery(group["lease_id"], "fencing", "cleaning")
+        self.broker.recovery(group["lease_id"], "cleaning", "verifying")
+
+        server = BrokerServer(state, self.broker)
+        ctrl = ControlServer(ctrl_sock, self.broker)
+        t_b = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        t_c = threading.Thread(target=ctrl.serve_forever, kwargs={"poll_interval": 0.01})
+        t_b.start()
+        t_c.start()
+        outcome = {}
+        done = threading.Event()
+        try:
+
+            def call_begin():
+                try:
+                    outcome["begin"] = rpc(
+                        ctrl_sock,
+                        {"op": "maintenance", "args": {"action": "begin", "timeout": 3.0}},
+                    )
+                except BaseException as exc:
+                    outcome["error"] = exc
+                finally:
+                    done.set()
+
+            worker = threading.Thread(target=call_begin)
+            worker.start()
+            self.assertFalse(done.wait(0.1))
+            verified = rpc(
+                ctrl_sock,
+                {
+                    "op": "verify-release",
+                    "args": {
+                        "lease_id": group["lease_id"],
+                        "verifier": self.broker.leader_id,
+                        "evidence": "clean",
+                        "passed": True,
+                    },
+                },
+            )
+            self.assertEqual(verified["state"], "released")
+            self.assertTrue(done.wait(3.0), "maintenance begin deadlocked ControlServer")
+            worker.join(timeout=2.0)
+            self.assertNotIn("error", outcome)
+            self.assertTrue(outcome["begin"]["active"])
+        finally:
+            ctrl.shutdown()
+            server.shutdown()
+            t_c.join(timeout=5)
+            t_b.join(timeout=5)
+            ctrl.server_close()
+            server.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

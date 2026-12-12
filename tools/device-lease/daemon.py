@@ -165,13 +165,15 @@ class BrokerServer(socketserver.UnixStreamServer):
             self.lock_fd = None
 
 
-class ControlServer(socketserver.UnixStreamServer):
+class ControlServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     """Leader release control plane on its own private socket (CHE-5297).
 
     Only release verification and quarantine recovery evidence; the holder
     socket never exposes them. Same-UID callers stay cooperative: the separate
     0700 directory is the boundary, the verifier string is not a credential.
     """
+
+    daemon_threads = True
 
     def __init__(self, socket_path, broker):
         self.broker, self.socket_path = broker, Path(socket_path)
@@ -213,6 +215,7 @@ class ControlServer(socketserver.UnixStreamServer):
             "claim-startup": self.broker.claim_startup,
             "launch-startup": self.broker.launch_startup,
             "verify-startup": self.broker.verify_startup,
+            "maintenance": self.broker.maintenance,
         }
         if not isinstance(request["op"], str) or request["op"] not in methods:
             raise Refused("invalid_request")
@@ -258,6 +261,12 @@ def main(argv=None):
     recover.add_argument("--lease-id", required=True)
     recover.add_argument("--recovery-owner", required=True)
     recover.add_argument("--evidence", required=True)
+    maint = sub.add_parser(
+        "maintenance", help="leader control plane: begin, end, or read maintenance barrier"
+    )
+    maint.add_argument("action", choices=("begin", "end", "status"))
+    maint.add_argument("--timeout", type=float, default=300.0)
+    maint.add_argument("--reason")
     record = sub.add_parser("record-change", help="owner control: journal intent before execution")
     record.add_argument("--lease-id", required=True)
     record.add_argument("--principal", required=True)
@@ -504,10 +513,24 @@ def main(argv=None):
             _owner_file(path)
             args["consent"] = json.loads(path.read_text())
             args["binding"] = {"mode": "managed", "binding_id": args.pop("managed_binding")}
-        if op in {"verify-release", "recover-quarantine", "record-change", "transfer-physical"}:
+        if op in {
+            "verify-release",
+            "recover-quarantine",
+            "record-change",
+            "transfer-physical",
+            "maintenance",
+        }:
             if control_socket is None:
                 raise ValueError("leader operations need --control-socket")
-            response = rpc(control_socket, {"op": op, "args": args})
+            rpc_timeout = 15
+            if op == "maintenance":
+                if args["action"] == "begin":
+                    rpc_timeout = max(15.0, args["timeout"] + 5.0)
+                else:
+                    args.pop("timeout", None)
+                if args.get("reason") is None:
+                    args.pop("reason", None)
+            response = rpc(control_socket, {"op": op, "args": args}, timeout=rpc_timeout)
             print(json.dumps(response))
             return 1 if "code" in response else 0
         if op == "wait":
