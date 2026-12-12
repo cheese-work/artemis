@@ -1,0 +1,11 @@
+[Unit]
+Description=1-minute shared ADB watchdog timer (CHE-12410 D4b)
+
+[Timer]
+OnActiveSec=60
+OnUnitActiveSec=60
+AccuracySec=5
+Unit=artemis-shared-adb-watchdog.service
+
+[Install]
+WantedBy=timers.target
