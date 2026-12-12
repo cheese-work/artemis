@@ -139,6 +139,7 @@ def _fake_adb_responder(
     apk_paths=None,
     pm_path_outputs=None,
     apk_bytes=None,
+    pm_users_output=None,
     settings=None,
     account_output=None,
     forward_output="\n",
@@ -158,6 +159,8 @@ def _fake_adb_responder(
     pm_path_outputs = {} if pm_path_outputs is None else pm_path_outputs
     default_apk = _FIXTURE_APK.read_bytes()
     apk_bytes = {} if apk_bytes is None else apk_bytes
+    if pm_users_output is None:
+        pm_users_output = "Users:\n\tUserInfo{0:Owner:c13} running\n"
     default_settings = {
         ("global", "airplane_mode_on"): "0",
         ("global", "wifi_on"): "1",
@@ -180,6 +183,8 @@ def _fake_adb_responder(
     def adb(endpoint, args, timeout):
         if args == ["shell", "pm", "list", "packages", "-3"]:
             return "".join(f"package:{pkg}\n" for pkg in packages)
+        if args == ["shell", "pm", "list", "users"]:
+            return pm_users_output
         if args[:3] == ["shell", "dumpsys", "package"] and len(args) == 4:
             return dumpsys_packages[args[3]]
         if args[:3] == ["shell", "pm", "path"] and len(args) == 4:
@@ -403,7 +408,10 @@ class AutocleanSnapshotTests(unittest.TestCase):
             "\n"
             "  Active Syncs: 0\n"
         )
-        adb = _fake_adb_responder(account_output=multi_user_output)
+        multi_pm_users = (
+            "Users:\n\tUserInfo{0:Owner:c13} running\n\tUserInfo{10:Work profile:1030} running\n"
+        )
+        adb = _fake_adb_responder(pm_users_output=multi_pm_users, account_output=multi_user_output)
         with patch.object(self.recovery, "_adb_endpoint", side_effect=adb):
             self.take(device_id="rig-1", idempotency_key="multiuser-ok")
         rows = self.snapshots_in_db()
@@ -418,6 +426,33 @@ class AutocleanSnapshotTests(unittest.TestCase):
         with sqlite3.connect(self.path) as conn:
             conn.execute("UPDATE broker_groups SET state='released'")
             conn.execute("DELETE FROM broker_snapshots")
+
+        # Missing an expected user (e.g., user 10 omitted by truncated dumpsys account) refuses grant.
+        truncated_after_user_0 = "User 0:\n  Accounts: 0\n"
+        with patch.object(
+            self.recovery,
+            "_adb_endpoint",
+            side_effect=_fake_adb_responder(
+                pm_users_output=multi_pm_users, account_output=truncated_after_user_0
+            ),
+        ):
+            with self.assertRaises(Refused) as caught_missing:
+                self.take(
+                    device_id="rig-1",
+                    run_id="run-acc-missing-user",
+                    issue_id="CHE-acc-missing-user",
+                    idempotency_key="acc-missing-user",
+                )
+            self.assertEqual(caught_missing.exception.code, "device_busy")
+            missing_ticket = caught_missing.exception.details["ticket"]
+            self.assertEqual(missing_ticket["state"], "queued")
+            self.broker.cancel_ticket(
+                ticket_id=missing_ticket["ticket_id"],
+                principal="agent",
+                agent_id="agent",
+                issue_id=missing_ticket["issue_id"],
+            )
+        self.assertEqual(self.snapshots_in_db(), [])
 
         bad_account_dumps = {
             "user_10_error": "User 0:\n  Accounts: 2\nUser 10:\n  ERROR\n",
@@ -472,6 +507,13 @@ class AutocleanSnapshotTests(unittest.TestCase):
     def test_snapshot_failure_or_unparseable_output_never_grants_that_phone(self):
         bad_outputs = {
             "pm_error": {"shell_pm": "Error: package service died\n"},
+            "pm_users_error": {"pm_users": "Error: user service died\n"},
+            "pm_users_empty": {"pm_users": "Users:\n"},
+            "pm_users_malformed": {"pm_users": "Users:\n\tUserInfo{broken\n"},
+            "missing_user_10": {
+                "pm_users": "Users:\n\tUserInfo{0:Owner:c13} running\n\tUserInfo{10:Work:1030}\n",
+                "account": "User 0:\n  Accounts: 0\n",
+            },
             "missing_version_code": {
                 "dumpsys_pkg": (
                     "Packages:\n"
@@ -531,6 +573,8 @@ class AutocleanSnapshotTests(unittest.TestCase):
                             and "shell_pm" in _fault
                         ):
                             return _fault["shell_pm"]
+                        if args == ["shell", "pm", "list", "users"] and "pm_users" in _fault:
+                            return _fault["pm_users"]
                         if args[:3] == ["shell", "dumpsys", "package"] and "dumpsys_pkg" in _fault:
                             return _fault["dumpsys_pkg"]
                         if args[:3] == ["shell", "pm", "path"] and "pm_path" in _fault:

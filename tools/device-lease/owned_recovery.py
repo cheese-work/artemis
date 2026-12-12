@@ -49,6 +49,7 @@ _APK_SIG_V2_ID = 0x7109871A
 _APK_SIG_V3_ID = 0xF05368C0
 _APK_V1_SIG_RE = re.compile(r"^META-INF/[^/]+\.(?:RSA|DSA|EC)$", re.IGNORECASE)
 _PKCS7_SIGNED_DATA_OID = b"\x2a\x86\x48\x86\xf7\x0d\x01\x07\x02"
+_PM_USER_LINE_RE = re.compile(r"^\s*UserInfo\{(\d+):[^}]*\}(?:\s+.*)?$")
 _USER_HEADER_RE = re.compile(r"^User\s+(?:UserInfo\{(\d+):[^}]+\}|(\d+))\s*:\s*$")
 _ACCOUNTS_COUNT_RE = re.compile(r"^\s*Accounts:\s*(\d+)\s*$")
 _ACCOUNT_ENTRY_RE = re.compile(r"^\s*Account\s+\{.*\}\s*$")
@@ -315,7 +316,33 @@ def _parse_package_snapshot(dumpsys_text, package):
     }
 
 
-def _parse_account_count(dumpsys_text):
+def _parse_pm_users(pm_users_output):
+    saw_header = False
+    user_ids = set()
+    for raw_line in pm_users_output.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        if _ACCOUNT_ERROR_RE.match(raw_line):
+            raise ValueError("error in user census")
+        if not saw_header:
+            if stripped != "Users:":
+                raise ValueError("missing Users header in pm list users")
+            saw_header = True
+            continue
+        match = _PM_USER_LINE_RE.match(raw_line)
+        if not match:
+            raise ValueError("malformed user entry in pm list users")
+        user_id = match.group(1)
+        if user_id in user_ids:
+            raise ValueError("duplicate user entry in pm list users")
+        user_ids.add(user_id)
+    if not saw_header or not user_ids:
+        raise ValueError("incomplete user census")
+    return user_ids
+
+
+def _parse_account_count(dumpsys_text, *, expected_users=None):
     total = 0
     seen_users = set()
     in_user = False
@@ -380,6 +407,8 @@ def _parse_account_count(dumpsys_text):
     finalize_user()
     if not seen_users:
         raise ValueError("unparseable account census")
+    if expected_users is not None and seen_users != set(expected_users):
+        raise ValueError("missing or unexpected user section in account census")
     return total
 
 
@@ -594,8 +623,12 @@ class OwnedRecovery:
                 settings[key] = raw
             else:
                 raise ValueError(f"unparseable setting {key}")
+        expected_users = _parse_pm_users(
+            self._adb_endpoint(endpoint, ["shell", "pm", "list", "users"], remaining())
+        )
         account_count = _parse_account_count(
-            self._adb_endpoint(endpoint, ["shell", "dumpsys", "account"], remaining())
+            self._adb_endpoint(endpoint, ["shell", "dumpsys", "account"], remaining()),
+            expected_users=expected_users,
         )
         forwards = {
             direction: self._parse_forwards_output(
