@@ -1,0 +1,766 @@
+-- App-neutral PerfettoSQL v2: Fail-closed cold-start proof, Flutter first-frame boundary,
+-- and disjoint exclusive self-time main-thread slice attribution (CHE-11805).
+-- Rendered target package: __TARGET_PACKAGE__
+-- Rendered target component: __TARGET_COMPONENT__
+-- Rendered UI framework: __UI_FRAMEWORK__
+-- Clock domain: single-trace CLOCK_BOOTTIME ns across stats, process, thread, slice, sched_slice, and android_startups.
+-- Privacy: zero dependency on android_logs; zero log message text emitted.
+
+INCLUDE PERFETTO MODULE android.startup.startups;
+
+-- Statement 1: Always emits EXACTLY 1 diagnostic & boundary-validation row.
+WITH
+  anchor AS (SELECT 1 AS one),
+  trace_health AS (
+    SELECT
+      COUNT(*) AS loss_or_error_rows,
+      COALESCE(SUM(value), 0) AS loss_or_error_total,
+      COALESCE(GROUP_CONCAT(name || '=' || CAST(value AS TEXT), ';'), '') AS loss_or_error_summary
+    FROM stats
+    WHERE severity IN ('data_loss', 'error') AND value > 0
+  ),
+  target_proc AS (
+    SELECT upid, pid, name
+    FROM process
+    WHERE name = '__TARGET_PACKAGE__'
+    ORDER BY upid DESC
+    LIMIT 1
+  ),
+  main_thread AS (
+    SELECT t.utid, t.tid, t.name AS thread_name, tp.upid, tp.pid
+    FROM thread t
+    JOIN target_proc tp ON t.upid = tp.upid
+    WHERE t.is_main_thread = 1 OR t.tid = tp.pid
+    ORDER BY t.is_main_thread DESC, t.utid ASC
+    LIMIT 1
+  ),
+  render_threads AS (
+    SELECT t.utid
+    FROM thread t
+    JOIN target_proc tp ON t.upid = tp.upid
+    WHERE t.tid != tp.pid AND t.name LIKE 'RenderThread%'
+  ),
+  flutter_ui_threads AS (
+    SELECT t.utid, t.name
+    FROM thread t
+    JOIN target_proc tp ON t.upid = tp.upid
+    WHERE t.tid != tp.pid AND (t.name LIKE '%1.ui' OR t.name LIKE 'io.flutter%.ui')
+  ),
+  flutter_raster_threads AS (
+    SELECT t.utid, t.name
+    FROM thread t
+    JOIN target_proc tp ON t.upid = tp.upid
+    WHERE t.tid != tp.pid
+      AND (
+        t.name LIKE '%1.raster'
+        OR t.name LIKE 'io.flutter%.raster'
+        OR t.name LIKE '%1.gpu'
+      )
+  ),
+  main_track AS (
+    SELECT tt.id AS track_id
+    FROM thread_track tt
+    JOIN main_thread mt ON tt.utid = mt.utid
+  ),
+  render_tracks AS (
+    SELECT tt.id AS track_id
+    FROM thread_track tt
+    JOIN render_threads rt ON tt.utid = rt.utid
+  ),
+  flutter_ui_tracks AS (
+    SELECT tt.id AS track_id
+    FROM thread_track tt
+    JOIN flutter_ui_threads fut ON tt.utid = fut.utid
+  ),
+  flutter_raster_tracks AS (
+    SELECT tt.id AS track_id
+    FROM thread_track tt
+    JOIN flutter_raster_threads frt ON tt.utid = frt.utid
+  ),
+  startup_window AS (
+    SELECT
+      s.startup_id AS startup_id,
+      s.ts AS startup_ts,
+      s.ts_end AS startup_end_ts,
+      s.startup_type AS startup_type
+    FROM android_startups s
+    WHERE s.package = '__TARGET_PACKAGE__'
+    ORDER BY s.ts DESC
+    LIMIT 1
+  ),
+  bind_app AS (
+    SELECT s.ts AS bind_ts, s.ts + s.dur AS bind_end_ts
+    FROM slice s
+    JOIN main_track mtk ON s.track_id = mtk.track_id
+    WHERE s.name = 'bindApplication' AND s.dur > 0
+    ORDER BY s.ts ASC
+    LIMIT 1
+  ),
+  first_activity_lifecycle AS (
+    SELECT MIN(s.ts) AS act_ts
+    FROM slice s
+    JOIN main_track mtk ON s.track_id = mtk.track_id
+    WHERE (
+      s.name IN ('activityStart', 'activityResume')
+      OR s.name LIKE 'performCreate:%'
+    )
+  ),
+  native_candidate_doframes AS (
+    SELECT
+      df.id AS doframe_id,
+      df.ts AS doframe_ts,
+      df.dur AS doframe_dur,
+      df.ts + df.dur AS doframe_end_ts,
+      EXISTS (
+        SELECT 1
+        FROM slice child
+        WHERE child.track_id = df.track_id
+          AND child.ts >= df.ts
+          AND child.ts < df.ts + df.dur
+          AND (
+            child.name = 'draw'
+            OR child.name LIKE 'Record View#draw%'
+          )
+      ) AS has_actual_view_draw,
+      (
+        SELECT MIN(rs.ts + rs.dur)
+        FROM slice rs
+        JOIN render_tracks rtk ON rs.track_id = rtk.track_id
+        WHERE rs.dur > 0
+          AND rs.name LIKE 'DrawFrame%'
+          AND rs.ts >= df.ts
+          AND rs.ts <= df.ts + df.dur + 50000000
+      ) AS paired_render_end_ts
+    FROM slice df
+    JOIN main_track mtk ON df.track_id = mtk.track_id
+    WHERE df.dur > 0
+      AND df.name LIKE 'Choreographer#doFrame%'
+      AND df.ts >= COALESCE(
+        (SELECT act_ts FROM first_activity_lifecycle),
+        (SELECT bind_end_ts FROM bind_app),
+        (SELECT startup_ts FROM startup_window),
+        (SELECT bind_ts FROM bind_app),
+        0
+      )
+  ),
+  native_first_frame AS (
+    SELECT
+      doframe_ts,
+      doframe_end_ts,
+      has_actual_view_draw,
+      paired_render_end_ts
+    FROM native_candidate_doframes
+    WHERE has_actual_view_draw = 1 OR paired_render_end_ts IS NOT NULL
+    ORDER BY doframe_ts ASC
+    LIMIT 1
+  ),
+  flutter_raster_candidates AS (
+    SELECT
+      rs.id AS raster_slice_id,
+      rs.name AS raster_slice_name,
+      rs.ts AS raster_ts,
+      rs.ts + rs.dur AS raster_end_ts,
+      (
+        SELECT MAX(us.ts)
+        FROM slice us
+        JOIN flutter_ui_tracks futk ON us.track_id = futk.track_id
+        WHERE us.dur > 0
+          AND us.name IN (
+            'VsyncProcessCallback',
+            'Animator::BeginFrame',
+            'Animator::Render',
+            'Animator::Draw',
+            'Engine::BeginFrame',
+            'SceneBuilder::build'
+          )
+          AND us.ts >= COALESCE(
+            (SELECT act_ts FROM first_activity_lifecycle),
+            (SELECT bind_end_ts FROM bind_app),
+            (SELECT bind_ts FROM bind_app),
+            0
+          )
+          AND us.ts <= rs.ts
+          AND (us.ts + us.dur) <= (rs.ts + rs.dur) + 5000000
+          AND rs.ts - (us.ts + us.dur) <= 250000000
+      ) AS paired_ui_ts
+    FROM slice rs
+    JOIN flutter_raster_tracks frtk ON rs.track_id = frtk.track_id
+    WHERE rs.dur > 0
+      AND rs.ts >= COALESCE(
+        (SELECT act_ts FROM first_activity_lifecycle),
+        (SELECT bind_end_ts FROM bind_app),
+        (SELECT bind_ts FROM bind_app),
+        0
+      )
+      AND rs.name IN (
+        'GPURasterizer::Draw',
+        'Rasterizer::Draw',
+        'Rasterizer::DoDraw',
+        'Rasterizer::DrawToSurface',
+        'Rasterizer::DrawToSurfaces',
+        'PipelineConsume'
+      )
+  ),
+  flutter_first_frame AS (
+    SELECT
+      frc.raster_slice_name,
+      frc.paired_ui_ts,
+      frc.raster_ts,
+      frc.raster_end_ts,
+      (
+        SELECT MIN(ncd.doframe_end_ts)
+        FROM native_candidate_doframes ncd
+        WHERE (ncd.has_actual_view_draw = 1 OR ncd.paired_render_end_ts IS NOT NULL)
+          AND ncd.doframe_ts >= frc.raster_ts
+          AND ncd.doframe_end_ts >= frc.raster_end_ts
+          AND ncd.doframe_ts <= frc.raster_end_ts + 50000000
+      ) AS paired_post_flutter_doframe_end_ts,
+      (
+        SELECT MIN(ncd.paired_render_end_ts)
+        FROM native_candidate_doframes ncd
+        WHERE (ncd.has_actual_view_draw = 1 OR ncd.paired_render_end_ts IS NOT NULL)
+          AND ncd.doframe_ts >= frc.raster_ts
+          AND ncd.doframe_end_ts >= frc.raster_end_ts
+          AND ncd.doframe_ts <= frc.raster_end_ts + 50000000
+      ) AS paired_post_flutter_render_end_ts
+    FROM flutter_raster_candidates frc
+    WHERE frc.paired_ui_ts IS NOT NULL
+    ORDER BY frc.raster_ts ASC, frc.raster_end_ts DESC, frc.raster_slice_id ASC
+    LIMIT 1
+  ),
+  resolved AS (
+    SELECT
+      '__UI_FRAMEWORK__' AS ui_framework,
+      th.loss_or_error_rows AS loss_or_error_rows,
+      th.loss_or_error_total AS loss_or_error_total,
+      th.loss_or_error_summary AS loss_or_error_summary,
+      tp.pid AS pid,
+      mt.utid AS main_utid,
+      mtrk.main_track_id AS main_track_id,
+      COALESCE(mt.thread_name, tp.name) AS main_thread_name,
+      (SELECT COUNT(*) FROM flutter_ui_threads) AS flutter_ui_thread_count,
+      (SELECT COUNT(*) FROM flutter_raster_threads) AS flutter_raster_thread_count,
+      sw.startup_ts AS startup_module_start_ts,
+      sw.startup_end_ts AS startup_module_end_ts,
+      sw.startup_type AS startup_type,
+      ba.bind_ts AS bind_ts,
+      CASE
+        WHEN ba.bind_ts IS NULL OR sw.startup_ts IS NULL THEN 'NONE'
+        WHEN sw.startup_ts <= ba.bind_ts THEN 'android_startups.ts'
+        ELSE 'bindApplication.ts'
+      END AS launch_start_source,
+      CASE
+        WHEN ba.bind_ts IS NULL OR sw.startup_ts IS NULL THEN NULL
+        WHEN sw.startup_ts <= ba.bind_ts THEN sw.startup_ts
+        ELSE ba.bind_ts
+      END AS launch_start_ts,
+      CASE
+        WHEN '__UI_FRAMEWORK__' = 'flutter' THEN
+          CASE
+            WHEN fff.raster_end_ts IS NOT NULL THEN 'FlutterRasterFirstFrame'
+            ELSE 'NONE'
+          END
+        ELSE
+          CASE
+            WHEN nff.doframe_end_ts IS NOT NULL THEN 'Choreographer#doFrame'
+            ELSE 'NONE'
+          END
+      END AS first_frame_source,
+      CASE
+        WHEN '__UI_FRAMEWORK__' = 'flutter' THEN
+          CASE
+            WHEN fff.raster_end_ts IS NULL THEN 'NONE'
+            WHEN fff.paired_post_flutter_doframe_end_ts IS NOT NULL
+              THEN 'flutter_ui_and_raster_plus_doframe:' || fff.raster_slice_name
+            ELSE 'flutter_ui_and_raster:' || fff.raster_slice_name
+          END
+        ELSE
+          CASE
+            WHEN nff.doframe_end_ts IS NULL THEN 'NONE'
+            WHEN nff.has_actual_view_draw = 1 AND nff.paired_render_end_ts IS NOT NULL
+              THEN 'both_view_draw_and_renderthread'
+            WHEN nff.has_actual_view_draw = 1 THEN 'view_draw_only'
+            ELSE 'renderthread_drawframe_only'
+          END
+      END AS frame_attribution_evidence,
+      CASE
+        WHEN '__UI_FRAMEWORK__' = 'flutter' THEN fff.raster_ts
+        ELSE nff.doframe_ts
+      END AS main_first_frame_start_ts,
+      CASE
+        WHEN '__UI_FRAMEWORK__' = 'flutter'
+          THEN COALESCE(fff.paired_post_flutter_doframe_end_ts, fff.raster_end_ts)
+        ELSE nff.doframe_end_ts
+      END AS main_first_frame_end_ts,
+      CASE
+        WHEN '__UI_FRAMEWORK__' = 'flutter'
+          THEN COALESCE(fff.paired_post_flutter_render_end_ts, fff.raster_end_ts)
+        ELSE nff.paired_render_end_ts
+      END AS render_first_frame_end_ts,
+      fff.raster_end_ts AS flutter_raster_first_frame_end_ts
+    FROM anchor a
+    JOIN trace_health th ON 1 = 1
+    LEFT JOIN target_proc tp ON 1 = 1
+    LEFT JOIN main_thread mt ON 1 = 1
+    LEFT JOIN (SELECT MIN(track_id) AS main_track_id FROM main_track) mtrk ON 1 = 1
+    LEFT JOIN startup_window sw ON 1 = 1
+    LEFT JOIN bind_app ba ON 1 = 1
+    LEFT JOIN native_first_frame nff ON 1 = 1
+    LEFT JOIN flutter_first_frame fff ON 1 = 1
+  ),
+  validated AS (
+    SELECT
+      r.*,
+      COALESCE(r.render_first_frame_end_ts, r.main_first_frame_end_ts) AS effective_frame_done_ts,
+      CASE
+        WHEN r.render_first_frame_end_ts IS NOT NULL AND r.main_first_frame_end_ts IS NOT NULL
+          THEN (r.render_first_frame_end_ts - r.main_first_frame_end_ts) / 1e6
+        ELSE NULL
+      END AS render_minus_main_end_ms,
+      CASE
+        WHEN r.startup_module_end_ts IS NOT NULL AND r.main_first_frame_end_ts IS NOT NULL
+          THEN (
+            r.startup_module_end_ts
+            - COALESCE(r.render_first_frame_end_ts, r.main_first_frame_end_ts)
+          ) / 1e6
+        ELSE NULL
+      END AS startup_end_minus_frame_end_ms,
+      CASE
+        WHEN r.loss_or_error_rows > 0 THEN 'INVALID_TRACE_DATA_LOSS_OR_ERROR'
+        WHEN r.pid IS NULL THEN 'INVALID_MISSING_TARGET_PROCESS'
+        WHEN r.main_utid IS NULL OR r.main_track_id IS NULL THEN 'INVALID_MISSING_MAIN_THREAD'
+        WHEN r.startup_module_start_ts IS NULL OR r.startup_type IS NULL
+          THEN 'INVALID_MISSING_ANDROID_STARTUPS_COLD_PROOF'
+        WHEN LOWER(r.startup_type) != 'cold' THEN 'INVALID_NON_COLD_STARTUP_TYPE'
+        WHEN r.bind_ts IS NULL OR r.launch_start_ts IS NULL
+          THEN 'INVALID_MISSING_COLD_BIND_APPLICATION'
+        WHEN r.ui_framework = 'native-android'
+          AND (r.flutter_ui_thread_count > 0 OR r.flutter_raster_thread_count > 0)
+          THEN 'INVALID_UI_FRAMEWORK_MISMATCH_FLUTTER_DETECTED'
+        WHEN r.ui_framework = 'flutter'
+          AND (r.flutter_ui_thread_count = 0 OR r.flutter_raster_thread_count = 0)
+          THEN 'BLOCKED_MISSING_FLUTTER_ENGINE_THREADS'
+        WHEN r.ui_framework = 'flutter' AND r.flutter_raster_first_frame_end_ts IS NULL
+          THEN 'BLOCKED_MISSING_FLUTTER_FIRST_FRAME_BOUNDARY'
+        WHEN r.main_first_frame_end_ts IS NULL THEN 'INVALID_MISSING_ATTRIBUTABLE_FIRST_FRAME'
+        WHEN r.main_first_frame_end_ts <= r.launch_start_ts THEN 'INVALID_NON_POSITIVE_WINDOW'
+        WHEN r.startup_module_end_ts IS NULL THEN 'INVALID_MISSING_CONFIRMATION_ANCHOR'
+        WHEN r.render_first_frame_end_ts IS NOT NULL
+          AND (
+            r.render_first_frame_end_ts < r.main_first_frame_start_ts
+            OR ABS(r.render_first_frame_end_ts - r.main_first_frame_end_ts) > 100000000
+          ) THEN 'INVALID_BOUNDARY_DISAGREEMENT'
+        WHEN r.ui_framework = 'native-android'
+          AND ABS(
+            r.startup_module_end_ts
+            - COALESCE(r.render_first_frame_end_ts, r.main_first_frame_end_ts)
+          ) > 250000000
+          THEN 'INVALID_BOUNDARY_DISAGREEMENT'
+        WHEN r.ui_framework = 'flutter'
+          AND (
+            r.startup_module_end_ts < r.launch_start_ts
+            OR (
+              r.startup_module_end_ts
+              - COALESCE(r.render_first_frame_end_ts, r.main_first_frame_end_ts)
+            ) > 250000000
+          )
+          THEN 'INVALID_BOUNDARY_DISAGREEMENT'
+        ELSE 'VALID'
+      END AS boundary_status
+    FROM resolved r
+  )
+SELECT
+  boundary_status,
+  loss_or_error_rows,
+  loss_or_error_total,
+  loss_or_error_summary,
+  pid,
+  main_thread_name,
+  launch_start_source,
+  launch_start_ts,
+  first_frame_source,
+  frame_attribution_evidence,
+  main_first_frame_end_ts,
+  render_first_frame_end_ts,
+  flutter_raster_first_frame_end_ts,
+  startup_module_end_ts,
+  CASE
+    WHEN boundary_status = 'VALID' THEN ROUND((main_first_frame_end_ts - launch_start_ts) / 1e6, 3)
+    ELSE NULL
+  END AS pre_first_frame_window_ms,
+  ROUND(render_minus_main_end_ms, 3) AS render_minus_main_end_ms,
+  ROUND(startup_end_minus_frame_end_ms, 3) AS startup_end_minus_frame_end_ms
+FROM validated;
+
+-- Statement 2: Emits disjoint exclusive self-time top-5 (all depths), top-5 root (depth=0),
+-- and top-5 nested exclusive self-time (depth>=1) ONLY when Statement 1 is VALID.
+WITH
+  anchor AS (SELECT 1 AS one),
+  trace_health AS (
+    SELECT COUNT(*) AS loss_or_error_rows
+    FROM stats
+    WHERE severity IN ('data_loss', 'error') AND value > 0
+  ),
+  target_proc AS (
+    SELECT upid, pid, name
+    FROM process
+    WHERE name = '__TARGET_PACKAGE__'
+    ORDER BY upid DESC
+    LIMIT 1
+  ),
+  main_thread AS (
+    SELECT t.utid, t.tid, t.name AS thread_name, tp.upid, tp.pid
+    FROM thread t
+    JOIN target_proc tp ON t.upid = tp.upid
+    WHERE t.is_main_thread = 1 OR t.tid = tp.pid
+    ORDER BY t.is_main_thread DESC, t.utid ASC
+    LIMIT 1
+  ),
+  render_threads AS (
+    SELECT t.utid
+    FROM thread t
+    JOIN target_proc tp ON t.upid = tp.upid
+    WHERE t.tid != tp.pid AND t.name LIKE 'RenderThread%'
+  ),
+  flutter_ui_threads AS (
+    SELECT t.utid
+    FROM thread t
+    JOIN target_proc tp ON t.upid = tp.upid
+    WHERE t.tid != tp.pid AND (t.name LIKE '%1.ui' OR t.name LIKE 'io.flutter%.ui')
+  ),
+  flutter_raster_threads AS (
+    SELECT t.utid
+    FROM thread t
+    JOIN target_proc tp ON t.upid = tp.upid
+    WHERE t.tid != tp.pid
+      AND (
+        t.name LIKE '%1.raster'
+        OR t.name LIKE 'io.flutter%.raster'
+        OR t.name LIKE '%1.gpu'
+      )
+  ),
+  main_track AS (
+    SELECT tt.id AS track_id
+    FROM thread_track tt
+    JOIN main_thread mt ON tt.utid = mt.utid
+  ),
+  render_tracks AS (
+    SELECT tt.id AS track_id
+    FROM thread_track tt
+    JOIN render_threads rt ON tt.utid = rt.utid
+  ),
+  flutter_ui_tracks AS (
+    SELECT tt.id AS track_id
+    FROM thread_track tt
+    JOIN flutter_ui_threads fut ON tt.utid = fut.utid
+  ),
+  flutter_raster_tracks AS (
+    SELECT tt.id AS track_id
+    FROM thread_track tt
+    JOIN flutter_raster_threads frt ON tt.utid = frt.utid
+  ),
+  startup_window AS (
+    SELECT s.ts AS startup_ts, s.ts_end AS startup_end_ts, s.startup_type AS startup_type
+    FROM android_startups s
+    WHERE s.package = '__TARGET_PACKAGE__'
+    ORDER BY s.ts DESC
+    LIMIT 1
+  ),
+  bind_app AS (
+    SELECT s.ts AS bind_ts, s.ts + s.dur AS bind_end_ts
+    FROM slice s
+    JOIN main_track mtk ON s.track_id = mtk.track_id
+    WHERE s.name = 'bindApplication' AND s.dur > 0
+    ORDER BY s.ts ASC
+    LIMIT 1
+  ),
+  first_activity_lifecycle AS (
+    SELECT MIN(s.ts) AS act_ts
+    FROM slice s
+    JOIN main_track mtk ON s.track_id = mtk.track_id
+    WHERE (
+      s.name IN ('activityStart', 'activityResume')
+      OR s.name LIKE 'performCreate:%'
+    )
+  ),
+  native_candidate_doframes AS (
+    SELECT
+      df.ts AS doframe_ts,
+      df.ts + df.dur AS doframe_end_ts,
+      EXISTS (
+        SELECT 1
+        FROM slice child
+        WHERE child.track_id = df.track_id
+          AND child.ts >= df.ts
+          AND child.ts < df.ts + df.dur
+          AND (
+            child.name = 'draw'
+            OR child.name LIKE 'Record View#draw%'
+          )
+      ) AS has_actual_view_draw,
+      (
+        SELECT MIN(rs.ts + rs.dur)
+        FROM slice rs
+        JOIN render_tracks rtk ON rs.track_id = rtk.track_id
+        WHERE rs.dur > 0
+          AND rs.name LIKE 'DrawFrame%'
+          AND rs.ts >= df.ts
+          AND rs.ts <= df.ts + df.dur + 50000000
+      ) AS paired_render_end_ts
+    FROM slice df
+    JOIN main_track mtk ON df.track_id = mtk.track_id
+    WHERE df.dur > 0
+      AND df.name LIKE 'Choreographer#doFrame%'
+      AND df.ts >= COALESCE(
+        (SELECT act_ts FROM first_activity_lifecycle),
+        (SELECT bind_end_ts FROM bind_app),
+        (SELECT startup_ts FROM startup_window),
+        (SELECT bind_ts FROM bind_app),
+        0
+      )
+  ),
+  native_first_frame AS (
+    SELECT doframe_ts, doframe_end_ts, paired_render_end_ts
+    FROM native_candidate_doframes
+    WHERE has_actual_view_draw = 1 OR paired_render_end_ts IS NOT NULL
+    ORDER BY doframe_ts ASC
+    LIMIT 1
+  ),
+  flutter_raster_candidates AS (
+    SELECT
+      rs.id AS raster_slice_id,
+      rs.ts AS raster_ts,
+      rs.ts + rs.dur AS raster_end_ts,
+      (
+        SELECT MAX(us.ts)
+        FROM slice us
+        JOIN flutter_ui_tracks futk ON us.track_id = futk.track_id
+        WHERE us.dur > 0
+          AND us.name IN (
+            'VsyncProcessCallback',
+            'Animator::BeginFrame',
+            'Animator::Render',
+            'Animator::Draw',
+            'Engine::BeginFrame',
+            'SceneBuilder::build'
+          )
+          AND us.ts >= COALESCE(
+            (SELECT act_ts FROM first_activity_lifecycle),
+            (SELECT bind_end_ts FROM bind_app),
+            (SELECT bind_ts FROM bind_app),
+            0
+          )
+          AND us.ts <= rs.ts
+          AND (us.ts + us.dur) <= (rs.ts + rs.dur) + 5000000
+          AND rs.ts - (us.ts + us.dur) <= 250000000
+      ) AS paired_ui_ts
+    FROM slice rs
+    JOIN flutter_raster_tracks frtk ON rs.track_id = frtk.track_id
+    WHERE rs.dur > 0
+      AND rs.ts >= COALESCE(
+        (SELECT act_ts FROM first_activity_lifecycle),
+        (SELECT bind_end_ts FROM bind_app),
+        (SELECT bind_ts FROM bind_app),
+        0
+      )
+      AND rs.name IN (
+        'GPURasterizer::Draw',
+        'Rasterizer::Draw',
+        'Rasterizer::DoDraw',
+        'Rasterizer::DrawToSurface',
+        'Rasterizer::DrawToSurfaces',
+        'PipelineConsume'
+      )
+  ),
+  flutter_first_frame AS (
+    SELECT
+      frc.raster_ts,
+      frc.raster_end_ts,
+      (
+        SELECT MIN(ncd.doframe_end_ts)
+        FROM native_candidate_doframes ncd
+        WHERE (ncd.has_actual_view_draw = 1 OR ncd.paired_render_end_ts IS NOT NULL)
+          AND ncd.doframe_ts >= frc.raster_ts
+          AND ncd.doframe_end_ts >= frc.raster_end_ts
+          AND ncd.doframe_ts <= frc.raster_end_ts + 50000000
+      ) AS paired_post_flutter_doframe_end_ts,
+      (
+        SELECT MIN(ncd.paired_render_end_ts)
+        FROM native_candidate_doframes ncd
+        WHERE (ncd.has_actual_view_draw = 1 OR ncd.paired_render_end_ts IS NOT NULL)
+          AND ncd.doframe_ts >= frc.raster_ts
+          AND ncd.doframe_end_ts >= frc.raster_end_ts
+          AND ncd.doframe_ts <= frc.raster_end_ts + 50000000
+      ) AS paired_post_flutter_render_end_ts
+    FROM flutter_raster_candidates frc
+    WHERE frc.paired_ui_ts IS NOT NULL
+    ORDER BY frc.raster_ts ASC, frc.raster_end_ts DESC, frc.raster_slice_id ASC
+    LIMIT 1
+  ),
+  valid_window AS (
+    SELECT
+      CASE
+        WHEN sw.startup_ts <= ba.bind_ts THEN sw.startup_ts
+        ELSE ba.bind_ts
+      END AS launch_start_ts,
+      CASE
+        WHEN '__UI_FRAMEWORK__' = 'flutter'
+          THEN COALESCE(fff.paired_post_flutter_doframe_end_ts, fff.raster_end_ts)
+        ELSE nff.doframe_end_ts
+      END AS cutoff_ts
+    FROM anchor a
+    JOIN trace_health th ON th.loss_or_error_rows = 0
+    JOIN target_proc tp ON 1 = 1
+    JOIN main_thread mt ON 1 = 1
+    JOIN (SELECT MIN(track_id) AS main_track_id FROM main_track WHERE track_id IS NOT NULL) mtrk ON 1 = 1
+    JOIN startup_window sw ON sw.startup_ts IS NOT NULL AND sw.startup_type IS NOT NULL AND LOWER(sw.startup_type) = 'cold'
+    JOIN bind_app ba ON ba.bind_ts IS NOT NULL
+    LEFT JOIN native_first_frame nff ON 1 = 1
+    LEFT JOIN flutter_first_frame fff ON 1 = 1
+    WHERE sw.startup_end_ts IS NOT NULL
+      AND (
+        (
+          '__UI_FRAMEWORK__' = 'flutter'
+          AND (SELECT COUNT(*) FROM flutter_ui_threads) > 0
+          AND (SELECT COUNT(*) FROM flutter_raster_threads) > 0
+          AND fff.raster_end_ts IS NOT NULL
+          AND COALESCE(fff.paired_post_flutter_doframe_end_ts, fff.raster_end_ts) > (
+            CASE WHEN sw.startup_ts <= ba.bind_ts THEN sw.startup_ts ELSE ba.bind_ts END
+          )
+          AND (
+            COALESCE(fff.paired_post_flutter_render_end_ts, fff.raster_end_ts) >= fff.raster_ts
+            AND ABS(
+              COALESCE(fff.paired_post_flutter_render_end_ts, fff.raster_end_ts)
+              - COALESCE(fff.paired_post_flutter_doframe_end_ts, fff.raster_end_ts)
+            ) <= 100000000
+          )
+          AND sw.startup_end_ts >= (
+            CASE WHEN sw.startup_ts <= ba.bind_ts THEN sw.startup_ts ELSE ba.bind_ts END
+          )
+          AND (
+            sw.startup_end_ts
+            - COALESCE(
+              fff.paired_post_flutter_render_end_ts,
+              fff.paired_post_flutter_doframe_end_ts,
+              fff.raster_end_ts
+            )
+          ) <= 250000000
+        )
+        OR (
+          '__UI_FRAMEWORK__' = 'native-android'
+          AND (SELECT COUNT(*) FROM flutter_ui_threads) = 0
+          AND (SELECT COUNT(*) FROM flutter_raster_threads) = 0
+          AND nff.doframe_end_ts IS NOT NULL
+          AND nff.doframe_end_ts > (
+            CASE WHEN sw.startup_ts <= ba.bind_ts THEN sw.startup_ts ELSE ba.bind_ts END
+          )
+          AND (
+            nff.paired_render_end_ts IS NULL
+            OR (
+              nff.paired_render_end_ts >= nff.doframe_ts
+              AND ABS(nff.paired_render_end_ts - nff.doframe_end_ts) <= 100000000
+            )
+          )
+          AND ABS(
+            sw.startup_end_ts - COALESCE(nff.paired_render_end_ts, nff.doframe_end_ts)
+          ) <= 250000000
+        )
+      )
+  ),
+  clamped_slices AS (
+    SELECT
+      s.id AS slice_id,
+      s.parent_id AS parent_slice_id,
+      s.name,
+      s.depth,
+      s.ts,
+      s.dur AS raw_dur_ns,
+      MIN(s.ts + s.dur, vw.cutoff_ts) - MAX(s.ts, vw.launch_start_ts) AS clamped_dur_ns
+    FROM slice s
+    JOIN main_track mtk ON s.track_id = mtk.track_id
+    JOIN valid_window vw ON 1 = 1
+    WHERE s.dur > 0
+      AND s.ts < vw.cutoff_ts
+      AND (s.ts + s.dur) > vw.launch_start_ts
+  ),
+  slice_exclusive AS (
+    SELECT
+      cs.slice_id,
+      cs.parent_slice_id,
+      cs.name,
+      cs.depth,
+      cs.ts,
+      cs.raw_dur_ns,
+      cs.clamped_dur_ns,
+      MAX(
+        0,
+        cs.clamped_dur_ns - COALESCE(
+          (
+            SELECT SUM(child.clamped_dur_ns)
+            FROM clamped_slices child
+            WHERE child.parent_slice_id = cs.slice_id
+          ),
+          0
+        )
+      ) AS exclusive_dur_ns
+    FROM clamped_slices cs
+  ),
+  top_exclusive AS (
+    SELECT
+      'exclusive_all_depths' AS slice_scope,
+      slice_id,
+      parent_slice_id,
+      name,
+      depth,
+      ts,
+      raw_dur_ns,
+      clamped_dur_ns,
+      ROUND(clamped_dur_ns / 1e6, 3) AS clamped_dur_ms,
+      exclusive_dur_ns,
+      ROUND(exclusive_dur_ns / 1e6, 3) AS exclusive_dur_ms
+    FROM slice_exclusive
+    WHERE exclusive_dur_ns > 0
+    ORDER BY exclusive_dur_ns DESC, ts ASC, slice_id ASC
+    LIMIT 5
+  ),
+  top_root AS (
+    SELECT
+      'root_depth_0' AS slice_scope,
+      slice_id,
+      parent_slice_id,
+      name,
+      depth,
+      ts,
+      raw_dur_ns,
+      clamped_dur_ns,
+      ROUND(clamped_dur_ns / 1e6, 3) AS clamped_dur_ms,
+      exclusive_dur_ns,
+      ROUND(exclusive_dur_ns / 1e6, 3) AS exclusive_dur_ms
+    FROM slice_exclusive
+    WHERE depth = 0
+    ORDER BY clamped_dur_ns DESC, ts ASC, slice_id ASC
+    LIMIT 5
+  ),
+  top_nested AS (
+    SELECT
+      'nested_exclusive_depth_ge_1' AS slice_scope,
+      slice_id,
+      parent_slice_id,
+      name,
+      depth,
+      ts,
+      raw_dur_ns,
+      clamped_dur_ns,
+      ROUND(clamped_dur_ns / 1e6, 3) AS clamped_dur_ms,
+      exclusive_dur_ns,
+      ROUND(exclusive_dur_ns / 1e6, 3) AS exclusive_dur_ms
+    FROM slice_exclusive
+    WHERE depth >= 1 AND exclusive_dur_ns > 0
+    ORDER BY exclusive_dur_ns DESC, ts ASC, slice_id ASC
+    LIMIT 5
+  )
+SELECT * FROM top_exclusive
+UNION ALL
+SELECT * FROM top_root
+UNION ALL
+SELECT * FROM top_nested;
