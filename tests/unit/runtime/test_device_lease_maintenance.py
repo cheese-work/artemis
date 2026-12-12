@@ -322,9 +322,8 @@ class MaintenanceBarrierTests(unittest.TestCase):
         )
         self.assertEqual(offered["state"], "offered")
 
-        # Hold device b busy -> quarantine b, queue waiter-2 on b, enter maintenance
-        # (quarantine does NOT block begin), then verify b during maintenance:
-        # waiter-2 must stay queued (not offered) until maintenance ends.
+        # Hold device b busy in fencing -> queue waiter-2 on b -> begin maintenance in background
+        # -> drain b while barrier is active (waiter-2 must stay queued, not offered, until end).
         holder_b = self.take(
             device_id="b", run_id="holder-b", purpose="CHE-b", idempotency_key="take-b"
         )
@@ -340,23 +339,33 @@ class MaintenanceBarrierTests(unittest.TestCase):
         )
         waiter2_id = self._ticket_id("CHE-wait-2")
         self.broker.release(lease_id=holder_b["lease_id"], principal="agent", run_id="holder-b")
-        self.broker.recovery(
-            holder_b["lease_id"],
-            "fencing",
-            "quarantine",
-            recovery_owner="ops-fixture",
-            ops_issue="CHE-fixture",
-        )
-        # Enter maintenance when no group is active/fencing/cleaning/verifying (quarantine allowed).
-        result = self.broker.maintenance(action="begin", timeout=1.0, reason="D4a test")
-        self.assertTrue(result["active"])
-        # Recover & verify b while barrier is on: waiter-2 must remain queued, not offered.
-        self.broker.recover_quarantine(
-            holder_b["lease_id"], recovery_owner="ops-fixture", evidence="fixed"
-        )
-        self.broker.verify_release(
-            holder_b["lease_id"], verifier=self.broker.leader_id, evidence="clean", passed=True
-        )
+        begin_outcome = {}
+        begin_done = threading.Event()
+
+        def run_begin():
+            try:
+                begin_outcome["result"] = self.broker.maintenance(
+                    action="begin", timeout=2.0, reason="D4a test"
+                )
+            except BaseException as exc:
+                begin_outcome["error"] = exc
+            finally:
+                begin_done.set()
+
+        worker = threading.Thread(target=run_begin)
+        worker.start()
+        try:
+            self.assertFalse(begin_done.wait(0.08))
+            self.broker.recovery(holder_b["lease_id"], "fencing", "cleaning")
+            self.broker.recovery(holder_b["lease_id"], "cleaning", "verifying")
+            self.broker.verify_release(
+                holder_b["lease_id"], verifier=self.broker.leader_id, evidence="clean", passed=True
+            )
+            self.assertTrue(begin_done.wait(2.0))
+        finally:
+            worker.join(timeout=2.0)
+        self.assertNotIn("error", begin_outcome)
+        self.assertTrue(begin_outcome["result"]["active"])
 
         # Acquire during barrier is refused with maintenance and creates no ticket/grant.
         self.refused(
@@ -764,6 +773,147 @@ class MaintenanceBarrierTests(unittest.TestCase):
             worker.join(timeout=2.0)
             self.assertNotIn("error", outcome)
             self.assertTrue(outcome["begin"]["active"])
+        finally:
+            ctrl.shutdown()
+            server.shutdown()
+            t_c.join(timeout=5)
+            t_b.join(timeout=5)
+            ctrl.server_close()
+            server.server_close()
+
+    def test_concurrent_end_during_begin_wait_interrupts_begin_and_never_returns_active_false(
+        self,
+    ):
+        state = Path(self.temp.name) / "race-state"
+        ctrl_sock = Path(self.temp.name) / "race-ctrl/control.sock"
+        group = self.take(device_id="a")
+        self.broker.release(lease_id=group["lease_id"], principal="agent", run_id="run-1")
+        self.broker.recovery(group["lease_id"], "fencing", "cleaning")
+        self.broker.recovery(group["lease_id"], "cleaning", "verifying")
+
+        server = BrokerServer(state, self.broker)
+        ctrl = ControlServer(ctrl_sock, self.broker)
+        t_b = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        t_c = threading.Thread(target=ctrl.serve_forever, kwargs={"poll_interval": 0.01})
+        t_b.start()
+        t_c.start()
+        outcome = {}
+        done = threading.Event()
+        try:
+
+            def call_begin():
+                try:
+                    outcome["begin"] = rpc(
+                        ctrl_sock,
+                        {"op": "maintenance", "args": {"action": "begin", "timeout": 3.0}},
+                    )
+                except BaseException as exc:
+                    outcome["error"] = exc
+                finally:
+                    done.set()
+
+            worker = threading.Thread(target=call_begin)
+            worker.start()
+            # Let begin enter its wait loop, then end maintenance concurrently on ControlServer.
+            self.assertFalse(done.wait(0.1))
+            ended = rpc(ctrl_sock, {"op": "maintenance", "args": {"action": "end"}})
+            self.assertFalse(ended["active"])
+            # Now drain the verifying group and verify begin fails instead of returning active=False.
+            verified = rpc(
+                ctrl_sock,
+                {
+                    "op": "verify-release",
+                    "args": {
+                        "lease_id": group["lease_id"],
+                        "verifier": self.broker.leader_id,
+                        "evidence": "clean",
+                        "passed": True,
+                    },
+                },
+            )
+            self.assertEqual(verified["state"], "released")
+            self.assertTrue(done.wait(3.0))
+            worker.join(timeout=2.0)
+            self.assertNotIn("error", outcome)
+            self.assertEqual(outcome["begin"]["code"], "maintenance_interrupted")
+            self.assertFalse(
+                rpc(ctrl_sock, {"op": "maintenance", "args": {"action": "status"}})["active"]
+            )
+        finally:
+            ctrl.shutdown()
+            server.shutdown()
+            t_c.join(timeout=5)
+            t_b.join(timeout=5)
+            ctrl.server_close()
+            server.server_close()
+
+    def test_recover_quarantine_refused_during_maintenance(self):
+        state = Path(self.temp.name) / "quar-state"
+        ctrl_sock = Path(self.temp.name) / "quar-ctrl/control.sock"
+        group = self.take(device_id="a")
+        self.broker.release(lease_id=group["lease_id"], principal="agent", run_id="run-1")
+        self.broker.recovery(
+            group["lease_id"],
+            "fencing",
+            "quarantine",
+            recovery_owner="ops-fixture",
+            ops_issue="CHE-fixture",
+        )
+
+        server = BrokerServer(state, self.broker)
+        ctrl = ControlServer(ctrl_sock, self.broker)
+        t_b = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        t_c = threading.Thread(target=ctrl.serve_forever, kwargs={"poll_interval": 0.01})
+        t_b.start()
+        t_c.start()
+        try:
+            begun = rpc(
+                ctrl_sock, {"op": "maintenance", "args": {"action": "begin", "timeout": 1.0}}
+            )
+            self.assertTrue(begun["active"])
+
+            # Direct call and ControlServer RPC must both refuse recover-quarantine during maintenance.
+            self.refused(
+                "maintenance",
+                lambda: self.broker.recover_quarantine(
+                    group["lease_id"], recovery_owner="ops-fixture", evidence="fixed"
+                ),
+            )
+            resp = rpc(
+                ctrl_sock,
+                {
+                    "op": "recover-quarantine",
+                    "args": {
+                        "lease_id": group["lease_id"],
+                        "recovery_owner": "ops-fixture",
+                        "evidence": "fixed",
+                    },
+                },
+            )
+            self.assertEqual(resp["code"], "maintenance")
+            with sqlite3.connect(self.path) as conn:
+                self.assertEqual(
+                    conn.execute(
+                        "SELECT state FROM broker_groups WHERE lease_id=?", (group["lease_id"],)
+                    ).fetchone()[0],
+                    "quarantine",
+                )
+
+            # Once maintenance ends, recover-quarantine is allowed again.
+            ended = rpc(ctrl_sock, {"op": "maintenance", "args": {"action": "end"}})
+            self.assertFalse(ended["active"])
+            recovered = rpc(
+                ctrl_sock,
+                {
+                    "op": "recover-quarantine",
+                    "args": {
+                        "lease_id": group["lease_id"],
+                        "recovery_owner": "ops-fixture",
+                        "evidence": "fixed",
+                    },
+                },
+            )
+            self.assertEqual(recovered["state"], "verifying")
         finally:
             ctrl.shutdown()
             server.shutdown()
