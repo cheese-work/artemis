@@ -1,14 +1,15 @@
 [Unit]
 Description=Shared ADB server on port 5037 (CHE-12410 D4b)
+OnFailure=artemis-shared-adb-watchdog.service
 
 [Service]
 Type=simple
+UMask=0077
 Environment=ANDROID_ADB_SERVER_PORT=5037
 Environment=PATH=%h/.local/bin:%h/Android/Sdk/platform-tools:/usr/local/bin:/usr/bin:/bin
 ExecStart=%h/.local/bin/adb -L tcp:5037 server nodaemon
 ExecStop=-%h/.local/bin/adb -L tcp:5037 kill-server
-Restart=on-failure
-RestartSec=2
+Restart=no
 
 [Install]
 WantedBy=default.target
