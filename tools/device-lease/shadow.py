@@ -116,6 +116,8 @@ def smartqa_decide(value):
         if op == "acquire":
             if snapshot["draining"]:
                 raise Refused("draining")
+            if snapshot.get("maintenance"):
+                raise Refused("maintenance")
             if snapshot.get("admission_unavailable"):
                 raise Refused("admission_unavailable")
             if snapshot.get("reconcile"):
@@ -290,6 +292,8 @@ def smartqa_decide(value):
                 raise Refused("lease_not_active")
             if snapshot["draining"]:
                 raise Refused("draining")
+            if snapshot.get("maintenance"):
+                raise Refused("maintenance")
             if group["expires_at"] - now > group["ttl"] / 3:
                 raise Refused("renew_too_early")
             devices = [registry.resolve(d["device_id"]) for d in group["devices"]]
