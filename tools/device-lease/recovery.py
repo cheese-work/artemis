@@ -192,6 +192,13 @@ def recover_pending(broker):
             state = "cleaning"
             if not startup:
                 with sqlite3.connect(broker.db_path) as conn:
+                    has_snapshot = (
+                        conn.execute(
+                            "SELECT 1 FROM broker_snapshots WHERE lease_id=? LIMIT 1",
+                            (lease_id,),
+                        ).fetchone()
+                        is not None
+                    )
                     changes = [
                         json.loads(r[0])
                         for r in conn.execute(
@@ -199,13 +206,27 @@ def recover_pending(broker):
                             (lease_id,),
                         )
                     ]
-                for change in changes:
-                    validate_change(change)
+                from broker import is_autoclean_scoped
+
+                if is_autoclean_scoped(group, broker.registry) and (
+                    broker.snapshot_io is not None or has_snapshot
+                ):
+                    clean_snapshot = getattr(broker.recovery_io, "clean_snapshot", None)
                     if (
-                        remaining() <= 0
-                        or broker.recovery_io.undo(group, change, timeout=remaining()) is not True
+                        not callable(clean_snapshot)
+                        or remaining() <= 0
+                        or clean_snapshot(group, timeout=remaining()) is not True
                     ):
-                        raise RuntimeError("cleanup unconfirmed")
+                        raise RuntimeError("snapshot cleanup unconfirmed")
+                else:
+                    for change in changes:
+                        validate_change(change)
+                        if (
+                            remaining() <= 0
+                            or broker.recovery_io.undo(group, change, timeout=remaining())
+                            is not True
+                        ):
+                            raise RuntimeError("cleanup unconfirmed")
             # R1's independent device-state comparison runs after all recorded undo.
             # Legacy local adapters have no raw-remote attestation contract.
             verify_state = getattr(broker.recovery_io, "verify_state", None)

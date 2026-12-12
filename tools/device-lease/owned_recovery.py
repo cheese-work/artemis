@@ -6,9 +6,10 @@ This adapter accepts local bindings only. Neither successful cleanup nor TTL
 releases a device.
 """
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -22,7 +23,7 @@ import time
 import zipfile
 import zlib
 
-from broker import process_identity
+from broker import is_autoclean_scoped, process_identity, validate_snapshot
 from recovery import validate_app_change_sequence, validate_change
 
 SETTINGS = {
@@ -30,6 +31,11 @@ SETTINGS = {
     "screen_brightness": ("system", "screen_brightness"),
     "stay_on_while_plugged_in": ("global", "stay_on_while_plugged_in"),
 }
+
+RESTORE_SETTINGS = (
+    ("screen_brightness", ("system", "screen_brightness")),
+    ("stay_on_while_plugged_in", ("global", "stay_on_while_plugged_in")),
+)
 
 DETECT_ONLY_SETTINGS = {
     "airplane_mode_on": ("global", "airplane_mode_on"),
@@ -42,8 +48,10 @@ DETECT_ONLY_SETTINGS = {
 }
 
 _PACKAGE_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+")
+_PACKAGE_LINE_RE = re.compile(r"package:[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+")
 _SETTING_VALUE_RE = re.compile(r"-?\d+(?:\.\d+)?")
 _TIME_RE = r"\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}"
+_TZ_OFFSET_RE = re.compile(r"^([+-])(\d{2}):?(\d{2})$")
 _APK_SIG_BLOCK_MAGIC = b"APK Sig Block 42"
 _APK_SIG_V2_ID = 0x7109871A
 _APK_SIG_V3_ID = 0xF05368C0
@@ -238,6 +246,33 @@ def _apk_signer_sha256s(apk_path):
     if not digests:
         raise ValueError(f"no signing certificate found in {path}")
     return ",".join(sorted(set(digests)))
+
+
+def _parse_third_party_packages(pm_output):
+    package_names = []
+    for raw_line in pm_output.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if not line.startswith("package:"):
+            raise ValueError("invalid third-party package listing")
+        pkg = line[len("package:") :]
+        if not _PACKAGE_NAME_RE.fullmatch(pkg):
+            raise ValueError("invalid package name")
+        package_names.append(pkg)
+    return sorted(set(package_names))
+
+
+def _parse_device_tz(raw_offset):
+    match = _TZ_OFFSET_RE.fullmatch(raw_offset.strip())
+    if not match:
+        raise ValueError(f"invalid device timezone offset: {raw_offset!r}")
+    sign, hours, minutes = match.groups()
+    hh, mm = int(hours), int(minutes)
+    if hh > 23 or mm > 59:
+        raise ValueError(f"invalid device timezone offset: {raw_offset!r}")
+    delta = timedelta(hours=hh, minutes=mm)
+    return timezone(-delta if sign == "-" else delta)
 
 
 def _parse_pm_paths(pm_output, package):
@@ -587,19 +622,9 @@ class OwnedRecovery:
         pm_output = self._adb_endpoint(
             endpoint, ["shell", "pm", "list", "packages", "-3"], remaining()
         )
-        package_names = []
-        for raw_line in pm_output.splitlines():
-            line = raw_line.strip()
-            if not line:
-                continue
-            if not line.startswith("package:"):
-                raise ValueError("invalid third-party package listing")
-            pkg = line[len("package:") :]
-            if not _PACKAGE_NAME_RE.fullmatch(pkg):
-                raise ValueError("invalid package name")
-            package_names.append(pkg)
+        package_names = _parse_third_party_packages(pm_output)
         packages = {}
-        for pkg in sorted(set(package_names)):
+        for pkg in package_names:
             dump = self._adb_endpoint(endpoint, ["shell", "dumpsys", "package", pkg], remaining())
             pkg_info = _parse_package_snapshot(dump, pkg)
             remote_apk = _parse_pm_paths(
@@ -906,5 +931,122 @@ class OwnedRecovery:
                 return observed_version in allowed_versions
             # A legacy HOME intent lacks comparable state. Never claim a successful no-op.
             return False
+        except Exception:
+            return False
+
+    def _load_snapshots(self, group):
+        if self.registry is None or not is_autoclean_scoped(group, self.registry):
+            raise ValueError("group not autoclean scoped")
+        devices = group.get("devices") or []
+        with sqlite3.connect(self.db_path) as conn:
+            rows = {
+                r[0]: (r[1], json.loads(r[2]))
+                for r in conn.execute(
+                    "SELECT device_id, captured_at, snapshot FROM broker_snapshots WHERE lease_id=?",
+                    (group["lease_id"],),
+                ).fetchall()
+            }
+        snapshots = {}
+        for device in devices:
+            device_id = device["device_id"]
+            if device_id not in rows:
+                raise ValueError(f"missing grant snapshot for {device_id}")
+            captured_at, snap = rows[device_id]
+            if type(captured_at) not in (int, float) or not math.isfinite(captured_at):
+                raise ValueError(f"invalid snapshot timestamp for {device_id}")
+            validate_snapshot(snap)
+            snapshots[device_id] = (captured_at, snap)
+        return snapshots
+
+    def _clean_device_snapshot(self, group, device_id, captured_at, snap, remaining):
+        pm_output = self._adb(
+            group, device_id, ["shell", "pm", "list", "packages", "-3"], remaining()
+        )
+        current_packages = _parse_third_party_packages(pm_output)
+        snap_packages = snap["packages"]
+        extra_packages = [pkg for pkg in current_packages if pkg not in snap_packages]
+        if extra_packages:
+            device_tz = _parse_device_tz(
+                self._adb(group, device_id, ["shell", "date", "+%z"], remaining())
+            )
+            grant_second = int(captured_at)
+            to_uninstall = []
+            for pkg in extra_packages:
+                dump = self._adb(
+                    group, device_id, ["shell", "dumpsys", "package", pkg], remaining()
+                )
+                pkg_info = _parse_package_snapshot(dump, pkg)
+                install_ts = (
+                    datetime.strptime(pkg_info["firstInstallTime"], "%Y-%m-%d %H:%M:%S")
+                    .replace(tzinfo=device_tz)
+                    .timestamp()
+                )
+                if install_ts < grant_second:
+                    raise ValueError(f"snapshot gap for {pkg}")
+                to_uninstall.append(pkg)
+            for pkg in to_uninstall:
+                if (
+                    self._adb(group, device_id, ["uninstall", pkg], remaining()).strip()
+                    != "Success"
+                ):
+                    raise RuntimeError(f"failed to uninstall {pkg}")
+                post_lines = [
+                    line.strip()
+                    for line in self._adb(
+                        group, device_id, ["shell", "pm", "list", "packages", pkg], remaining()
+                    ).splitlines()
+                    if line.strip()
+                ]
+                if any(not _PACKAGE_LINE_RE.fullmatch(line) for line in post_lines):
+                    raise ValueError(f"invalid package readback for {pkg}")
+                if f"package:{pkg}" in post_lines:
+                    raise RuntimeError(f"package still installed after uninstall: {pkg}")
+
+        for key, (namespace, name) in RESTORE_SETTINGS:
+            before = snap["settings"][key]
+            expected = before if before is not None else "null"
+            current = self._adb(
+                group, device_id, ["shell", "settings", "get", namespace, name], remaining()
+            ).strip()
+            if not current or _ACCOUNT_ERROR_RE.match(current):
+                raise ValueError(f"failed reading setting {key}")
+            if current == expected:
+                continue
+            if before is None:
+                self._adb(
+                    group, device_id, ["shell", "settings", "delete", namespace, name], remaining()
+                )
+            elif _SETTING_VALUE_RE.fullmatch(before):
+                self._adb(
+                    group,
+                    device_id,
+                    ["shell", "settings", "put", namespace, name, before],
+                    remaining(),
+                )
+            else:
+                raise ValueError(f"invalid snapshot setting value for {key}")
+            readback = self._adb(
+                group, device_id, ["shell", "settings", "get", namespace, name], remaining()
+            ).strip()
+            if readback != expected:
+                raise RuntimeError(f"failed restoring setting {key}")
+
+    def clean_snapshot(self, group, *, timeout):
+        deadline = self.monotonic() + timeout
+
+        def remaining():
+            left = deadline - self.monotonic()
+            if left <= 0:
+                raise TimeoutError()
+            return left
+
+        try:
+            remaining()
+            snapshots = self._load_snapshots(group)
+            for device in group["devices"]:
+                device_id = device["device_id"]
+                captured_at, snap = snapshots[device_id]
+                self._clean_device_snapshot(group, device_id, captured_at, snap, remaining)
+            return True
         except Exception:
             return False
