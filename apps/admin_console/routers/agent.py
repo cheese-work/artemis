@@ -9,6 +9,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import sqlite3
 import threading
 from sys import float_info
 import time
@@ -22,6 +23,10 @@ from starlette.websockets import WebSocketDisconnect, WebSocketState
 from starlette.responses import FileResponse
 
 from apps.admin_console.core.access_control import AdminAPIError, public_tier
+from apps.admin_console.database.repositories.run_catalog_repository import (
+    CatalogNotReady,
+    run_catalog_repo,
+)
 from apps.admin_console.core.agent_auth import (
     agent_error,
     require_agent_token,
@@ -248,13 +253,37 @@ _upload_store_guard = threading.Lock()
 _upload_store_instance: ru.RecordingUploadStore | None = None
 
 
+def _record_transfer_state(session_id: str, recording_id: str, transfer: str) -> None:
+    try:
+        run_catalog_repo.record_recording_transfer(
+            session_id, recording_id, transfer, db_path=host_registry.db_path
+        )
+    except (CatalogNotReady, sqlite3.Error):
+        logger.warning(
+            "event=recording_state_write_failed session_id=%s recording_id=%s transfer=%s",
+            session_id,
+            recording_id,
+            transfer,
+            exc_info=True,
+        )
+
+
+def _on_abandoned_upload(session_id: str, recording_id: str) -> None:
+    _record_transfer_state(session_id, recording_id, "failed")
+
+
 def _upload_store() -> ru.RecordingUploadStore:
     # One instance per process: its lock and the per-host upload limit cover every request.
     # Construction creates and recovers the staging dir (blocking IO); call it off the loop.
     global _upload_store_instance
     with _upload_store_guard:
         if _upload_store_instance is None:
-            _upload_store_instance = ru.RecordingUploadStore(_staging_root(), _artifact_root())
+            _upload_store_instance = ru.RecordingUploadStore(
+                _staging_root(),
+                _artifact_root(),
+                clock=lambda: host_registry.clock(),
+                on_abandoned=_on_abandoned_upload,
+            )
         return _upload_store_instance
 
 
@@ -270,10 +299,42 @@ def _enqueue_recording(recording_id: str) -> None:
     _conversion_service().enqueue(recording_id)
 
 
-def _enqueue_completed_upload(host_id: str, upload_id: str) -> None:
-    recording_id = _upload_store().recording_id_for(host_id, upload_id)
-    if recording_id is not None:
-        _enqueue_recording(recording_id)
+def _finish_completed_segment(session_id: str, recording_id: str) -> None:
+    if _conversion_service().read_ready_recording(recording_id) is not None:
+        _record_transfer_state(session_id, recording_id, "uploaded")
+    _enqueue_recording(recording_id)
+
+
+def _finish_completed_upload(host_id: str, upload_id: str) -> None:
+    info = _upload_store().upload_info_for(host_id, upload_id)
+    if info is not None:
+        session_id, recording_id = info
+        _finish_completed_segment(session_id, recording_id)
+
+
+def _run_deleted_error() -> AdminAPIError:
+    return AdminAPIError(
+        410,
+        "The run was deleted.",
+        "run_deleted",
+        "The run was deleted. Delete the local copy.",
+    )
+
+
+def _is_run_deleted(session_id: str) -> bool:
+    return run_catalog_repo.is_tombstoned(session_id, db_path=host_registry.db_path)
+
+
+def _check_upload_not_deleted(host_id: str, upload_id: str) -> bool:
+    store = _upload_store()
+    info = store.upload_info_for(host_id, upload_id)
+    if info is None:
+        return store.was_aborted_for_deleted_run(host_id, upload_id)
+    session_id, _ = info
+    if not _is_run_deleted(session_id):
+        return False
+    store.abort_for_deleted_run(host_id, upload_id)
+    return True
 
 
 def _reset_upload_store() -> None:
@@ -383,6 +444,8 @@ async def create_upload(
     )
     if not assigned:
         raise _upload_error(404, "recording_unknown", "recording unknown")
+    if await anyio.to_thread.run_sync(_is_run_deleted, session_id):
+        raise _run_deleted_error()
     store_recording_id = _store_recording_id(recording_id)
     upload_id, offset, complete = await _upload_call(
         host["id"],
@@ -395,7 +458,11 @@ async def create_upload(
         last,
     )
     if complete:
-        await anyio.to_thread.run_sync(_enqueue_recording, store_recording_id)
+        await anyio.to_thread.run_sync(_finish_completed_segment, session_id, store_recording_id)
+    else:
+        await anyio.to_thread.run_sync(
+            _record_transfer_state, session_id, store_recording_id, "uploading"
+        )
     return {"upload_id": upload_id, "offset": offset, "complete": complete}
 
 
@@ -403,6 +470,8 @@ async def create_upload(
 async def upload_offset(
     upload_id: str, host: dict = Depends(require_agent_token("uploads"))
 ) -> dict:
+    if await anyio.to_thread.run_sync(_check_upload_not_deleted, host["id"], upload_id):
+        raise _run_deleted_error()
     offset, complete = await _upload_call(host["id"], "offset", upload_id)
     return {"offset": offset, "complete": complete}
 
@@ -411,6 +480,8 @@ async def upload_offset(
 async def append_upload(
     upload_id: str, request: Request, host: dict = Depends(require_agent_token("uploads"))
 ) -> dict:
+    if await anyio.to_thread.run_sync(_check_upload_not_deleted, host["id"], upload_id):
+        raise _run_deleted_error()
     offset = request.headers.get("upload-offset", "")
     checksum = _CHECKSUM_HEADER.fullmatch(request.headers.get("upload-checksum", ""))
     if not (offset.isascii() and offset.isdigit() and checksum):
@@ -419,11 +490,13 @@ async def append_upload(
         chunk = await _read_capped(request, ru.MAX_CHUNK_BYTES)
     except ru.ChunkTooLarge as error:
         raise _upload_failure(error) from error
+    if await anyio.to_thread.run_sync(_check_upload_not_deleted, host["id"], upload_id):
+        raise _run_deleted_error()
     new_offset, complete = await _upload_call(
         host["id"], "append", upload_id, int(offset), chunk, checksum[1]
     )
     if complete:
-        await anyio.to_thread.run_sync(_enqueue_completed_upload, host["id"], upload_id)
+        await anyio.to_thread.run_sync(_finish_completed_upload, host["id"], upload_id)
     return {"offset": new_offset, "complete": complete}
 
 
@@ -431,7 +504,9 @@ async def append_upload(
 async def abort_upload(
     upload_id: str, host: dict = Depends(require_agent_token("uploads"))
 ) -> Response:
-    await _upload_call(host["id"], "abort", upload_id)
+    session_id, recording_id, complete = await _upload_call(host["id"], "abort", upload_id)
+    if not complete:
+        await anyio.to_thread.run_sync(_record_transfer_state, session_id, recording_id, "failed")
     return Response(status_code=204)
 
 
