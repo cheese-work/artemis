@@ -89,6 +89,20 @@ async def execute_task(
     run_id: str | None = None,
     assertion_exit: bool = False,
     timing_report: str | None = None,
+    timing_component: str | None = None,
+    timing_endpoint: str | None = None,
+    timing_runner_sha: str | None = None,
+    timing_case_pin: str | None = None,
+    timing_app_pin: str | None = None,
+    timing_state_pin: str | None = None,
+    timing_sha256: str | None = None,
+    timing_runs: int | None = None,
+    timing_max_median_ms: float | None = None,
+    timing_max_p90_ms: float | None = None,
+    timing_baseline_report: str | None = None,
+    timing_baseline_sha256: str | None = None,
+    timing_baseline_app_pin: str | None = None,
+    timing_max_median_ratio: float | None = None,
     require_lease_handoff: bool = False,
     _chat_turn: bool = False,
 ) -> None:
@@ -131,6 +145,24 @@ async def execute_task(
             require_lease_handoff=True,
             check_broker_status=True,
         )
+    timing_expectations = (
+        timing_component,
+        timing_endpoint,
+        timing_runner_sha,
+        timing_case_pin,
+        timing_app_pin,
+        timing_state_pin,
+        timing_sha256,
+        timing_runs,
+        timing_max_median_ms,
+        timing_max_p90_ms,
+        timing_baseline_report,
+        timing_baseline_sha256,
+        timing_baseline_app_pin,
+        timing_max_median_ratio,
+    )
+    if any(value is not None for value in timing_expectations) and not timing_report:
+        raise ValueError("timing expectation flags require --timing-report")
     if timing_report and not assertion_exit:
         raise ValueError("timing-report requires --assertion-exit")
     if timing_report and not (isinstance(run_id, str) and run_id.strip()):
@@ -349,6 +381,20 @@ async def execute_task(
                         serial=device_serial or "",
                         package=locked_app_package or "",
                         run_id=(run_id or "").strip(),
+                        component=timing_component,
+                        endpoint_identity=timing_endpoint,
+                        runner_sha=timing_runner_sha,
+                        case_pin=timing_case_pin,
+                        app_pin=timing_app_pin,
+                        state_pin=timing_state_pin,
+                        expected_sha256=timing_sha256,
+                        expected_runs=timing_runs,
+                        expected_max_median_ms=timing_max_median_ms,
+                        expected_max_p90_ms=timing_max_p90_ms,
+                        baseline_report_path=timing_baseline_report,
+                        baseline_sha256=timing_baseline_sha256,
+                        baseline_app_pin=timing_baseline_app_pin,
+                        max_median_ratio=timing_max_median_ratio,
                     )
                 exit_code = native_assertion_exit_code(result)
                 Console().print(f"ARTEMIS_ASSERTION_EXIT={exit_code}")
@@ -537,6 +583,119 @@ def run_command(
                 "Optional path to a persisted cold_start_timing.json artifact to verify and "
                 "fold into native --assertion-exit evaluation. Requires --assertion-exit and --run-id."
             ),
+            rich_help_panel="Cold-Start Timing",
+        ),
+    ] = None,
+    timing_component: Annotated[
+        str | None,
+        typer.Option(
+            "--timing-component",
+            help="Expected component in --timing-report.",
+            rich_help_panel="Cold-Start Timing",
+        ),
+    ] = None,
+    timing_endpoint: Annotated[
+        str | None,
+        typer.Option(
+            "--timing-endpoint",
+            help="Expected endpoint_identity in --timing-report.",
+            rich_help_panel="Cold-Start Timing",
+        ),
+    ] = None,
+    timing_runner_sha: Annotated[
+        str | None,
+        typer.Option(
+            "--timing-runner-sha",
+            help="Expected pins.runner_sha in --timing-report.",
+            rich_help_panel="Cold-Start Timing",
+        ),
+    ] = None,
+    timing_case_pin: Annotated[
+        str | None,
+        typer.Option(
+            "--timing-case-pin",
+            help="Expected pins.case_pin in --timing-report.",
+            rich_help_panel="Cold-Start Timing",
+        ),
+    ] = None,
+    timing_app_pin: Annotated[
+        str | None,
+        typer.Option(
+            "--timing-app-pin",
+            help="Expected pins.app_pin in --timing-report.",
+            rich_help_panel="Cold-Start Timing",
+        ),
+    ] = None,
+    timing_state_pin: Annotated[
+        str | None,
+        typer.Option(
+            "--timing-state-pin",
+            help="Expected pins.state_pin in --timing-report.",
+            rich_help_panel="Cold-Start Timing",
+        ),
+    ] = None,
+    timing_sha256: Annotated[
+        str | None,
+        typer.Option(
+            "--timing-sha256",
+            help="Expected report_sha256 of --timing-report.",
+            rich_help_panel="Cold-Start Timing",
+        ),
+    ] = None,
+    timing_runs: Annotated[
+        int | None,
+        typer.Option(
+            "--timing-runs",
+            help="Expected parameters.requested_runs in --timing-report.",
+            rich_help_panel="Cold-Start Timing",
+        ),
+    ] = None,
+    timing_max_median_ms: Annotated[
+        float | None,
+        typer.Option(
+            "--timing-max-median-ms",
+            help="Expected parameters.max_median_ms in --timing-report.",
+            rich_help_panel="Cold-Start Timing",
+        ),
+    ] = None,
+    timing_max_p90_ms: Annotated[
+        float | None,
+        typer.Option(
+            "--timing-max-p90-ms",
+            help="Expected parameters.max_p90_ms in --timing-report.",
+            rich_help_panel="Cold-Start Timing",
+        ),
+    ] = None,
+    timing_baseline_report: Annotated[
+        str | None,
+        typer.Option(
+            "--timing-baseline-report",
+            help="Verified baseline cold_start_timing.json bound to --timing-report.",
+            rich_help_panel="Cold-Start Timing",
+        ),
+    ] = None,
+    timing_baseline_sha256: Annotated[
+        str | None,
+        typer.Option(
+            "--timing-baseline-sha256",
+            help="Expected baseline_report_sha256 bound to --timing-report.",
+            rich_help_panel="Cold-Start Timing",
+        ),
+    ] = None,
+    timing_baseline_app_pin: Annotated[
+        str | None,
+        typer.Option(
+            "--timing-baseline-app-pin",
+            help="Expected baseline_app_pin bound to --timing-report.",
+            rich_help_panel="Cold-Start Timing",
+        ),
+    ] = None,
+    timing_max_median_ratio: Annotated[
+        float | None,
+        typer.Option(
+            "--timing-max-median-ratio",
+            help="Expected baseline-derived max_median_ratio bound to --timing-report.",
+            rich_help_panel="Cold-Start Timing",
         ),
     ] = None,
     require_lease_handoff: Annotated[
@@ -561,6 +720,24 @@ def run_command(
         or os.environ.get("ARTEMIS_DEVICE_QUEUE_TICKET") is not None
     )
     is_standalone = standalone or os.environ.get("ARTEMIS_STANDALONE") == "1"
+    timing_expectations = (
+        timing_component,
+        timing_endpoint,
+        timing_runner_sha,
+        timing_case_pin,
+        timing_app_pin,
+        timing_state_pin,
+        timing_sha256,
+        timing_runs,
+        timing_max_median_ms,
+        timing_max_p90_ms,
+        timing_baseline_report,
+        timing_baseline_sha256,
+        timing_baseline_app_pin,
+        timing_max_median_ratio,
+    )
+    if any(value is not None for value in timing_expectations) and not timing_report:
+        raise typer.BadParameter("timing expectation flags require --timing-report")
     if timing_report and not assertion_exit:
         raise typer.BadParameter("--timing-report requires --assertion-exit")
     if timing_report and not (isinstance(run_id, str) and run_id.strip()):
@@ -728,6 +905,20 @@ def run_command(
                 run_id=run_id,
                 assertion_exit=assertion_exit,
                 timing_report=timing_report,
+                timing_component=timing_component,
+                timing_endpoint=timing_endpoint,
+                timing_runner_sha=timing_runner_sha,
+                timing_case_pin=timing_case_pin,
+                timing_app_pin=timing_app_pin,
+                timing_state_pin=timing_state_pin,
+                timing_sha256=timing_sha256,
+                timing_runs=timing_runs,
+                timing_max_median_ms=timing_max_median_ms,
+                timing_max_p90_ms=timing_max_p90_ms,
+                timing_baseline_report=timing_baseline_report,
+                timing_baseline_sha256=timing_baseline_sha256,
+                timing_baseline_app_pin=timing_baseline_app_pin,
+                timing_max_median_ratio=timing_max_median_ratio,
                 require_lease_handoff=require_lease_handoff,
             )
         )
