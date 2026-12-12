@@ -1439,6 +1439,123 @@ class AutocleanCleanupTests(unittest.TestCase):
             [c[1][1] for c in calls_steady_skew if c[1][0] == "uninstall"],
             ["com.example.postgrant_skew"],
         )
+        with sqlite3.connect(self.path) as conn:
+            conn.execute(
+                "UPDATE broker_groups SET state='released' WHERE lease_id=?",
+                (group_steady_skew["lease_id"],),
+            )
+
+        # 7. Delayed grant after clock sample: sample at 15:00:00, omitted package installed
+        #    at 15:00:02, grant commits at 15:00:03 -> must quarantine without uninstalling.
+        self.now = grant_epoch
+        base_delay_adb = _fake_adb_responder(
+            packages=["com.example.app"],
+            dumpsys_packages={"com.example.app": _dumpsys_package("com.example.app")},
+            date_output=f"{grant_epoch} +0700",
+        )
+
+        def delayed_grant_adb(endpoint, args, timeout):
+            out = base_delay_adb(endpoint, args, timeout)
+            if args == ["shell", "date", "+%s %z"]:
+                # Simulate a 3 s delay between the device clock sample and the actual grant.
+                self.now += 3
+            return out
+
+        proc_delay, binding_delay = self.worker()
+        with patch.object(self.recovery, "_adb_endpoint", side_effect=delayed_grant_adb):
+            group_delay = self.broker.acquire(
+                principal="agent",
+                run_id="run-delayed-grant",
+                purpose="CHE-12520",
+                pool="rig",
+                device_id="rig-1",
+                ttl=300,
+                binding=binding_delay,
+                idempotency_key="delayed-grant",
+            )
+        self.assertEqual(group_delay["started_at"], grant_epoch + 3)
+        self.now += 60  # 15:01:03
+        pkgs_delay = ["com.example.app", "com.example.pregrant_interval"]
+        calls_delay = []
+        adb_delay = self._mutable_adb(
+            packages=pkgs_delay,
+            dumpsys_packages={
+                "com.example.app": _dumpsys_package("com.example.app"),
+                "com.example.pregrant_interval": _dumpsys_package(
+                    "com.example.pregrant_interval",
+                    first_install="2026-12-12 15:00:02",
+                    last_update="2026-12-12 15:00:02",
+                ),
+            },
+            settings={
+                ("global", "stay_on_while_plugged_in"): "3",
+                ("system", "screen_brightness"): "128",
+            },
+            device_epoch=grant_epoch + 63,
+            calls=calls_delay,
+        )
+        try:
+            self.assertEqual(
+                self.release_and_maintain(
+                    group_delay, adb_side_effect=adb_delay, worker=proc_delay
+                ),
+                "quarantine",
+            )
+            self.assertIn("com.example.pregrant_interval", pkgs_delay)
+            self.assertFalse(any(c[1][0] == "uninstall" for c in calls_delay))
+        finally:
+            with sqlite3.connect(self.path) as conn:
+                conn.execute(
+                    "UPDATE broker_groups SET state='released' WHERE lease_id=?",
+                    (group_delay["lease_id"],),
+                )
+
+        # 8. Delayed grant (sample 15:00:00, grant 15:00:03) DOES uninstall a package installed
+        #    strictly after the grant bound (15:00:04 > 15:00:03).
+        self.now = grant_epoch
+        proc_delay_ok, binding_delay_ok = self.worker()
+        with patch.object(self.recovery, "_adb_endpoint", side_effect=delayed_grant_adb):
+            group_delay_ok = self.broker.acquire(
+                principal="agent",
+                run_id="run-delayed-grant-ok",
+                purpose="CHE-12520",
+                pool="rig",
+                device_id="rig-1",
+                ttl=300,
+                binding=binding_delay_ok,
+                idempotency_key="delayed-grant-ok",
+            )
+        self.now += 60  # 15:01:03
+        pkgs_delay_ok = ["com.example.app", "com.example.postgrant_after_delay"]
+        calls_delay_ok = []
+        adb_delay_ok = self._mutable_adb(
+            packages=pkgs_delay_ok,
+            dumpsys_packages={
+                "com.example.app": _dumpsys_package("com.example.app"),
+                "com.example.postgrant_after_delay": _dumpsys_package(
+                    "com.example.postgrant_after_delay",
+                    first_install="2026-12-12 15:00:04",
+                    last_update="2026-12-12 15:00:04",
+                ),
+            },
+            settings={
+                ("global", "stay_on_while_plugged_in"): "3",
+                ("system", "screen_brightness"): "128",
+            },
+            device_epoch=grant_epoch + 63,
+            calls=calls_delay_ok,
+        )
+        self.assertEqual(
+            self.release_and_maintain(
+                group_delay_ok, adb_side_effect=adb_delay_ok, worker=proc_delay_ok
+            ),
+            "verifying",
+        )
+        self.assertEqual(pkgs_delay_ok, ["com.example.app"])
+        self.assertEqual(
+            [c[1][1] for c in calls_delay_ok if c[1][0] == "uninstall"],
+            ["com.example.postgrant_after_delay"],
+        )
 
     def test_snapshot_gap_package_before_grant_not_removed_and_quarantines(self):
         # Test both ICT (+0700) and UTC (+0000) device clocks to ensure timezone-aware check.

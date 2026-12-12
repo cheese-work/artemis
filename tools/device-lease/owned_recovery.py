@@ -690,11 +690,16 @@ class OwnedRecovery:
             )
             for direction in ("forward", "reverse")
         }
+        sample_host_before = self.clock()
         device_epoch, device_tz = _parse_device_clock(
             self._adb_endpoint(endpoint, ["shell", "date", "+%s %z"], remaining())
         )
         with self._clock_lock:
-            self._snapshot_clocks[(device_id, endpoint)] = (device_epoch, device_tz)
+            self._snapshot_clocks[(device_id, endpoint)] = (
+                device_epoch,
+                device_tz,
+                sample_host_before,
+            )
         return {
             "packages": packages,
             "settings": settings,
@@ -978,9 +983,9 @@ class OwnedRecovery:
                 ).fetchall()
             }
             clock_rows = {
-                r[0]: (r[1], r[2], r[3])
+                r[0]: (r[1], r[2], r[3], r[4])
                 for r in conn.execute(
-                    "SELECT device_id, host_time, device_epoch, device_tz "
+                    "SELECT device_id, sample_host_time, grant_host_time, device_epoch, device_tz "
                     "FROM broker_snapshot_clocks WHERE lease_id=?",
                     (group["lease_id"],),
                 ).fetchall()
@@ -996,10 +1001,12 @@ class OwnedRecovery:
             validate_snapshot(snap)
             clock_basis = clock_rows.get(device_id)
             if clock_basis is not None:
-                host_time, device_epoch, device_tz = clock_basis
+                sample_host_time, grant_host_time, device_epoch, device_tz = clock_basis
                 if (
-                    type(host_time) not in (int, float)
-                    or not math.isfinite(host_time)
+                    type(sample_host_time) not in (int, float)
+                    or not math.isfinite(sample_host_time)
+                    or type(grant_host_time) not in (int, float)
+                    or not math.isfinite(grant_host_time)
                     or type(device_epoch) is not int
                     or device_epoch < 0
                     or not isinstance(device_tz, str)
@@ -1021,7 +1028,7 @@ class OwnedRecovery:
         if extra_packages:
             if clock_basis is None:
                 raise ValueError(f"missing grant clock basis for {device_id}")
-            grant_host_time, grant_device_epoch, grant_device_tz = clock_basis
+            sample_host_time, grant_host_time, grant_device_epoch, grant_device_tz = clock_basis
             clean_host_now = self.clock() if host_now is None else host_now
             clean_device_epoch, clean_device_tz = _parse_device_clock(
                 self._adb(group, device_id, ["shell", "date", "+%s %z"], remaining())
@@ -1030,14 +1037,20 @@ class OwnedRecovery:
             clean_tz = _parse_device_tz(clean_device_tz)
             if clean_tz != grant_tz:
                 raise ValueError(f"device timezone changed for {device_id}")
+            grant_delay = grant_host_time - sample_host_time
             device_elapsed = clean_device_epoch - grant_device_epoch
-            host_elapsed = clean_host_now - grant_host_time
+            host_elapsed = clean_host_now - sample_host_time
             if (
-                device_elapsed < 0
-                or host_elapsed < 0
+                grant_delay < 0
+                or device_elapsed < 0
+                or host_elapsed < grant_delay
                 or abs(device_elapsed - host_elapsed) > _MAX_CLOCK_DRIFT_SECONDS
             ):
                 raise ValueError(f"device clock uncertainty for {device_id}")
+            observed_forward_drift = max(0.0, device_elapsed - host_elapsed)
+            grant_device_bound = grant_device_epoch + math.ceil(
+                grant_delay + observed_forward_drift
+            )
             to_uninstall = []
             for pkg in extra_packages:
                 dump = self._adb(
@@ -1049,7 +1062,7 @@ class OwnedRecovery:
                     .replace(tzinfo=grant_tz)
                     .timestamp()
                 )
-                if install_ts <= grant_device_epoch:
+                if install_ts <= grant_device_bound:
                     raise ValueError(f"ambiguous or pre-grant install time for {pkg}")
                 to_uninstall.append(pkg)
             for pkg in to_uninstall:
