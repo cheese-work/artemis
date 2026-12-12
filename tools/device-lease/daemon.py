@@ -216,6 +216,7 @@ class ControlServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
             "launch-startup": self.broker.launch_startup,
             "verify-startup": self.broker.verify_startup,
             "maintenance": self.broker.maintenance,
+            "record-adb-restart": self.broker.record_adb_restart,
         }
         if not isinstance(request["op"], str) or request["op"] not in methods:
             raise Refused("invalid_request")
@@ -268,6 +269,21 @@ def main(argv=None):
     maint.add_argument("--timeout", type=float, default=300.0)
     maint.add_argument("--reason")
     maint.add_argument("--owner")
+    watchdog = sub.add_parser(
+        "adb-watchdog",
+        help="owner watchdog: restart shared adb service inside the maintenance barrier",
+    )
+    watchdog.add_argument("--registry", type=Path, required=True)
+    watchdog.add_argument("--state-dir", type=Path, default=DEFAULT_STATE)
+    watchdog.add_argument("--adb-unit", default="artemis-shared-adb.service")
+    watchdog.add_argument("--adb-bin", default="adb")
+    watchdog.add_argument("--systemctl-bin", default="systemctl")
+    watchdog.add_argument("--sysfs-root", type=Path, default=Path("/sys/bus/usb/devices"))
+    watchdog.add_argument("--missing-seconds", type=float, default=120.0)
+    watchdog.add_argument("--retry-seconds", type=float, default=600.0)
+    watchdog.add_argument("--begin-timeout", type=float, default=30.0)
+    watchdog.add_argument("--ready-timeout", type=float, default=10.0)
+    watchdog.add_argument("--force", action="store_true")
     record = sub.add_parser("record-change", help="owner control: journal intent before execution")
     record.add_argument("--lease-id", required=True)
     record.add_argument("--principal", required=True)
@@ -514,6 +530,27 @@ def main(argv=None):
             _owner_file(path)
             args["consent"] = json.loads(path.read_text())
             args["binding"] = {"mode": "managed", "binding_id": args.pop("managed_binding")}
+        if op == "adb-watchdog":
+            if control_socket is None:
+                raise ValueError("adb-watchdog requires --control-socket")
+            from adb_watchdog import run_watchdog
+
+            result = run_watchdog(
+                control_socket=control_socket,
+                registry_path=args["registry"],
+                state_dir=args["state_dir"],
+                adb_unit=args["adb_unit"],
+                adb_bin=args["adb_bin"],
+                systemctl_bin=args["systemctl_bin"],
+                sysfs_root=args["sysfs_root"],
+                missing_seconds=args["missing_seconds"],
+                retry_seconds=args["retry_seconds"],
+                begin_timeout=args["begin_timeout"],
+                ready_timeout=args["ready_timeout"],
+                force=args["force"],
+            )
+            print(json.dumps(result))
+            return result["exit_code"]
         if op in {
             "verify-release",
             "recover-quarantine",

@@ -1128,6 +1128,57 @@ class Broker:
                 except (OSError, sqlite3.Error, Refused):
                     pass
 
+    def record_adb_restart(
+        self,
+        *,
+        owner,
+        unit,
+        old_pid=None,
+        new_pid=None,
+        missing_serials=(),
+        outcome="restarted",
+        reason=None,
+    ):
+        """Leader control plane: record shared-adb restart while holding the maintenance barrier."""
+        self._text(owner, unit, outcome)
+        if reason is not None:
+            self._text(reason)
+        if (old_pid is not None and type(old_pid) is not int) or (
+            new_pid is not None and type(new_pid) is not int
+        ):
+            raise Refused("invalid_request")
+        if not isinstance(missing_serials, (list, tuple)) or any(
+            not isinstance(s, str) or not s.strip() for s in missing_serials
+        ):
+            raise Refused("invalid_request")
+        with self.transaction(allow_audit_failure=True) as (conn, now):
+            current = conn.execute(
+                "SELECT active, owner FROM broker_maintenance WHERE singleton=1"
+            ).fetchone()
+            if current is None or not current["active"] or current["owner"] != owner:
+                raise Refused("maintenance_not_yours")
+            audit.enqueue(
+                conn,
+                "shared_adb_restart",
+                now,
+                agent="control",
+                run_id="control",
+                issue="maintenance",
+                devices=list(missing_serials),
+                unit=unit,
+                old_pid=old_pid,
+                new_pid=new_pid,
+                outcome=outcome,
+                reason=reason,
+            )
+            return {
+                "recorded": True,
+                "unit": unit,
+                "old_pid": old_pid,
+                "new_pid": new_pid,
+                "outcome": outcome,
+            }
+
     @staticmethod
     def _text(*values):
         if any(not isinstance(v, str) or not v.strip() or len(v) > 200 for v in values):
