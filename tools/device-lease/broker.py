@@ -1393,6 +1393,7 @@ class Broker:
                 return
             if (
                 self.draining
+                or self._maintenance_active(conn)
                 or self._admission.unavailable
                 or not self._admission.audit_ok
                 or conn.execute("SELECT 1 FROM broker_reconcile LIMIT 1").fetchone()
@@ -1894,6 +1895,7 @@ class Broker:
                     return
                 if (
                     self.draining
+                    or self._maintenance_active(conn)
                     or self._admission.unavailable
                     or not self._admission.audit_ok
                     or conn.execute("SELECT 1 FROM broker_reconcile LIMIT 1").fetchone()
@@ -2128,6 +2130,7 @@ class Broker:
                 return
             if (
                 self.draining
+                or self._maintenance_active(conn)
                 or self._admission.unavailable
                 or not self._admission.audit_ok
                 or conn.execute("SELECT 1 FROM broker_reconcile LIMIT 1").fetchone()

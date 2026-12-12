@@ -14,7 +14,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools/device-lease"))
-from broker import Broker, Device, DeviceRegistry, Refused
+from broker import Broker, Device, DeviceRegistry, Refused, process_identity
 from compose import FileGuard
 from daemon import BrokerServer, ControlServer
 from device_lease.claims import ClaimLedger
@@ -1098,6 +1098,86 @@ class MaintenanceBarrierTests(unittest.TestCase):
         )
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("--owner", done.stderr)
+
+    def test_acquire_and_claim_skip_snapshot_io_during_maintenance(self):
+        calls = []
+        valid_snapshot = {
+            "packages": {},
+            "settings": {
+                "airplane_mode_on": "0",
+                "wifi_on": "1",
+                "stay_on_while_plugged_in": "0",
+                "screen_brightness": "100",
+                "screen_off_timeout": "60000",
+                "auto_time": "1",
+                "adb_enabled": "1",
+            },
+            "account_count": 0,
+            "forwards": {"forward": {}, "reverse": {}},
+        }
+
+        def fake_snapshot_io(device_id, endpoint):
+            calls.append((device_id, endpoint))
+            return valid_snapshot
+
+        broker = self.new_broker(snapshot_io=fake_snapshot_io)
+        # Queue and park a ticket while device a is busy so we also exercise claim during maintenance.
+        local_binding = process_identity(os.getpid())
+        holder = self.take(
+            broker=broker, device_id="a", binding=local_binding, idempotency_key="snap-hold"
+        )
+        self.refused(
+            "device_busy",
+            lambda: self.take(
+                broker=broker,
+                run_id="waiter-snap",
+                agent_id="waiter",
+                issue_id="CHE-wait-snap",
+                device_id="a",
+                idempotency_key="wait-snap",
+                binding=local_binding,
+            ),
+        )
+        wait_ticket_id = self._ticket_id("CHE-wait-snap")
+        broker.park(
+            ticket_id=wait_ticket_id,
+            principal="agent",
+            agent_id="waiter",
+            issue_id="CHE-wait-snap",
+            run_id="waiter-snap",
+        )
+        broker.release(lease_id=holder["lease_id"], principal="agent", run_id="run-1")
+        broker.recovery(holder["lease_id"], "fencing", "cleaning")
+        broker.recovery(holder["lease_id"], "cleaning", "verifying")
+        broker.verify_release(
+            holder["lease_id"], verifier=broker.leader_id, evidence="clean", passed=True
+        )
+        calls.clear()
+
+        broker.maintenance(action="begin", reason="adb-restart", owner="snap-owner-1")
+        self.refused(
+            "maintenance",
+            lambda: self.take(
+                broker=broker,
+                run_id="run-during-maint",
+                device_id="b",
+                idempotency_key="snap-maint-acq",
+                binding=local_binding,
+            ),
+        )
+        self.refused(
+            "maintenance",
+            lambda: broker.claim(
+                ticket_id=wait_ticket_id,
+                principal="agent",
+                agent_id="waiter",
+                issue_id="CHE-wait-snap",
+                run_id="successor-snap",
+                idempotency_key="snap-maint-claim",
+                binding=local_binding,
+            ),
+        )
+        self.assertEqual(calls, [])
 
     def test_broker_kill_during_drain_wait_and_restart_recovers_with_caller_token(self):
         state_dir = Path(self.temp.name) / "kill-state"
