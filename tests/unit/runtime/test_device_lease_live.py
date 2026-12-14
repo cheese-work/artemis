@@ -254,12 +254,19 @@ class LiveTests(unittest.TestCase):
                 live.pop(identity["pid"])
                 return True
 
+            def fake_adb(_group, _device_id, args, _timeout):
+                if args == ["shell", "settings", "get", "system", "screen_brightness"]:
+                    return "128\n"
+                if args == ["shell", "settings", "get", "global", "stay_on_while_plugged_in"]:
+                    return "3\n"
+                return ""
+
             with (
                 patch.object(adapter, "_daemon_pid", return_value=999),
                 patch.object(adapter, "_descendants", return_value=set()),
                 patch.object(adapter, "_identity", side_effect=lambda pid: live.get(pid)),
                 patch.object(adapter, "_stop", side_effect=stop),
-                patch.object(adapter, "_adb", return_value=""),
+                patch.object(adapter, "_adb", side_effect=fake_adb),
             ):
                 server.broker.maintain()
             reply = daemon.rpc(
