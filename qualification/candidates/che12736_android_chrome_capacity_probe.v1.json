@@ -1,5 +1,5 @@
 {
-  "receipt_version": 2,
+  "receipt_version": 3,
   "issue": "CHE-12736",
   "parent_issue": "CHE-12662",
   "candidate_kind": "testcase",
@@ -13,7 +13,7 @@
     },
     "testcase_source": {
       "path": "qualification/journeys/che12736_android_chrome_capacity_probe.v1.md",
-      "digest_sha256": "edecd45a2f19c645e699f572ae565cedce79d368fb9b47d31b03a26f2a331717"
+      "digest_sha256": "aede7af8c952bdc2ee07b09cef739ef2ea656310b5c2ba77015d7bcb0c068c4f"
     },
     "app_input_source": {
       "issue_attachment_id": "01a2754d-3850-71b9-bacb-40e018a7c6fd",
@@ -24,6 +24,15 @@
       "source_commit": "4a0d61506c1a0b8f57eb2b95882df15c71239fda",
       "user_agent_status": "not observed in read-only receipt; preserve exact automatically detected value at first admitted preflight and record it without editing",
       "package_version_check": "read-only dumpsys package com.android.chrome versionName before and after every attempt; must equal 143.0.7499.109"
+    },
+    "host_validator": {
+      "path": "qualification/tools/validate_che12736_probe.mjs",
+      "digest_sha256": "77e6d72e4f207d550adfa63cd314d711e811a10cf060c2c2e7b0785fd4f3446a",
+      "runtime": "Node v22.23.5 with --experimental-default-type=module",
+      "oracle": "validateReport imported from the digest-verified device-probe-dist.tgz ceilings.js",
+      "self_test": "PASS valid fixture accepted; PASS fixture missing idbWrite rejected",
+      "self_test_command": "node --experimental-default-type=module qualification/tools/validate_che12736_probe.mjs --self-test --ceilings attachments/device-probe/ceilings.js",
+      "actual_report_command": "node --experimental-default-type=module qualification/tools/validate_che12736_probe.mjs --report <exact-host-copy> --expected-sha <visible-#sha> --ua-file <captured-UA-file> --ceilings <extracted-archive>/ceilings.js"
     }
   },
   "assertion_contract": {
@@ -88,17 +97,17 @@
       "clean positive rerun on a fresh origin",
       "deliberate final assertion failure with native exit 1"
     ],
-    "origin_isolation": "fresh unique localhost origin and never-before-used adb reverse port per attempt; no existing Chrome site data inspection or clearing",
+    "origin_isolation": "issue-recorded fresh localhost port per attempt; serial-scoped adb reverse; Chrome Settings UI must clear exact origin and IndexedDB; Sol confirms cleanup capability before access",
     "raw_pwa_json_required_per_attempt": true,
     "cleanup_and_verified_release_required": true,
-    "status": "provisional_revised_pending_two_independent_reviews",
-    "reviewer_status": "both prior reviews requested changes; revised candidate awaits fresh verdicts tied to this head and digest",
+    "status": "revision_3_provisional_pending_fresh_reviews",
+    "reviewer_status": "Sonnet and x99-claude-opus requested changes on revision 2; both must review the same revision 3 head and procedure digest",
     "positive_assertion_counts": {
-      "passed": 7,
+      "passed": 6,
       "failed": 0
     },
     "negative_control_assertion_counts": {
-      "passed": 7,
+      "passed": 6,
       "failed": 1
     },
     "negative_control": "one verify-only false assertion; token must not appear in form fields or visible page; marker and process exit both 1",
@@ -122,7 +131,15 @@
     "tab_recovery": "at most one same-origin Run/resume for each killed phase; preserve tab-killed limit; exclude recovered frame from capacity conclusions; helper/runner kill is INFRA-FAILED",
     "canonical_freeze_input": "first clean positive export proposed to E5; rerun is independent qualification evidence; negative-control export excluded",
     "cleanup": "restore exact helper/settings/timeout pre-state; remove run-owned reverse/server/origin/download only when granted; stop owned work; release every exit; Sol independently verifies release",
-    "probe_status": "NOT-RUN"
+    "probe_status": "NOT-RUN",
+    "visible_assertions": 6,
+    "positive_native_checks": "all checks pass; at least one observed trace assert maps to each of six visible assertions; do not require exact passed count",
+    "negative_control_native_checks": "exactly one failed check names the verify-only token assertion; all other native checks pass; marker and process exit both 1",
+    "port_admission": "fresh port recorded in grant and issue ledger; verify absent from serial-scoped adb reverse --list and prior ledger before use",
+    "awake_time": "screen_off_timeout temporarily set/read back at 20 minutes only with grant; exact prior value restored; block if unavailable",
+    "permissions": "snapshot Chrome storage permission; grant only if explicitly authorized; revoke only permission newly granted by this run",
+    "origin_cleanup": "required exact-origin Chrome Settings UI Clear & reset, including IndexedDB; screenshot exact port before and verify removed/zero storage after; no blanket clearing",
+    "download_cleanup": "pull only exact newly listed report; remove and verify only that exact phone path after both issue attachments read back; grant required"
   },
   "review_scope": {
     "required_reviewers": [
@@ -145,10 +162,10 @@
     "device_access_during_authoring": false,
     "probe_execution_during_authoring": false,
     "execution_allowed_after": [
-      "both independent non-author reviewers approve the exact revised PR head and procedure digest",
-      "fresh Android device squad CHE-9610 grant bound to Luna live run and active exclusive lease",
-      "Sol has explicitly permitted the enumerated device mutations, localhost transport, downloads, evidence and cleanup",
-      "verified unique origins serve the exact pinned artifact"
+      "both independent non-author reviewers approve the exact revision 3 PR head and procedure digest",
+      "fresh Android device squad CHE-9610 grant and active exclusive lease bound to Luna live run",
+      "Sol confirms exact-port origin-data and download cleanup is permitted and verifiable before device access",
+      "grant lists every device mutation, permission, serial-scoped transport, evidence destination and restoration"
     ]
   }
 }

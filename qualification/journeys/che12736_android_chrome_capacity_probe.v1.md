@@ -1,110 +1,153 @@
-# CHE-12736 Android Chrome Capacity Probe — revision 2
+# CHE-12736 Android Chrome Capacity Probe — revision 3
 
-This is a provisional Artemis testcase candidate for CHE-12736 and CHE-12662. It is not execution evidence. The probe is **NOT-RUN**. This revision addresses the findings from x99-claude-sonnet and x99-claude-opus on revision 1.
+This is a provisional Artemis testcase candidate for CHE-12736 and CHE-12662. It is not execution evidence. The probe is **NOT-RUN**. This revision addresses all seven findings from each revision 2 reviewer.
 
-## Pinned inputs and boundaries
+## Pinned inputs
 
-- Artemis repository: `https://github.com/cheese-work/artemis`.
-- Artemis commit: `f9e9d60c17316577196358277a813555ad74f3bf`.
-- Runner references at that commit: `README.md`, `docs/live-run-fixtures.md`, `artemis/interfaces/cli/commands/run.py`, and `artemis/interfaces/cli/assertion_exit.py`.
-- Evidence reference: `qualification/evidence_schema.v1.json`. It describes Gate 1 reconciliation, not this PWA report.
-- Referenced checker adapters: `qualification/tools/checker_verdict_exit.py` and `qualification/tools/checker_negative_control_exit.py`. Their scopes are unrelated; do not execute them for this probe.
-- Probe artifact: attachment `01a2754d-3850-71b9-bacb-40e018a7c6fd`, `device-probe-dist.tgz`, SHA-256 `eed74cc9a8b054ec434d26d4f00610abc8e1bb570c85d22ea5ced47c3259eb52`.
-- Probe source: `tools/device-probe` at `4a0d61506c1a0b8f57eb2b95882df15c71239fda`. The host validator must come from this digest-verified artifact/source.
-- Target: physical X99 SM-A600G, API 29, ABI `armeabi-v7a`, serial `52005dc458d6550f`; Android 10; `ro.board.platform=universal7870`; `MemTotal=2879240 kB`.
-- Read-only Chrome receipt: package `com.android.chrome`, versionName `143.0.7499.109`. The phone's user-agent value was not observed in that receipt.
-- The Artemis assertion contract is `artemis/interfaces/cli/assertion_exit.py` at the pinned commit. Record its digest and the digests for `run.py`, both named checker adapters, and `evidence_schema.v1.json` in the candidate JSON.
+- Artemis repository: `https://github.com/cheese-work/artemis`; commit `f9e9d60c17316577196358277a813555ad74f3bf`.
+- Runner/evidence references at that commit: `README.md`, `docs/live-run-fixtures.md`, `artemis/interfaces/cli/commands/run.py`, `artemis/interfaces/cli/assertion_exit.py`, `qualification/evidence_schema.v1.json`, `qualification/tools/checker_verdict_exit.py`, and `qualification/tools/checker_negative_control_exit.py`.
+- Device probe attachment `01a2754d-3850-71b9-bacb-40e018a7c6fd`, `device-probe-dist.tgz`, SHA-256 `eed74cc9a8b054ec434d26d4f00610abc8e1bb570c85d22ea5ced47c3259eb52`; app source commit `4a0d61506c1a0b8f57eb2b95882df15c71239fda`.
+- Host validator: `qualification/tools/validate_che12736_probe.mjs`, SHA-256 recorded in the candidate JSON. Runtime is exactly Node `v22.23.5`; use `--experimental-default-type=module` to import the archive's compiled ES module `ceilings.js`.
+- Target: physical X99 SM-A600G, API 29, ABI `armeabi-v7a`, serial `52005dc458d6550f`; Android 10; board `universal7870`; `MemTotal=2879240 kB`.
+- Read-only Chrome receipt: package `com.android.chrome`, package versionName `143.0.7499.109`. The phone's user-agent string was not observed in that receipt. Capture and preserve its exact automatically detected value during the first admitted preflight.
+- The existing read-only lease was released and verified. It is not an execution grant. Sol must issue a fresh CHE-9610 grant and active lease bound to Luna's live run before device access. Sol verifies release. No retained device changes are authorized.
 
-The receipt's lease was released and verified. It is not an execution grant. Sol must issue a fresh run-bound CHE-9610 grant and active exclusive lease before any device access. The grant must enumerate the exact serial, all device mutations and reads below, origin transport, evidence destinations, cleanup owner and permitted cleanup. No retained device changes are authorized. Stop on missing or unclear authorization, lease contention, refusal, insufficient remaining lease time, unexpected pre-existing state, or uncertain cleanup.
+## Pre-access admission and run-owned setup
 
-## First-run qualification and attempt outcomes
+The grant must name CHE-12736, X99 `rig`, exact serial, Luna run, active exclusive lease, CHE-9610 window, CHE-12736 and CHE-12662 evidence destinations, cleanup owner, Sol as release verifier, and every read, mutation, transport, permission and cleanup action below. Stop before ADB or Chrome access if any permission is missing, any state is unexpected, or the attempt cannot be isolated and cleaned. Check lease remaining time before each attempt and cleanup; it must cover the ten-minute probe observation, the two-minute #sha wait, evidence copy and cleanup. If not, stop, clean and release; do not extend or wait while holding the phone.
 
-No matching qualification receipt was found for SM-A600G/API 29/`armeabi-v7a`. The set below is first-run qualification for this device class: one clean positive, its clean rerun after verified cleanup, and one deliberate assertion failure. Qualification requires both positive runs to pass the full oracle, the negative control to fail exactly as specified, complete evidence, and verified cleanup/release. Do not call a renderer tab kill a failed attempt by itself: one documented same-origin resume per killed phase is permitted within that attempt. The journal's `tab-killed` limit is retained as the measured outcome. Any metric from the recovered `frame` phase is excluded from recovered capacity conclusions. A kill of the Artemis helper, uiautomator, runner, or host server is `INFRA-FAILED`; it is never a product FAIL or a passing recovery.
+1. Reserve a new port for each attempt. Record the port in the issue-visible grant and run receipt before use. Confirm with `adb -s 52005dc458d6550f reverse --list` that no mapping uses it and with the issue's prior port ledger that no earlier attempt used it. A collision or missing record blocks access.
+2. Start the digest-verified archive on an X99 host server bound to the granted port. Use only serial-scoped transport: `adb -s 52005dc458d6550f reverse tcp:<PORT> tcp:<PORT>`, then open `http://localhost:<PORT>/index.html`. Record server PID, port, archive and served-file digests. A distinct localhost port is a fresh origin and secure context for `crypto.subtle`. Do not install a certificate, use a CA, bypass a warning, reset shared ADB, or touch another endpoint/device.
+3. Before Artemis setup, record only the required helper package versions, `enabled_accessibility_services`, `accessibility_enabled`, `screen_off_timeout`, and Chrome's relevant runtime storage permission state from package-scoped `dumpsys package com.android.chrome`. No personal files or unrelated app data. The grant must permit each exact helper install/enable action, setting write, storage permission grant, download, removal and restoration. Do not overwrite a pre-existing helper version or permission state. Preserve helper memory/process overhead in the receipt.
+4. Set the timeout to 20 minutes only when granted, verify the readback, keep the screen on and the probe in the foreground, and do not manually lock or background the phone. If the exact prior timeout cannot be read and restored, or a granted 20-minute timeout cannot be verified, stop before the attempt. Restore its exact prior value after the attempt.
+5. If Chrome shows a welcome/terms screen, proceed only through required non-account setup. Decline sign-in and sync; deny or dismiss notifications and unrelated permissions. Stop on any required account or unapproved prompt. On **Download JSON**, approve only the exact probe file download. If Chrome requests storage permission, grant only the explicitly authorized Chrome permission, record it, and later revoke it only if it was absent before. Any unapproved prompt blocks the attempt.
+6. Record the package versionName with serial-scoped `adb -s 52005dc458d6550f shell dumpsys package com.android.chrome` immediately before and after every attempt; both must be `143.0.7499.109`. Capture the auto-detected UA text and `os`, `browser`, and `browserVersion` fields at first preflight. Preserve the exact values without typing over them. The Chrome field must identify major 143; the phone UA is not assumed to be `143.0.0.0` until observed. Stop on any other OS/browser/major version.
 
-A positive attempt can PASS only when its pinned Artemis assertions pass, process/marker checks pass, host validation passes, all seven telemetry sections are complete, and cleanup is verified. A page-reported capacity limit can still be a valid measurement when `provenance` is `measured`; retain every limit reason. A missing section, incomplete report, host validation error, failed helper/runner, or uncertain cleanup is `BLOCKED/INCOMPLETE` or `INFRA-FAILED`, never PASS. A completed product assertion failure is FAIL. Do not rerun a failed positive as the qualification rerun.
+## Exact UI fields and fresh-state check
 
-## Admission and preflight
+Use the labels shown by the pinned page or the listed IDs:
 
-1. Read the issue-visible grant and verify it names CHE-12736, X99 `rig`, serial `52005dc458d6550f`, this live Luna run, active exclusive lease, CHE-9610 window, evidence destinations CHE-12736 and CHE-12662, and Sol as release verifier. Confirm remaining lease time before every attempt and every cleanup. It must cover the bounded attempt and cleanup. If not, stop, clean up and release; do not extend the run or start another attempt without a fresh grant.
-2. Verify the archive digest above. Extract it to a run-owned host directory and compare each served file with the archive. Record file hashes, directory, origin and timestamps. Serve the exact files with a run-owned host server on X99. Use `adb reverse tcp:<never-before-used-port> tcp:<same-port>` and `http://localhost:<port>`; Android treats localhost as a secure context for `crypto.subtle`. Each attempt gets a distinct never-before-used port and a fresh origin. The grant must explicitly permit the reverse and server. Never install a CA, bypass a certificate warning, or inspect/clear existing Chrome site data.
-3. Before Artemis setup, record a scoped package snapshot for the required helper packages and the exact values of secure settings `enabled_accessibility_services` and `accessibility_enabled`, plus system setting `screen_off_timeout`. Do not enumerate personal files or unrelated app data. If Artemis needs to install its accessibility helper or uiautomator2 fallback, enable the accessibility service, or change the screen timeout, each action and exact restoration must be listed in the grant. Do not overwrite an unexpected helper version or setting. Keep the helper's memory/process overhead present and disclose it in each report receipt; do not attribute it to the probe's device capacity.
-4. If Chrome presents first-run welcome or terms, proceed only through the required non-account welcome/terms screen. Decline sign-in and sync. Deny or dismiss notification prompts. Do not add an account, enable sync, import data, accept unrelated permissions, or open another site. Stop if Chrome requires an account or an unapproved change.
-5. Record Chrome's read-only package versionName with `dumpsys package com.android.chrome` immediately before and after every attempt. Both must equal `143.0.7499.109`. At the first admitted preflight, capture the page's automatically detected user-agent/browser/OS values without editing them. Record the exact displayed values and screenshot; accept the observed Chrome value only if it identifies major version 143. The expected UA is not pre-assumed: the phone UA remains unobserved until this step. Keep the field's detected value unchanged. If the page does not identify Android 10 and Chrome major 143, stop and record the discrepancy; do not type over an automatic field.
-6. For each attempt create a separate evidence directory and fresh Artemis session/run UUIDs. Record lease remaining time, serial, run, origin/port, package version reads, helper/settings snapshot, and all command lines. Keep Chrome foreground. Temporarily set the screen timeout only if the grant permits it; record and restore the exact prior value. Do not use device-wide stay-awake or change any other setting.
+- **Platform** (`#platform`): `android`.
+- **Exact model (e.g. Google Pixel 3a, iPhone 12)** (`#model`): `SM-A600G`.
+- **Chip (e.g. Snapdragon 670, A14)** (`#chip`): `universal7870`.
+- **Nominal RAM GB** (`#ram`): `3` (overwrite the default `4`).
+- **OS version** (`#os`), **Browser** (`#browser`), **Browser version** (`#browserVersion`): preserve auto-detected values.
+- **This is a physical device (not an emulator or simulator)** (`#physical`): checked.
+- **Launched as an installed home-screen PWA (auto-detected)** (`#standalone`): unchecked.
 
-Enter the exact visible form labels for the device fields: **Model** `SM-A600G`; **Chip** `universal7870`; **RAM (GB)** `3` (the form defaults to 4, so overwrite it); and the **Physical device** control checked. Preserve the automatically detected OS/browser/version fields. Keep the standalone-PWA control unchecked. Before running, require the page's `#verdict` text to equal `Incomplete. Done: none.` and `#log` to be empty. If the UI differs, do not press Reset on an origin with unknown state; stop and use a new unused origin.
+On the initial open, verify/re-enter all manual fields and recheck the automatically populated fields. Before the first Run, require `#verdict` and `#log` to be empty and `#out` to start exactly `Incomplete. Done: none. Press Run / resume.` Do not use Reset to repair an unknown or reused origin. After a crash reopen, re-enter and recheck the manual and auto-detected fields, verify the recovery log names the expected killed phase, and resume without Reset. A mismatch stops the attempt.
 
-## Isolated origin and recovery
+## Pinned positive goal
 
-Each attempt uses its own localhost port and origin. This isolates that origin's localStorage and IndexedDB without touching any prior Chrome data. At the end of each attempt, use only the page's **Reset** control to remove `rmxp-probe-results` and `rmxp-probe-journal` for that run-owned origin, then remove only that origin's storage through Chrome's per-origin site-data UI if the grant permits it. Record the before/after origin state. Do not clear global Chrome data, history, cache, downloads, or other origins. If origin data cannot be removed and verified, stop before the next attempt and report cleanup `NOT-VERIFIED`.
+This entire goal text is fixed and reviewed. Replace only `<PORT>` and `<RUN-ID>` with the values in the grant. Use one Artemis run for this attempt. Every numbered assertion below is a visible page requirement. Trace, recovery, timing, identity binding and report completeness are host-receipt checks, not numbered UI assertions.
 
-Start each phase once. If Chrome kills only the probe tab, reopen the same exact origin and press **Run / resume** once for that killed phase. Never press Run/resume twice for the same phase. Record the kill, `recovered: tab was killed during <phase>` log line, phase, screenshots and `tab-killed` journal limit. This is recovery inside the same attempt, not a rerun. If another kill occurs in that phase, recovery state is ambiguous, or the helper/runner dies, stop that attempt as `INFRA-FAILED` or `BLOCKED/INCOMPLETE`. Artemis must remain passive while the page runs: do not issue actions, screenshots, or polling steps until one terminal wait condition holds: `#verdict` is non-empty, `#out` starts with `Incomplete`, `#log` contains an `error:` line, or the hard timeout of 10 minutes expires. Record which condition ended the wait. Never treat `frame` data from a recovered phase as recovered capacity.
+```text
+Open http://localhost:<PORT>/index.html in Chrome package com.android.chrome on device serial 52005dc458d6550f. Keep the page in the foreground and do not navigate away.
 
-## Pinned Artemis assertion goals
+Before running, observe the RMXP device probe title and the exact page controls. Verify #verdict is empty, #log is empty, and #out begins exactly "Incomplete. Done: none. Press Run / resume." Fill #platform=android, #model=SM-A600G, #chip=universal7870, and #ram=3. Check #physical. Uncheck #standalone. Do not edit #os, #browser, or #browserVersion. Recheck every manual field and checkbox after any page reopen.
 
-Use these exact goals. Each numbered assertion must appear as a distinct item in the Artemis trace plan and have an observed result. Positive runs require exactly 7 passed assertions and 0 failed assertions. The native summary must be complete and its counts must match. Host checks below are mandatory and are not delegated to model judgment.
+Press Run / resume once. Do not interact with the page during measurement. Wait in fixed 60-second chunks with wait_for_delay, then take one page observation after each chunk. Stop observing when #verdict is non-empty, or when #log contains an error: entry and #run is enabled, or at 10 minutes total. Do not use a polling wait_for_text. Record every wait chunk and observation in the host receipt; those actions are not UI assertions.
 
-**Positive goal (used unchanged for both positive attempts):**
+If the probe tab visibly crashes or closes before a terminal result, reopen the same exact http://localhost:<PORT>/index.html in the same Artemis run. Re-enter and recheck all manual and auto-detected fields. Verify the recovery log names the killed phase; do not require the initial fresh-state output after recovery. Press Run / resume once to continue the page's journal recovery, then continue the same 60-second observation schedule. Permit at most one recovery for each killed phase in this attempt. Do not start another artemis run for recovery. Record the recovered phase and tab-killed limit in the host receipt. If the tab crashes again in that phase, the helper/runner dies, or state is unclear, stop this attempt as INFRA-FAILED or BLOCKED/INCOMPLETE.
 
-1. The page title and visible identity identify the RMXP device probe.
-2. The automatically detected OS is Android 10 and the automatically detected browser is Chrome with major version 143; preserve the exact detected version string and do not edit it.
-3. The visible device fields are Model `SM-A600G`, Chip `universal7870`, RAM (GB) `3`, and Physical device checked; standalone-PWA is unchecked.
-4. Before Run/resume, `#verdict` is exactly `Incomplete. Done: none.` and `#log` is empty.
-5. After the run, `#verdict` starts with `valid.` and visibly includes GPU, PCM, fetch/decode concurrency, audio overlap, and frame p95 summary labels. A recovered `frame` phase is excluded from capacity conclusions and is identified as recovered in the receipt.
-6. `#sha` contains exactly 64 lowercase hexadecimal characters after terminal completion.
-7. The trace records the terminal wait condition and screenshots of the visible identity, pre-run state, final `#verdict`, `#sha`, and recovery log when applicable; no assertion reads the large `#out` textarea.
+When #verdict becomes non-empty, record it. For PASS it must start exactly "valid." and contain the literal visible tokens "GPU ", "PCM ", "concurrency ", "overlap ", and "frame p95 ". If #log contains an error: entry while #run is enabled, classify as BLOCKED/INCOMPLETE; do not call it a product failure. If the ten-minute cap expires without either terminal condition, classify BLOCKED/INCOMPLETE.
 
-Do not ask Artemis to assert that it can inspect the full JSON, `provenance`, `heartbeat`, `idbWrite`, or every device field in the report. These values are host-validated from the exact downloaded bytes.
+After a valid verdict, continue passive 60-second wait chunks, with one observation after each, for at most 2 minutes until #sha contains 64 lowercase hexadecimal characters. Do not press Download JSON before #sha is ready. Capture #sha and the visible verdict, then press Download JSON once and approve only this probe file if Chrome asks. Record the exact new download name and finish the run without opening another site.
 
-## Exact host validation and evidence oracle
-
-For every attempt, capture the Downloads listing filtered only to `device-probe-android*` immediately before and after **Download JSON**. Identify the one new file by exact path/name and timestamp. Pull only that file to the attempt evidence directory under the grant's explicit permission. Never copy a pre-existing file or use a wildcard pull. Keep the original phone filename in the receipt. Do not modify the downloaded bytes.
-
-On the host, require all of the following before calling a positive attempt PASS:
-
-- The file SHA-256 equals the page's `#sha` and is recorded alongside the untouched raw file.
-- The JSON parses and `validateReport` from the digest-verified probe build returns zero errors.
-- The report has `provenance: measured`, exact device identity values (model `SM-A600G`, chip `universal7870`, nominal RAM `3`, Android 10/API 29, Chrome detected value recorded at preflight, and physical true), and complete telemetry for all seven sections: `gpu`, `pcm`, `fetchDecode`, `audioOverlap`, `heartbeat`, `idbWrite`, and `frame`. Preserve the raw report's user-agent value without substituting the package version. Preserve every limit reason. `frame` telemetry remains present, but a recovered `frame` result is excluded from recovered capacity conclusions.
-- The raw report hash is bound in a separate identity receipt to this issue, serial `52005dc458d6550f`, Luna run ID, lease ID, attempt/session/run IDs, Chrome package versionName reads, artifact SHA, and the exact raw JSON filename. The application `DeviceInfo` at app commit `4a0d61506c1a0b8f57eb2b95882df15c71239fda` has no serial field; do not claim otherwise or edit the report to add one. E5 must reconcile this separate serial binding with the existing serial requirement before freeze.
-- Artemis process exit agrees with exactly one `ARTEMIS_ASSERTION_EXIT=<n>` marker: positive marker and exit code both 0; control marker and exit code both 1. Require the marker to be the final marker, and reject any `Error cleaning agent`, cleanup exception, traceback, or process exit mismatch, including an exception after the marker. An exit 1 with a positive goal is FAIL. Exit 2, timeout, absent marker, missing trace, failed host validation, missing export, or cleanup error is BLOCKED/INCOMPLETE or INFRA-FAILED, never PASS.
-
-Preserve unedited PWA JSON, Artemis trace, screenshots, stdout/stderr, exact process exit, marker, host validation output and identity receipt. Keep the seven-sections check separate from the Artemis-visible UI assertions. The first clean positive export is E5's proposed freeze input for CHE-12662. The second positive is the independent rerun. Exclude the negative-control export from freeze input.
-
-## Three-attempt qualification set
-
-1. **Clean positive:** use the positive goal on a fresh origin. Include at most one same-origin resume per killed phase under the recovery rules. Complete every host check and cleanup before attempt 2.
-2. **Clean rerun:** only after attempt 1 passes and cleanup is verified, repeat the unchanged positive goal with a new unused origin/port, new session/run UUIDs, and separate raw export and identity receipt. Do not compare noisy metric values for equality. Require the same completeness, identity and assertion contract. Complete cleanup before attempt 3.
-3. **Verify-only negative control:** only after both positive attempts pass and cleanup is verified, repeat the same probe and positive assertions, then add exactly one deliberately false assertion: `The visible page contains MUST_FAIL_CHE12736_<run-id>.` The unique token must not appear in any form field or visible page. Do not type it or alter any expected result. Require exactly 7 passed and 1 failed assertion, with the single failed trace item naming this false assertion and containing observed evidence; the marker and process exit must both be 1. All ordinary host validation and complete telemetry checks still apply. Exit 0 means invalid control; exit 2, incomplete evidence, extra failure, missing token check, or cleanup exception also means invalid control. Preserve its unedited JSON but exclude it from freeze input.
-
-For each attempt, stop before proceeding if the remaining lease cannot cover the attempt and cleanup, if any preflight value is unexpected, if any cleanup is uncertain, or if the origin, helper, setting, transport, or download is not reconciled. Record skipped attempts as `NOT-RUN`. Never wait for review while holding a phone.
-
-## Runner invocation and native evidence
-
-Run only from the pinned Artemis repository after both independent reviews approve the exact candidate and Sol issues a fresh execution grant and active lease bound to Luna's live run. Do not execute during authoring. The launcher must provide `ARTEMIS_DEVICE_LEASE_HANDOFF`; never print, copy into the report, or attach that secret. `--require-lease-handoff` requires the launcher-provided binding and is mandatory.
-
-```bash
-ARTEMIS_TRACES_DIR="<attempt-evidence-dir>" \
-uv run artemis run "<exact positive goal above, or exact positive goal plus the single verify-only negative assertion>" \
-  --profile pro --verification-level final --standalone \
-  --device-serial 52005dc458d6550f --locked-app com.android.chrome \
-  --require-lease-handoff \
-  --assertion-exit --session-id "<fresh-session-uuid>" --run-id "<fresh-run-uuid>" \
-  --output-description "Return observed page identity, each numbered assertion result, terminal wait condition, completed report status, and screenshot/export filenames. Do not report PASS without complete native evidence, matching marker and process exit, and host validation of the exact downloaded JSON."
+Visible assertions:
+1. The visible title and page identity identify the RMXP device probe.
+2. The automatically detected #os is Android 10, #browser is Chrome, and #browserVersion identifies major version 143; preserve the exact detected string.
+3. The visible #platform, #model, #chip, #ram, #physical and #standalone controls match the values specified above.
+4. Before Run / resume, #verdict and #log are empty and #out begins exactly "Incomplete. Done: none. Press Run / resume.".
+5. The completed #verdict starts exactly "valid." and contains the literal tokens "GPU ", "PCM ", "concurrency ", "overlap ", and "frame p95 ".
+6. After terminal completion, #sha contains exactly 64 lowercase hexadecimal characters.
 ```
 
-Do not use `--app-path`; this target is Chrome viewing the pinned PWA, not an APK install. `docs/live-run-fixtures.md` describes an Angular loopback fixture and is not this device testcase. The two checker adapters named above and `qualification/evidence_schema.v1.json` are documented references only; do not run them or fabricate their unrelated evidence fields.
+## Pinned verify-only negative-control goal
 
-## Mutations, cleanup, release, and delivery
+This is a complete, fixed goal independent of the positive-goal text. Replace only `<PORT>` and `<RUN-ID>`. Do not type the token into any field, page, URL, script or app data.
 
-Before the first attempt, the grant and receipt must list the exact proposed run-owned changes and restoration plan:
+```text
+Open http://localhost:<PORT>/index.html in Chrome package com.android.chrome on device serial 52005dc458d6550f. Keep the page in the foreground and do not navigate away.
 
-- **Helper packages and accessibility settings:** snapshot only the required helper package versions and the two named secure settings. Record install/enable actions if required. Restore the exact original settings. Uninstall only helper packages proven absent before the run and installed by this run. Do not overwrite or remove pre-existing packages. If exact restoration is impossible, stop and leave the device unavailable.
-- **Screen timeout:** record the prior `screen_off_timeout`; change it only if explicitly granted; restore the exact prior value after each attempt.
-- **Transport and host server:** record the unique `adb reverse` mapping and serving process. Remove that exact reverse and stop that exact process after each attempt; verify both are gone.
-- **Downloads:** list only matching probe filenames before/after. Pull only the new attempt file. Delete only that exact run-owned phone file after both issues confirm durable attachment, and only when the grant permits it. Otherwise list it as residue with owner and leave release unverified.
-- **Origin data:** use the current origin's Reset button, then remove only that unique run-owned origin's site data if explicitly granted. Verify its storage is gone. Never clear other Chrome data.
-- **Artemis workers and browser:** close only the run-owned Chrome tab and stop only run-owned Artemis/helper processes. Restore settings/packages as above. Capture the broker snapshot diff and reconcile every mutation. No retained changes are authorized.
+Before running, observe the RMXP device probe title and the exact page controls. Verify #verdict is empty, #log is empty, and #out begins exactly "Incomplete. Done: none. Press Run / resume." Fill #platform=android, #model=SM-A600G, #chip=universal7870, and #ram=3. Check #physical. Uncheck #standalone. Do not edit #os, #browser, or #browserVersion. Recheck every manual field and checkbox after any page reopen.
 
-After each attempt, check remaining lease time, collect artifacts, perform and record cleanup, and release promptly if stopping. On every exit—including admission stop, missing binding, positive FAIL, control result, exit 2, timeout, renderer/helper/runner/host crash, uncertain state, and lease expiry—stop owned work, restore changes, release the exact lease and report the outcome. If cleanup is uncertain, mark `NOT-VERIFIED`, keep the phone unavailable, name the recovery owner, and do not start another attempt. Sol independently verifies release; Luna does not claim release verification.
+Press Run / resume once. Do not interact with the page during measurement. Wait in fixed 60-second chunks with wait_for_delay, then take one page observation after each chunk. Stop observing when #verdict is non-empty, or when #log contains an error: entry and #run is enabled, or at 10 minutes total. Do not use a polling wait_for_text. Record every wait chunk and observation in the host receipt; those actions are not UI assertions.
 
-Attach identical unedited JSON exports for all three attempts, identity receipts, Artemis traces, screenshots, exit/host-validation receipts, and cleanup/release receipt to CHE-12736 and CHE-12662. Keep the negative-control export out of freeze input. Read back each attachment on both issues. Include a finding-by-finding response to Sonnet 1–9 and Opus 1–10. The candidate remains provisional and the probe remains **NOT-RUN** until both reviewers approve this exact revision and Sol issues a fresh CHE-9610 grant and active lease. E5 must reconcile the separate serial receipt with the existing serial requirement before freeze.
+If the probe tab visibly crashes or closes before a terminal result, reopen the same exact http://localhost:<PORT>/index.html in the same Artemis run. Re-enter and recheck all manual and auto-detected fields. Verify the recovery log names the killed phase; do not require the initial fresh-state output after recovery. Press Run / resume once to continue the page's journal recovery, then continue the same 60-second observation schedule. Permit at most one recovery for each killed phase in this attempt. Do not start another artemis run for recovery. Record the recovered phase and tab-killed limit in the host receipt. If the tab crashes again in that phase, the helper/runner dies, or state is unclear, stop this attempt as INFRA-FAILED or BLOCKED/INCOMPLETE.
+
+When #verdict becomes non-empty, record it. For ordinary requirements it must start exactly "valid." and contain the literal visible tokens "GPU ", "PCM ", "concurrency ", "overlap ", and "frame p95 ". If #log contains an error: entry while #run is enabled, classify as BLOCKED/INCOMPLETE; do not call it a product failure. If the ten-minute cap expires without either terminal condition, classify BLOCKED/INCOMPLETE.
+
+After a valid verdict, continue passive 60-second wait chunks, with one observation after each, for at most 2 minutes until #sha contains 64 lowercase hexadecimal characters. Do not press Download JSON before #sha is ready. Capture #sha and the visible verdict. Verify, without entering it, that MUST_FAIL_CHE12736_<RUN-ID> is absent from every visible form field and page text. Then press Download JSON once and approve only this probe file if Chrome asks. Record the exact new download name and finish the run without opening another site.
+
+Visible assertions:
+1. The visible title and page identity identify the RMXP device probe.
+2. The automatically detected #os is Android 10, #browser is Chrome, and #browserVersion identifies major version 143; preserve the exact detected string.
+3. The visible #platform, #model, #chip, #ram, #physical and #standalone controls match the values specified above.
+4. Before Run / resume, #verdict and #log are empty and #out begins exactly "Incomplete. Done: none. Press Run / resume.".
+5. The completed #verdict starts exactly "valid." and contains the literal tokens "GPU ", "PCM ", "concurrency ", "overlap ", and "frame p95 ".
+6. After terminal completion, #sha contains exactly 64 lowercase hexadecimal characters.
+7. The visible page or any form field contains the exact token MUST_FAIL_CHE12736_<RUN-ID>.
+```
+
+A control is valid only when the native summary is complete, all ordinary checks pass, and exactly the intended token assertion is the sole failed item. The marker and process exit must both be `1`. A second failed check, missing token check, exit `0`, exit `2`, cleanup error or incomplete evidence invalidates the control.
+
+## Bounded observation, native-check and trace reconciliation
+
+The native runner may create multiple checks for one numbered assertion and may add checks after actions. Do not require `passed` to equal six. Require a complete native summary and observed trace coverage mapping each of the six numbered positive UI requirements to at least one `assert` item. For the control, map all six visible positive assertions and the token verification to observed `assert` items. Reconcile every native check: all checks pass on a positive; on the control, exactly one failed check must identify the token assertion and every other check must pass. A numbered requirement with no observed trace evidence, any unclassified native check, or an unexplained failure blocks qualification. Keep trace/recovery/wait evidence in the host receipt; do not ask the model to assert trace contents or recovery handling from the page.
+
+The page writes `Incomplete...` into `#out` while `#verdict` remains empty. `#sha` is computed asynchronously after the verdict. The goal therefore waits for the actual terminal UI and then for the hash, using bounded fixed-delay observation. No wait condition uses the initially present `#out` text by itself. Do not use `wait_for_text`; its 0.5-second polling adds work during heartbeat and frame measurements.
+
+## Pinned host validator and required demonstration
+
+The checked-in host validator imports `validateReport` from the exact extracted archive `ceilings.js`. It checks the file's raw SHA-256 against the visible `#sha`, parses the JSON, verifies the exact SM-A600G/Android 10/Chrome identity and captured UA, and requires all seven telemetry sections: `gpu`, `pcm`, `fetchDecode`, `audioOverlap`, `heartbeat`, `idbWrite`, and `frame`. It reports PASS only when the archive validator returns zero errors and identity/section checks pass. Its self-test builds one valid synthetic report and one report missing `idbWrite`; it must accept the first and reject the second. Node must be exactly `v22.23.5`. If Node, module loading, the archive validator, a fixture, or output differs, execution is BLOCKED pending repair and review.
+
+Before any execution grant is requested, unpack the pinned archive into a host-only directory and run:
+
+```bash
+node --experimental-default-type=module qualification/tools/validate_che12736_probe.mjs --self-test --ceilings attachments/device-probe/ceilings.js
+```
+
+Expected output:
+
+```text
+PASS: valid fixture accepted by archive validateReport and identity checks
+PASS: rejected fixture refused for missing IndexedDB telemetry
+Oracle: <absolute path to extracted archive>/ceilings.js
+```
+
+For each real downloaded report, save the exact captured UA in a UTF-8 text file and run:
+
+```bash
+node --experimental-default-type=module qualification/tools/validate_che12736_probe.mjs --report <exact-host-copy> --expected-sha <visible-#sha> --ua-file <captured-UA-file> --ceilings <extracted-archive>/ceilings.js
+```
+
+Expected output is one `PASS:` line naming the matching SHA-256 and confirming zero `validateReport` errors, identity match and all seven telemetry sections. Any nonzero exit, missing output, SHA mismatch, identity mismatch, or rejected valid report blocks execution. Pin the script digest, archive digest, Node version and both self-test outputs in the candidate JSON and execution receipt.
+
+For recovery, preserve the journal's `tab-killed` measurement. The page source omits `frame` when recovering a tab killed during `frame`; the host receipt must identify this and exclude recovered frame from capacity conclusions. Require all seven sections in an accepted raw report; if recovery leaves any section missing, the attempt is incomplete and cannot pass.
+
+## Attempt set, identity and evidence
+
+No matching qualification receipt exists for physical SM-A600G/API 29/`armeabi-v7a`. Run: clean positive, clean rerun only after the first positive's cleanup is verified, then the verify-only negative control only after both positives pass and cleanup is verified. Every attempt uses a new port/origin, evidence directory, Artemis session/run UUIDs, and exact package version reads. The first clean positive export is E5's proposed freeze input; the rerun is separate qualification evidence; exclude the control from freeze input.
+
+For every attempt, after the terminal page state and before download, record a scoped Downloads listing of only `device-probe-android*.json` using serial-scoped ADB. After download, take the same listing and identify the one new exact path and filename. Pull only that exact path with `adb -s 52005dc458d6550f pull <exact-device-path> <attempt-host-directory>/`. Never use a wildcard pull, select an older file, or edit/reformat the bytes. Compare its SHA-256 with the visible `#sha`. Preserve all three unedited exports for both CHE-12736 and CHE-12662.
+
+Run host validation on the exact downloaded bytes. Require `provenance: measured`, identity matching the read-only receipt and captured UA, and complete valid telemetry in all seven named sections. Preserve all raw limit reasons. Keep the report's raw userAgent unchanged. App `DeviceInfo` at `4a0d61506c1a0b8f57eb2b95882df15c71239fda` has no serial field. Bind each raw hash separately to serial `52005dc458d6550f`, model, API/ABI, Luna run, lease, window, attempt/session/run IDs, package version reads, port, origin and artifact digest. E5 must reconcile this identity receipt with its serial requirement before freeze.
+
+Preserve native command, marker, process exit, complete test summary, trace, wait schedule, screenshots, raw download, hash, host validator output, identity receipt, origin/port record and cleanup receipt per attempt. Native `ARTEMIS_ASSERTION_EXIT=<n>` and process exit must agree. Any `Error cleaning agent`, cleanup exception, traceback, missing marker, marker mismatch or exception after the marker invalidates the result. Positive marker/exit are both `0`; negative-control marker/exit are both `1`; incomplete native evidence is `2` and is never PASS.
+
+## Permission, cleanup and release
+
+All listed cleanup permissions must be in the grant before device access. Luna owns cleanup on every exit; Sol verifies lease release. No broad Chrome clearing, personal-data access, shared ADB reset, or retained changes.
+
+- **Screen timeout:** restore the exact pre-run `screen_off_timeout` after each attempt and verify the readback.
+- **Helpers/accessibility:** restore the exact prior `enabled_accessibility_services` and `accessibility_enabled` values. Remove only helper packages shown absent before and installed by this run. Never replace/remove pre-existing packages. Reconcile the broker snapshot diff.
+- **Chrome storage permission:** compare the scoped permission snapshot before and after. Revoke only the exact permission newly granted by this run using serial-scoped `adb -s 52005dc458d6550f shell pm revoke com.android.chrome <exact-permission>`. Restore and verify every prior permission state.
+- **Download:** after the exact downloaded file is copied and attached/read back on both issues, remove only its exact device path with serial-scoped `adb -s 52005dc458d6550f shell rm -- <exact-device-path>` and verify that exact path is absent. Do not delete older or unrelated files. If permission to remove and verify the exact file is missing, stop before access.
+- **Origin and IndexedDB:** after preserving evidence and downloading, use Chrome Settings UI for only `http://localhost:<PORT>`: Settings → Site settings → All sites → select the exact origin/port → Clear & reset. This is required; it removes that origin's localStorage, IndexedDB (including `rmxp-device-probe`), and origin data. Capture a screenshot showing the exact origin before clearing and a readback showing the origin removed or its storage at zero afterward. Do not clear all Chrome data or another origin. The grant must authorize this exact UI cleanup. Before admission, Sol must confirm that the current Chrome Settings UI exposes the exact origin/port for this per-origin cleanup. If this cannot be confirmed, block before device access. During cleanup, if the exact port cannot be identified or removal cannot be verified, mark cleanup NOT-VERIFIED and keep the phone unavailable.
+- **Transport/server:** remove only this serial's exact reverse mapping with `adb -s 52005dc458d6550f reverse --remove tcp:<PORT>`, verify it is absent from `reverse --list`, stop only the recorded host server PID, and verify that PID is gone.
+- **Browser/workers:** close only this run's probe tab and stop only this run's Artemis/helper processes. Restore all authorized settings and permissions. Reconcile every mutation and run-owned file in the receipt.
+
+Before each attempt and cleanup, check lease time. On every exit—including admission stop, prompt refusal, positive failure, negative-control result, exit 2, timeout, tab/helper/runner/server crash, uncertain state or lease expiry—stop owned work, restore changes, collect evidence, clean exact downloads and origin data, then release promptly. A failed cleanup is `NOT-VERIFIED`; stop subsequent attempts, leave the phone unavailable and name the recovery owner. Never hold the phone for review.
+
+Attach identical unedited exports for all attempts, identity receipts, Artemis evidence, host validation and cleanup/release receipts to both CHE-12736 and CHE-12662, then read back both issues. The testcase remains provisional and the probe remains **NOT-RUN** until both independent reviewers accept the same revision and Sol issues a fresh CHE-9610 grant and active lease for Luna's run.
