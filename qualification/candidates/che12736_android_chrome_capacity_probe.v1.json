@@ -1,5 +1,5 @@
 {
-  "receipt_version": 3,
+  "receipt_version": 4,
   "issue": "CHE-12736",
   "parent_issue": "CHE-12662",
   "candidate_kind": "testcase",
@@ -13,7 +13,7 @@
     },
     "testcase_source": {
       "path": "qualification/journeys/che12736_android_chrome_capacity_probe.v1.md",
-      "digest_sha256": "aede7af8c952bdc2ee07b09cef739ef2ea656310b5c2ba77015d7bcb0c068c4f"
+      "digest_sha256": "908c803952b85697a4b486aa6bdf93e8fafb0a25ced4702a781b9e3cbc7f58fc"
     },
     "app_input_source": {
       "issue_attachment_id": "01a2754d-3850-71b9-bacb-40e018a7c6fd",
@@ -28,11 +28,11 @@
     "host_validator": {
       "path": "qualification/tools/validate_che12736_probe.mjs",
       "digest_sha256": "77e6d72e4f207d550adfa63cd314d711e811a10cf060c2c2e7b0785fd4f3446a",
-      "runtime": "Node v22.23.5 with --experimental-default-type=module",
+      "runtime": "Node v22.23.5",
       "oracle": "validateReport imported from the digest-verified device-probe-dist.tgz ceilings.js",
-      "self_test": "PASS valid fixture accepted; PASS fixture missing idbWrite rejected",
-      "self_test_command": "node --experimental-default-type=module qualification/tools/validate_che12736_probe.mjs --self-test --ceilings attachments/device-probe/ceilings.js",
-      "actual_report_command": "node --experimental-default-type=module qualification/tools/validate_che12736_probe.mjs --report <exact-host-copy> --expected-sha <visible-#sha> --ua-file <captured-UA-file> --ceilings <extracted-archive>/ceilings.js"
+      "self_test": "PASS: valid fixture accepted by archive validateReport and identity checks\nPASS: rejected fixture refused for missing IndexedDB telemetry\nOracle: /mnt/ssd2/multica_workspaces/cheese-work-a2f69b0ef843/che-12736-4962c0914fa2/workdir/artemis/attachments/device-probe/ceilings.js",
+      "self_test_command": "node qualification/tools/validate_che12736_probe.mjs --self-test --ceilings attachments/device-probe/ceilings.js",
+      "actual_report_command": "node qualification/tools/validate_che12736_probe.mjs --report <exact-host-copy> --expected-sha <visible-#sha> --ua-file <captured-UA-file> --ceilings <extracted-archive>/ceilings.js"
     }
   },
   "assertion_contract": {
@@ -93,24 +93,16 @@
   "qualification": {
     "matching_class_receipt_found": false,
     "required_attempts": [
-      "clean positive pass",
-      "clean positive rerun on a fresh origin",
-      "deliberate final assertion failure with native exit 1"
+      "clean positive pass (fresh Luna run/window/claim/lease)",
+      "clean positive rerun on a fresh origin after Sol verifies prior release",
+      "deliberate final assertion failure with native exit 1 after both positives pass"
     ],
-    "origin_isolation": "issue-recorded fresh localhost port per attempt; serial-scoped adb reverse; Chrome Settings UI must clear exact origin and IndexedDB; Sol confirms cleanup capability before access",
+    "origin_isolation": "per attempt capture filtered localhost baseline in pinned Chrome Settings preflight before opening the probe; any entry or uncertainty stops and releases; clear only exact, demonstrably run-owned attempt origin and IndexedDB using pinned cleanup goal",
     "raw_pwa_json_required_per_attempt": true,
     "cleanup_and_verified_release_required": true,
-    "status": "revision_3_provisional_pending_fresh_reviews",
-    "reviewer_status": "Sonnet and x99-claude-opus requested changes on revision 2; both must review the same revision 3 head and procedure digest",
-    "positive_assertion_counts": {
-      "passed": 6,
-      "failed": 0
-    },
-    "negative_control_assertion_counts": {
-      "passed": 6,
-      "failed": 1
-    },
-    "negative_control": "one verify-only false assertion; token must not appear in form fields or visible page; marker and process exit both 1",
+    "status": "revision_4_provisional_pending_fresh_reviews",
+    "reviewer_status": "Both reviewers requested changes on revision 3; both must independently review and approve the exact same revision 4 head and procedure digest",
+    "negative_control": "one verify-only false assertion; token must not appear in form fields or visible page; marker and process exit both 1; any duplicate or retry download invalidates the attempt and cannot be substituted",
     "telemetry_sections": [
       "gpu",
       "pcm",
@@ -138,8 +130,23 @@
     "port_admission": "fresh port recorded in grant and issue ledger; verify absent from serial-scoped adb reverse --list and prior ledger before use",
     "awake_time": "screen_off_timeout temporarily set/read back at 20 minutes only with grant; exact prior value restored; block if unavailable",
     "permissions": "snapshot Chrome storage permission; grant only if explicitly authorized; revoke only permission newly granted by this run",
-    "origin_cleanup": "required exact-origin Chrome Settings UI Clear & reset, including IndexedDB; screenshot exact port before and verify removed/zero storage after; no blanket clearing",
-    "download_cleanup": "pull only exact newly listed report; remove and verify only that exact phone path after both issue attachments read back; grant required"
+    "origin_cleanup": "pinned preflight and cleanup goals run by Luna under each grant; baseline filtered localhost list must be empty; exact target checked before Clear & reset; verify origin and IndexedDB removal; grouped localhost data only if baseline empty and all affected data is demonstrably run-owned; ambiguity means NOT-VERIFIED and phone unavailable",
+    "download_cleanup": "copy exact newly listed report; after durable host copy SHA-256 matches visible #sha, remove and verify only the exact granted phone path; attach/read back unedited copies to both issues after release",
+    "positive_visible_assertion_counts": {
+      "numbered_assertions": 6,
+      "expected_failures": 0,
+      "native_check_total": "not fixed; all native checks must pass and trace must cover each numbered assertion"
+    },
+    "negative_control_visible_assertion_counts": {
+      "numbered_assertions": 7,
+      "expected_failures": 1,
+      "native_check_total": "not fixed; exactly the intended token assertion fails and all other native checks pass"
+    },
+    "per_attempt_admission": "one fresh Luna run, CHE-9610 window (45 minutes), exclusive claim and lease (40 minutes) per attempt on serial 52005dc458d6550f and same reviewed revision; check actual remaining time against setup, up to 12 minutes observation, evidence and cleanup plus five-minute release reserve; no extension; Sol verifies release before next grant",
+    "ua_observation": "both goals capture visible #ua directly before Run; require Android 10 and Chrome/143.; preserve exact value and derive --ua-file from the independent observation, never the report",
+    "control_duplicate_downloads": "any duplicate/retry JSON download invalidates the control attempt; do not substitute files",
+    "cleanup_goal": "Luna performs the pinned exact-target Chrome Settings UI cleanup and verifies IndexedDB; Sol independently verifies lease release",
+    "self_test_expected_output": "PASS: valid fixture accepted by archive validateReport and identity checks\nPASS: rejected fixture refused for missing IndexedDB telemetry\nOracle: /mnt/ssd2/multica_workspaces/cheese-work-a2f69b0ef843/che-12736-4962c0914fa2/workdir/artemis/attachments/device-probe/ceilings.js"
   },
   "review_scope": {
     "required_reviewers": [
@@ -162,9 +169,9 @@
     "device_access_during_authoring": false,
     "probe_execution_during_authoring": false,
     "execution_allowed_after": [
-      "both independent non-author reviewers approve the exact revision 3 PR head and procedure digest",
-      "fresh Android device squad CHE-9610 grant and active exclusive lease bound to Luna live run",
-      "Sol confirms exact-port origin-data and download cleanup is permitted and verifiable before device access",
+      "both independent non-author reviewers approve the exact revision 4 PR head and procedure digest",
+      "fresh Android device squad CHE-9610 grant, 45-minute window, and 40-minute active exclusive lease bound to each Luna live run on serial 52005dc458d6550f",
+      "Luna completes the pinned preflight in the first granted run; any pre-existing localhost entry or uncertainty stops and releases before opening probe",
       "grant lists every device mutation, permission, serial-scoped transport, evidence destination and restoration"
     ]
   }
