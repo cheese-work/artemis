@@ -1602,6 +1602,56 @@ class AutocleanRunEndedTests(unittest.TestCase):
                 self.assertEqual(q["state"], "quarantine")
                 self.assertEqual(q["check_name"], "quiescence")
 
+    def test_9_missing_snapshot_row_keeps_fencing_without_signaling_live_root(self):
+        proc = self._spawn_root()
+        binding, _, _ = self._write_managed_binding(proc, binding_id="f" * 64, run_id="run-nosnap")
+        group = self._acquire_rig(
+            binding=binding, run_id="run-nosnap", idempotency_key="take-nosnap"
+        )
+
+        with sqlite3.connect(self.path) as conn:
+            conn.execute("DELETE FROM broker_snapshots WHERE lease_id=?", (group["lease_id"],))
+
+        self.broker.release(lease_id=group["lease_id"], principal="agent", run_id="run-nosnap")
+        with (
+            patch.object(
+                self.recovery,
+                "_stop",
+                side_effect=AssertionError("must not signal live root"),
+            ),
+            patch.object(
+                self.recovery,
+                "fence",
+                side_effect=AssertionError("must wait while root alive even without snapshot"),
+            ),
+        ):
+            self.broker.maintain()
+
+        self.assertIsNone(proc.poll())
+        status = self.broker.status(
+            lease_id=group["lease_id"], principal="agent", run_id="run-nosnap"
+        )
+        self.assertEqual(status["state"], "fencing")
+
+        with sqlite3.connect(self.path) as conn:
+            step = conn.execute(
+                "SELECT step, result FROM broker_fence_steps WHERE lease_id=? ORDER BY seq DESC LIMIT 1",
+                (group["lease_id"],),
+            ).fetchone()
+        self.assertEqual(step, ("run_ended", "alive"))
+
+        self.now = group["expires_at"] + 900
+        with patch.object(
+            self.recovery,
+            "_stop",
+            side_effect=AssertionError("must not signal live root on quiescence timeout"),
+        ):
+            self.broker.maintain()
+        self.assertIsNone(proc.poll())
+        q = self.broker.status(lease_id=group["lease_id"], principal="agent", run_id="run-nosnap")
+        self.assertEqual(q["state"], "quarantine")
+        self.assertEqual(q["check_name"], "quiescence")
+
 
 class AutocleanCleanupTests(unittest.TestCase):
     def setUp(self):

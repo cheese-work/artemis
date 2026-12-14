@@ -198,7 +198,7 @@ def recover_pending(broker):
                     or (identity_row is None and has_snapshot)
                 )
             )
-            if state == "fencing" and has_snapshot and grant_scoped:
+            if state == "fencing" and grant_scoped:
                 identity = (
                     {
                         "pid": identity_row[0],
