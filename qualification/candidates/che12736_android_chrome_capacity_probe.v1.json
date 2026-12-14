@@ -1,5 +1,5 @@
 {
-  "receipt_version": 1,
+  "receipt_version": 2,
   "issue": "CHE-12736",
   "parent_issue": "CHE-12662",
   "candidate_kind": "testcase",
@@ -7,18 +7,23 @@
     "runner_source": {
       "repository": "https://github.com/cheese-work/artemis",
       "commit_sha": "f9e9d60c17316577196358277a813555ad74f3bf",
-      "identity": "ARTEMIS CLI via uv run artemis run"
+      "identity": "ARTEMIS CLI via uv run artemis run",
+      "run_py_path": "artemis/interfaces/cli/commands/run.py",
+      "run_py_digest_sha256": "fb62395fc3b7f8b6aade5457e0f3c344f316e30a44bcd74c7019cb758f370efc"
     },
     "testcase_source": {
       "path": "qualification/journeys/che12736_android_chrome_capacity_probe.v1.md",
-      "digest_sha256": "7f1469c3ee7c73edc09a96edc6cee0b19db19c805f22a9f113df1357c20e201a"
+      "digest_sha256": "edecd45a2f19c645e699f572ae565cedce79d368fb9b47d31b03a26f2a331717"
     },
     "app_input_source": {
       "issue_attachment_id": "01a2754d-3850-71b9-bacb-40e018a7c6fd",
       "filename": "device-probe-dist.tgz",
       "digest_sha256": "eed74cc9a8b054ec434d26d4f00610abc8e1bb570c85d22ea5ced47c3259eb52",
       "locked_package": "com.android.chrome",
-      "locked_version": "143.0.7499.109"
+      "locked_version": "143.0.7499.109",
+      "source_commit": "4a0d61506c1a0b8f57eb2b95882df15c71239fda",
+      "user_agent_status": "not observed in read-only receipt; preserve exact automatically detected value at first admitted preflight and record it without editing",
+      "package_version_check": "read-only dumpsys package com.android.chrome versionName before and after every attempt; must equal 143.0.7499.109"
     }
   },
   "assertion_contract": {
@@ -83,9 +88,41 @@
       "clean positive rerun on a fresh origin",
       "deliberate final assertion failure with native exit 1"
     ],
-    "origin_isolation": "fresh HTTPS origin per attempt; do not clear or inspect existing Chrome site data",
+    "origin_isolation": "fresh unique localhost origin and never-before-used adb reverse port per attempt; no existing Chrome site data inspection or clearing",
     "raw_pwa_json_required_per_attempt": true,
-    "cleanup_and_verified_release_required": true
+    "cleanup_and_verified_release_required": true,
+    "status": "provisional_revised_pending_two_independent_reviews",
+    "reviewer_status": "both prior reviews requested changes; revised candidate awaits fresh verdicts tied to this head and digest",
+    "positive_assertion_counts": {
+      "passed": 7,
+      "failed": 0
+    },
+    "negative_control_assertion_counts": {
+      "passed": 7,
+      "failed": 1
+    },
+    "negative_control": "one verify-only false assertion; token must not appear in form fields or visible page; marker and process exit both 1",
+    "telemetry_sections": [
+      "gpu",
+      "pcm",
+      "fetchDecode",
+      "audioOverlap",
+      "heartbeat",
+      "idbWrite",
+      "frame"
+    ],
+    "host_validation": [
+      "exact new download only",
+      "download SHA-256 equals visible #sha",
+      "validateReport returns zero errors",
+      "device identity matches receipt",
+      "all seven telemetry sections complete",
+      "separate serial/run/lease identity receipt"
+    ],
+    "tab_recovery": "at most one same-origin Run/resume for each killed phase; preserve tab-killed limit; exclude recovered frame from capacity conclusions; helper/runner kill is INFRA-FAILED",
+    "canonical_freeze_input": "first clean positive export proposed to E5; rerun is independent qualification evidence; negative-control export excluded",
+    "cleanup": "restore exact helper/settings/timeout pre-state; remove run-owned reverse/server/origin/download only when granted; stop owned work; release every exit; Sol independently verifies release",
+    "probe_status": "NOT-RUN"
   },
   "review_scope": {
     "required_reviewers": [
@@ -94,22 +131,24 @@
         "agent_id": "75eed3bd-33c6-42f5-b612-cf0f03b8879a"
       },
       {
-        "name": "mbp-claude-opus",
-        "agent_id": "a9ec41c3-48f3-4d5a-9d8d-41a6ad5f4480"
+        "name": "x99-claude-opus",
+        "agent_id": "5029c4e4-f11c-4d16-9936-934b5666ddcd"
       }
     ],
     "same_revision_required": true,
     "must_precede_execution_grant": true,
-    "scope_path": "qualification/journeys/che12736_android_chrome_capacity_probe.v1.md"
+    "scope_path": "qualification/journeys/che12736_android_chrome_capacity_probe.v1.md",
+    "verdicts_required": 2
   },
   "execution_boundary": {
     "authoring_only": true,
     "device_access_during_authoring": false,
     "probe_execution_during_authoring": false,
     "execution_allowed_after": [
-      "both independent non-author reviewers accept this exact candidate revision",
-      "fresh Android device squad run-bound grant and active exclusive lease",
-      "verified isolated HTTPS origins serving the exact pinned artifact"
+      "both independent non-author reviewers approve the exact revised PR head and procedure digest",
+      "fresh Android device squad CHE-9610 grant bound to Luna live run and active exclusive lease",
+      "Sol has explicitly permitted the enumerated device mutations, localhost transport, downloads, evidence and cleanup",
+      "verified unique origins serve the exact pinned artifact"
     ]
   }
 }
