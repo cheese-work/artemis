@@ -1047,6 +1047,235 @@ sys.exit(2)
         )
         self.assertEqual(acq["state"], "active")
 
+    # --- CHE-12525 review round 3 (E5 Reviewer, a11724bb) regressions ---
+
+    def _start_draining_maintenance(self, owner):
+        """Acquire a lease and start maintenance begin(owner) in a thread while it drains."""
+        lease = self.broker.acquire(
+            principal="holder",
+            run_id=f"active-{owner}",
+            purpose="CHE-drain",
+            pool="rig",
+            device_id="rig-2",
+            ttl=300,
+            idempotency_key=f"drain-{owner}",
+            binding={"mode": "remote"},
+        )
+        outcome = {}
+        done = threading.Event()
+
+        def call_begin():
+            try:
+                outcome["resp"] = rpc(
+                    self.ctrl_sock,
+                    {
+                        "op": "maintenance",
+                        "args": {"action": "begin", "timeout": 5.0, "owner": owner},
+                    },
+                )
+            except BaseException as exc:  # pragma: no cover - test helper capture
+                outcome["error"] = exc
+            finally:
+                done.set()
+
+        thread = threading.Thread(target=call_begin, daemon=True)
+        thread.start()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            with sqlite3.connect(self.db_path) as conn:
+                row = conn.execute(
+                    "SELECT active, owner FROM broker_maintenance WHERE singleton=1"
+                ).fetchone()
+            if row == (1, owner):
+                break
+            time.sleep(0.01)
+        else:
+            raise AssertionError(f"draining maintenance for {owner} never became active")
+        self.assertFalse(done.is_set())
+        return lease, thread, done, outcome
+
+    def _finish_lease(self, lease, run_id):
+        self.broker.release(lease_id=lease["lease_id"], principal="holder", run_id=run_id)
+        self.broker.recovery(lease["lease_id"], "fencing", "cleaning")
+        self.broker.recovery(lease["lease_id"], "cleaning", "verifying")
+        self.broker.verify_release(
+            lease["lease_id"], verifier=self.broker.leader_id, evidence="clean", passed=True
+        )
+
+    def test_owner_change_while_group_active_never_restarts_adb(self):
+        self._plug_usb("rig-1")
+        self._plug_usb("rig-2")
+        self._update_adb_state(restore_on_restart=[("rig-1", "device")])
+        unready = self._run_watchdog(force=True)
+        self.assertEqual(unready["outcome"], "restart_unready")
+        self.assertEqual(len(self._systemctl_events()), 1)
+
+        saved = json.loads((self.state_dir / "adb-watchdog-state.json").read_text())
+        old_owner = saved["barrier"]["owner"]
+        ended = rpc(
+            self.ctrl_sock, {"op": "maintenance", "args": {"action": "end", "owner": old_owner}}
+        )
+        self.assertFalse(ended["active"])
+
+        lease, thread, done, outcome = self._start_draining_maintenance("other-owner")
+        try:
+            self._update_adb_state(adb_calls=[])
+            self.now += 601.0
+            res = self._run_watchdog()
+            self.assertEqual(res["action"], "barrier_failed")
+            self.assertEqual(res["code"], "maintenance_not_yours")
+            self.assertEqual(res["exit_code"], 1)
+            self.assertEqual(len(self._systemctl_events()), 1)
+            self.assertEqual(self._adb_calls(), [])
+            saved_after = json.loads((self.state_dir / "adb-watchdog-state.json").read_text())
+            self.assertIsNone(saved_after["barrier"])
+        finally:
+            self._finish_lease(lease, "active-other-owner")
+            self.assertTrue(done.wait(3.0))
+            thread.join(timeout=2.0)
+        self.assertNotIn("error", outcome)
+        self.assertTrue(outcome["resp"]["active"])
+        rpc(
+            self.ctrl_sock, {"op": "maintenance", "args": {"action": "end", "owner": "other-owner"}}
+        )
+
+    def test_check_to_restart_ownership_race_never_restarts_adb(self):
+        import adb_watchdog
+
+        self._plug_usb("rig-1")
+        self._plug_usb("rig-2")
+        self._update_adb_state(restore_on_restart=[("rig-1", "device")])
+        unready = self._run_watchdog(force=True)
+        self.assertEqual(unready["outcome"], "restart_unready")
+        self.assertEqual(len(self._systemctl_events()), 1)
+
+        saved = json.loads((self.state_dir / "adb-watchdog-state.json").read_text())
+        old_owner = saved["barrier"]["owner"]
+        real_check_ready = adb_watchdog._check_ready
+        raced = {}
+
+        def racing_check_ready(*args, **kwargs):
+            result = real_check_ready(*args, **kwargs)
+            if not raced:
+                ended = rpc(
+                    self.ctrl_sock,
+                    {"op": "maintenance", "args": {"action": "end", "owner": old_owner}},
+                )
+                self.assertFalse(ended["active"])
+                raced["drain"] = self._start_draining_maintenance("race-owner")
+            return result
+
+        self.now += 601.0
+        with mock.patch.object(adb_watchdog, "_check_ready", side_effect=racing_check_ready):
+            res = self._run_watchdog()
+        lease, thread, done, outcome = raced["drain"]
+        try:
+            self.assertEqual(res["action"], "barrier_failed")
+            self.assertEqual(res["code"], "maintenance_not_yours")
+            self.assertEqual(res["exit_code"], 1)
+            self.assertEqual(len(self._systemctl_events()), 1)
+            saved_after = json.loads((self.state_dir / "adb-watchdog-state.json").read_text())
+            self.assertIsNone(saved_after["barrier"])
+        finally:
+            self._finish_lease(lease, "active-race-owner")
+            self.assertTrue(done.wait(3.0))
+            thread.join(timeout=2.0)
+        self.assertNotIn("error", outcome)
+        self.assertTrue(outcome["resp"]["active"])
+        rpc(self.ctrl_sock, {"op": "maintenance", "args": {"action": "end", "owner": "race-owner"}})
+
+    def test_undrained_same_owner_barrier_never_restarts_adb(self):
+        self._plug_usb("rig-1")
+        self._plug_usb("rig-2")
+        self._update_adb_state(restore_on_restart=[("rig-1", "device")])
+        unready = self._run_watchdog(force=True)
+        self.assertEqual(unready["outcome"], "restart_unready")
+        self.assertEqual(len(self._systemctl_events()), 1)
+
+        saved = json.loads((self.state_dir / "adb-watchdog-state.json").read_text())
+        same_owner = saved["barrier"]["owner"]
+        ended = rpc(
+            self.ctrl_sock, {"op": "maintenance", "args": {"action": "end", "owner": same_owner}}
+        )
+        self.assertFalse(ended["active"])
+
+        lease, thread, done, outcome = self._start_draining_maintenance(same_owner)
+        try:
+            self.now += 601.0
+            res = self._run_watchdog()
+            self.assertEqual(res["action"], "barrier_held")
+            self.assertEqual(res["reason"], "drain_pending")
+            self.assertEqual(res["exit_code"], 1)
+            self.assertEqual(len(self._systemctl_events()), 1)
+        finally:
+            self._finish_lease(lease, f"active-{same_owner}")
+            self.assertTrue(done.wait(3.0))
+            thread.join(timeout=2.0)
+        self.assertNotIn("error", outcome)
+        self.assertTrue(outcome["resp"]["active"])
+
+        # Once drained, the next tick proceeds with recovery restart and ends the barrier.
+        self._update_adb_state(restore_on_restart=[("rig-1", "device"), ("rig-2", "device")])
+        res2 = self._run_watchdog()
+        self.assertEqual(res2["action"], "restarted")
+        self.assertFalse(self._maintenance_active())
+
+    def test_rotate_lost_response_reconciles_without_losing_barrier(self):
+        self._plug_usb("rig-1")
+        self._plug_usb("rig-2")
+        self._update_adb_state(restore_on_restart=[("rig-1", "device")])
+        unready = self._run_watchdog(force=True)
+        self.assertEqual(unready["outcome"], "restart_unready")
+
+        self.now += 601.0
+        faults = {("maintenance", "rotate"): [self._commit_then_raise(TimeoutError("lost rotate"))]}
+        with self._rpc_with_faults(faults):
+            res = self._run_watchdog()
+        self.assertEqual(res["action"], "barrier_held")
+        self.assertEqual(res["exit_code"], 1)
+        self.assertEqual(len(self._systemctl_events()), 1)
+        self.assertTrue(self._maintenance_active())
+        saved = json.loads((self.state_dir / "adb-watchdog-state.json").read_text())
+        self.assertIsNotNone(saved["barrier"]["pending_owner"])
+
+        self._update_adb_state(restore_on_restart=[("rig-1", "device"), ("rig-2", "device")])
+        self.now += 60.0
+        res2 = self._run_watchdog()
+        self.assertEqual(res2["action"], "restarted")
+        self.assertEqual(len(self._systemctl_events()), 2)
+        self.assertFalse(self._maintenance_active())
+
+    def test_maintenance_status_and_rotate_enforce_owner_and_drain(self):
+        self.broker.maintenance(action="begin", timeout=0, reason="test", owner="owner-a")
+        plain = self.broker.maintenance(action="status")
+        self.assertTrue(plain["active"])
+        self.assertNotIn("owner", plain)
+
+        mine = self.broker.maintenance(action="status", owner="owner-a")
+        self.assertTrue(mine["active"])
+        self.assertTrue(mine["yours"])
+        self.assertTrue(mine["drained"])
+        self.assertNotIn("owner", mine)
+
+        other = self.broker.maintenance(action="status", owner="owner-b")
+        self.assertTrue(other["active"])
+        self.assertFalse(other["yours"])
+        self.assertTrue(other["drained"])
+        self.assertNotIn("owner", other)
+
+        with self.assertRaises(Refused) as ctx:
+            self.broker.maintenance(action="rotate", owner="owner-b", next_owner="owner-c")
+        self.assertEqual(ctx.exception.code, "maintenance_not_yours")
+
+        rotated = self.broker.maintenance(action="rotate", owner="owner-a", next_owner="owner-c")
+        self.assertTrue(rotated["active"])
+        self.assertTrue(rotated["drained"])
+        with self.assertRaises(Refused) as ctx:
+            self.broker.maintenance(action="end", owner="owner-a")
+        self.assertEqual(ctx.exception.code, "maintenance_not_yours")
+        ended = self.broker.maintenance(action="end", owner="owner-c")
+        self.assertFalse(ended["active"])
+
 
 if __name__ == "__main__":
     unittest.main()

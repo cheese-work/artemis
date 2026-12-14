@@ -1,5 +1,6 @@
 """1-min shared-adb watchdog that restarts only inside the broker maintenance barrier."""
 
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -64,12 +65,16 @@ def _clean_barrier(raw):
     expected_present = [
         s for s in raw.get("expected_present", []) if isinstance(s, str) and s.strip()
     ]
+    pending_owner = raw.get("pending_owner")
     adb_unit = raw.get("adb_unit")
     reason = raw.get("reason")
     return {
         "owner": owner,
         # False: intent persisted before `maintenance begin`; the broker may or may not hold it.
         "confirmed": raw.get("confirmed", True) is not False,
+        "pending_owner": (
+            pending_owner if isinstance(pending_owner, str) and pending_owner.strip() else None
+        ),
         "adb_unit": adb_unit
         if isinstance(adb_unit, str) and adb_unit.strip()
         else DEFAULT_ADB_UNIT,
@@ -77,6 +82,10 @@ def _clean_barrier(raw):
         "expected_present": sorted(set(expected_present)),
         "reason": reason if isinstance(reason, str) and reason.strip() else "adb-watchdog:recover",
     }
+
+
+def _new_owner():
+    return f"adb-watchdog-{os.getpid()}-{uuid.uuid4().hex[:12]}"
 
 
 def _clean_audit(raw):
@@ -280,6 +289,110 @@ def _reconcile_unconfirmed(control_socket, state_path, state):
     }
 
 
+def _reconcile_rotate(control_socket, state_path, state):
+    """Reconcile an interrupted barrier-owner rotation before reading or restarting."""
+    barrier = state.get("barrier")
+    if barrier is None or not barrier.get("pending_owner"):
+        return None
+    old_owner = barrier["owner"]
+    next_owner = barrier["pending_owner"]
+    try:
+        next_status = rpc(
+            control_socket,
+            {"op": "maintenance", "args": {"action": "status", "owner": next_owner}},
+            timeout=15,
+        )
+        if next_status.get("yours"):
+            barrier["owner"] = next_owner
+            barrier["pending_owner"] = None
+            _save_state(state_path, state)
+            return None
+        if not next_status.get("active"):
+            state["barrier"] = None
+            state["retry_after"] = None
+            _save_state(state_path, state)
+            return None
+        old_status = rpc(
+            control_socket,
+            {"op": "maintenance", "args": {"action": "status", "owner": old_owner}},
+            timeout=15,
+        )
+    except (OSError, ValueError, TimeoutError) as exc:
+        print(f"adb-watchdog: maintenance rotate reconcile failed: {exc}", file=sys.stderr)
+        return {
+            "action": "barrier_held",
+            "reason": "control_unavailable",
+            "owner": old_owner,
+            "barrier_held": True,
+            "exit_code": 1,
+        }
+    if old_status.get("yours"):
+        barrier["pending_owner"] = None
+        _save_state(state_path, state)
+        return None
+    state["barrier"] = None
+    state["retry_after"] = None
+    _save_state(state_path, state)
+    return {
+        "action": "barrier_failed",
+        "code": "maintenance_not_yours",
+        "unit": barrier["adb_unit"],
+        "exit_code": 1,
+    }
+
+
+def _rotate_for_restart(control_socket, state_path, state, adb_unit):
+    """Atomically verify ownership and drain, and rotate owner token before a recovery restart."""
+    barrier = state["barrier"]
+    owner = barrier["owner"]
+    next_owner = _new_owner()
+    barrier["pending_owner"] = next_owner
+    _save_state(state_path, state)
+    try:
+        rot = rpc(
+            control_socket,
+            {
+                "op": "maintenance",
+                "args": {"action": "rotate", "owner": owner, "next_owner": next_owner},
+            },
+            timeout=15,
+        )
+    except (OSError, ValueError, TimeoutError) as exc:
+        print(f"adb-watchdog: maintenance rotate failed: {exc}", file=sys.stderr)
+        return None, {
+            "action": "barrier_held",
+            "reason": "control_unavailable",
+            "owner": owner,
+            "barrier_held": True,
+            "exit_code": 1,
+        }
+    if "code" in rot:
+        barrier["pending_owner"] = None
+        code = rot["code"]
+        if code == "maintenance_not_yours":
+            state["barrier"] = None
+            state["retry_after"] = None
+            _save_state(state_path, state)
+            return None, {
+                "action": "barrier_failed",
+                "code": "maintenance_not_yours",
+                "unit": adb_unit,
+                "exit_code": 1,
+            }
+        _save_state(state_path, state)
+        return None, {
+            "action": "barrier_held",
+            "reason": "drain_pending" if code == "maintenance_draining" else code,
+            "owner": owner,
+            "barrier_held": True,
+            "exit_code": 1,
+        }
+    barrier["owner"] = next_owner
+    barrier["pending_owner"] = None
+    _save_state(state_path, state)
+    return next_owner, None
+
+
 def _check_ready(systemctl_bin, adb_unit, adb_bin, rig_serials, expected_ready, expected_present):
     # Probe only a confirmed-active managed unit: `adb devices` auto-starts an unmanaged server.
     if _unit_active_state(systemctl_bin, adb_unit) != "active":
@@ -473,6 +586,45 @@ def run_watchdog(
 ):
     control_socket = Path(control_socket)
     state_dir = Path(state_dir)
+    state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock_fd = os.open(
+        str(state_dir / "adb-watchdog.lock"), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600
+    )
+    with os.fdopen(lock_fd, "a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _run_watchdog_locked(
+            control_socket=control_socket,
+            registry_path=registry_path,
+            state_dir=state_dir,
+            adb_unit=adb_unit,
+            adb_bin=adb_bin,
+            systemctl_bin=systemctl_bin,
+            sysfs_root=sysfs_root,
+            missing_seconds=missing_seconds,
+            retry_seconds=retry_seconds,
+            begin_timeout=begin_timeout,
+            ready_timeout=ready_timeout,
+            force=force,
+            clock=clock,
+        )
+
+
+def _run_watchdog_locked(
+    *,
+    control_socket,
+    registry_path,
+    state_dir,
+    adb_unit,
+    adb_bin,
+    systemctl_bin,
+    sysfs_root,
+    missing_seconds,
+    retry_seconds,
+    begin_timeout,
+    ready_timeout,
+    force,
+    clock,
+):
     state_path = state_dir / "adb-watchdog-state.json"
     rig_serials = _monitored_rig_serials(registry_path)
     state = _load_state(state_path)
@@ -487,13 +639,17 @@ def run_watchdog(
     audit_block = _flush_pending_audit(control_socket, state_path, state)
     if audit_block is not None:
         return audit_block
+    # 3. An interrupted owner rotation is reconciled before reading or restarting.
+    rotate_block = _reconcile_rotate(control_socket, state_path, state)
+    if rotate_block is not None:
+        return rotate_block
 
     held = state.get("barrier")
     if held is not None:
         try:
             maint_status = rpc(
                 control_socket,
-                {"op": "maintenance", "args": {"action": "status"}},
+                {"op": "maintenance", "args": {"action": "status", "owner": held["owner"]}},
                 timeout=15,
             )
         except (OSError, ValueError, TimeoutError) as exc:
@@ -509,6 +665,24 @@ def run_watchdog(
             state["barrier"] = None
             state["retry_after"] = None
             _save_state(state_path, state)
+        elif not maint_status.get("yours"):
+            state["barrier"] = None
+            state["retry_after"] = None
+            _save_state(state_path, state)
+            return {
+                "action": "barrier_failed",
+                "code": "maintenance_not_yours",
+                "unit": adb_unit,
+                "exit_code": 1,
+            }
+        elif not maint_status.get("drained"):
+            return {
+                "action": "barrier_held",
+                "reason": "drain_pending",
+                "owner": held["owner"],
+                "barrier_held": True,
+                "exit_code": 1,
+            }
         else:
             owner = held["owner"]
             expected_ready = set(held["expected_ready"])
@@ -562,6 +736,9 @@ def run_watchdog(
                     "missing_ready": sorted(expected_ready - ready_after),
                     "exit_code": 1,
                 }
+            owner, rot_block = _rotate_for_restart(control_socket, state_path, state, adb_unit)
+            if rot_block is not None:
+                return rot_block
             old_pid, new_pid, outcome, ready_after, audit_block = _restart_and_verify(
                 control_socket=control_socket,
                 state_path=state_path,
@@ -662,7 +839,7 @@ def run_watchdog(
         expected_ready = set(state.get("last_ready_rig", [])) & usb_serials
         expected_present = set(usb_serials)
 
-    owner = f"adb-watchdog-{os.getpid()}-{uuid.uuid4().hex[:12]}"
+    owner = _new_owner()
     if force:
         reason = "adb-watchdog:force"
     elif overdue:

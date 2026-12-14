@@ -263,12 +263,13 @@ def main(argv=None):
     recover.add_argument("--recovery-owner", required=True)
     recover.add_argument("--evidence", required=True)
     maint = sub.add_parser(
-        "maintenance", help="leader control plane: begin, end, or read maintenance barrier"
+        "maintenance", help="leader control plane: begin, end, rotate, or read maintenance barrier"
     )
-    maint.add_argument("action", choices=("begin", "end", "status"))
+    maint.add_argument("action", choices=("begin", "end", "status", "rotate"))
     maint.add_argument("--timeout", type=float, default=300.0)
     maint.add_argument("--reason")
     maint.add_argument("--owner")
+    maint.add_argument("--next-owner")
     watchdog = sub.add_parser(
         "adb-watchdog",
         help="owner watchdog: restart shared adb service inside the maintenance barrier",
@@ -572,6 +573,8 @@ def main(argv=None):
                     args.pop("reason", None)
                 if args.get("owner") is None:
                     args.pop("owner", None)
+                if args.get("next_owner") is None:
+                    args.pop("next_owner", None)
             response = rpc(control_socket, {"op": op, "args": args}, timeout=rpc_timeout)
             print(json.dumps(response))
             return 1 if "code" in response else 0

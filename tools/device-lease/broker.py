@@ -1010,17 +1010,48 @@ class Broker:
             ).fetchall()
         ]
 
-    def maintenance(self, *, action, timeout=300, reason=None, owner=None):
-        """Leader control plane: begin, end, or read the persisted maintenance barrier."""
-        if action not in {"begin", "end", "status"}:
+    def maintenance(self, *, action, timeout=300, reason=None, owner=None, next_owner=None):
+        """Leader control plane: begin, end, rotate, or read the persisted maintenance barrier."""
+        if action not in {"begin", "end", "status", "rotate"}:
             raise Refused("invalid_request")
         if reason is not None:
             self._text(reason)
         if owner is not None:
             self._text(owner)
+        if next_owner is not None:
+            if action != "rotate":
+                raise Refused("invalid_request")
+            self._text(next_owner)
         if action == "status":
             with self.transaction(allow_audit_failure=True) as (conn, now):
-                return self._maintenance_state(conn)
+                self._expire(conn, now)
+                state = self._maintenance_state(conn)
+                if owner is not None:
+                    current = conn.execute(
+                        "SELECT active, owner FROM broker_maintenance WHERE singleton=1"
+                    ).fetchone()
+                    active = bool(current and current["active"])
+                    state["yours"] = active and current["owner"] == owner
+                    state["drained"] = active and not self._in_flight_groups(conn)
+                return state
+        if action == "rotate":
+            if owner is None or next_owner is None:
+                raise Refused("invalid_request")
+            with self.transaction(allow_audit_failure=True) as (conn, now):
+                self._expire(conn, now)
+                current = conn.execute(
+                    "SELECT active, owner FROM broker_maintenance WHERE singleton=1"
+                ).fetchone()
+                if current is None or not current["active"] or current["owner"] != owner:
+                    raise Refused("maintenance_not_yours")
+                busy = self._in_flight_groups(conn)
+                if busy:
+                    raise Refused("maintenance_draining", in_flight=busy)
+                conn.execute(
+                    "UPDATE broker_maintenance SET owner=?, updated_at=? WHERE singleton=1",
+                    (next_owner, now),
+                )
+                return dict(self._maintenance_state(conn), drained=True)
         if action == "end":
             with self.transaction(allow_audit_failure=True) as (conn, now):
                 current = conn.execute(
