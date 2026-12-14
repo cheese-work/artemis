@@ -1,0 +1,115 @@
+{
+  "receipt_version": 1,
+  "issue": "CHE-12736",
+  "parent_issue": "CHE-12662",
+  "candidate_kind": "testcase",
+  "source_candidate": {
+    "runner_source": {
+      "repository": "https://github.com/cheese-work/artemis",
+      "commit_sha": "f9e9d60c17316577196358277a813555ad74f3bf",
+      "identity": "ARTEMIS CLI via uv run artemis run"
+    },
+    "testcase_source": {
+      "path": "qualification/journeys/che12736_android_chrome_capacity_probe.v1.md",
+      "digest_sha256": "7f1469c3ee7c73edc09a96edc6cee0b19db19c805f22a9f113df1357c20e201a"
+    },
+    "app_input_source": {
+      "issue_attachment_id": "01a2754d-3850-71b9-bacb-40e018a7c6fd",
+      "filename": "device-probe-dist.tgz",
+      "digest_sha256": "eed74cc9a8b054ec434d26d4f00610abc8e1bb570c85d22ea5ced47c3259eb52",
+      "locked_package": "com.android.chrome",
+      "locked_version": "143.0.7499.109"
+    }
+  },
+  "assertion_contract": {
+    "path": "artemis/interfaces/cli/assertion_exit.py",
+    "digest_sha256": "3178c4272bf8d719241af6743b13007b4210858d5c51d7b0b5c092f154c0cbf2",
+    "required_flags": [
+      "--standalone",
+      "--profile pro",
+      "--device-serial",
+      "--locked-app com.android.chrome",
+      "--require-lease-handoff",
+      "--assertion-exit"
+    ],
+    "exit_contract": {
+      "pass": 0,
+      "completed_assertion_failure": 1,
+      "incomplete_evidence": 2
+    }
+  },
+  "referenced_checker_scope": [
+    {
+      "path": "qualification/tools/checker_verdict_exit.py",
+      "digest_sha256": "4f6fbe56571547f9cc1fbb875bd94eeb70c21a7de6388137625cd8be4c60aeee",
+      "scope": "Pocket Actual saved account/balance evidence; not compatible with this PWA testcase; do not execute"
+    },
+    {
+      "path": "qualification/tools/checker_negative_control_exit.py",
+      "digest_sha256": "3d860340ac97bacba401f3d91457428f0f7d1dc9dbd573c079e2400787e49628",
+      "scope": "CHE-3386 rendering labels and Checker ledger; not compatible with this PWA testcase; do not execute"
+    }
+  ],
+  "evidence_schema": {
+    "path": "qualification/evidence_schema.v1.json",
+    "digest_sha256": "7205bb5d73c729fbebd03249fbefaca1f240666e0a407276cbfa440101c8cd45",
+    "scope_note": "Gate 1 model/tier attempt reconciliation, not the PWA measurement report; do not fabricate its target, tier, or manifest fields"
+  },
+  "other_references": [
+    {
+      "path": "README.md",
+      "scope": "Documents uv run artemis run as the CLI entry point"
+    },
+    {
+      "path": "docs/live-run-fixtures.md",
+      "scope": "Angular loopback fixture only; no Android device or live Artemis backend; not this testcase's execution evidence"
+    }
+  ],
+  "target": {
+    "device_class": "physical_X99_SM-A600G_API29_armeabi-v7a",
+    "model": "SM-A600G",
+    "api": 29,
+    "abi": "armeabi-v7a",
+    "serial": "52005dc458d6550f",
+    "os": "Android 10",
+    "chip_property": "ro.board.platform=universal7870",
+    "memtotal_kb": 2879240,
+    "physical": true
+  },
+  "qualification": {
+    "matching_class_receipt_found": false,
+    "required_attempts": [
+      "clean positive pass",
+      "clean positive rerun on a fresh origin",
+      "deliberate final assertion failure with native exit 1"
+    ],
+    "origin_isolation": "fresh HTTPS origin per attempt; do not clear or inspect existing Chrome site data",
+    "raw_pwa_json_required_per_attempt": true,
+    "cleanup_and_verified_release_required": true
+  },
+  "review_scope": {
+    "required_reviewers": [
+      {
+        "name": "x99-claude-sonnet",
+        "agent_id": "75eed3bd-33c6-42f5-b612-cf0f03b8879a"
+      },
+      {
+        "name": "mbp-claude-opus",
+        "agent_id": "a9ec41c3-48f3-4d5a-9d8d-41a6ad5f4480"
+      }
+    ],
+    "same_revision_required": true,
+    "must_precede_execution_grant": true,
+    "scope_path": "qualification/journeys/che12736_android_chrome_capacity_probe.v1.md"
+  },
+  "execution_boundary": {
+    "authoring_only": true,
+    "device_access_during_authoring": false,
+    "probe_execution_during_authoring": false,
+    "execution_allowed_after": [
+      "both independent non-author reviewers accept this exact candidate revision",
+      "fresh Android device squad run-bound grant and active exclusive lease",
+      "verified isolated HTTPS origins serving the exact pinned artifact"
+    ]
+  }
+}
