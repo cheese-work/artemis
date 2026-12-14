@@ -1,0 +1,266 @@
+{
+  "receipt_version": 5,
+  "issue": "CHE-12736",
+  "parent_issue": "CHE-12662",
+  "candidate_kind": "testcase",
+  "source_candidate": {
+    "runner_source": {
+      "repository": "https://github.com/cheese-work/artemis",
+      "commit_sha": "f9e9d60c17316577196358277a813555ad74f3bf",
+      "identity": "ARTEMIS CLI via uv run artemis run",
+      "run_py_path": "artemis/interfaces/cli/commands/run.py",
+      "run_py_digest_sha256": "fb62395fc3b7f8b6aade5457e0f3c344f316e30a44bcd74c7019cb758f370efc"
+    },
+    "testcase_source": {
+      "path": "qualification/journeys/che12736_android_chrome_capacity_probe.v1.md",
+      "digest_sha256": "815e4e3bc8a9813db3506225ce836709c18c38cb629b539faa53bd570db1c12d"
+    },
+    "app_input_source": {
+      "issue_attachment_id": "01a2754d-3850-71b9-bacb-40e018a7c6fd",
+      "filename": "device-probe-dist.tgz",
+      "digest_sha256": "eed74cc9a8b054ec434d26d4f00610abc8e1bb570c85d22ea5ced47c3259eb52",
+      "locked_package": "com.android.chrome",
+      "locked_version": "143.0.7499.109",
+      "source_commit": "4a0d61506c1a0b8f57eb2b95882df15c71239fda",
+      "user_agent_status": "not observed in read-only receipt; on the first admitted probe goal, capture the exact visible #ua from UI-tree/accessibility text directly before Run, preserve it without editing, and use only that value for --ua-file",
+      "package_version_check": "read-only dumpsys package com.android.chrome versionName before and after every attempt; must equal 143.0.7499.109"
+    },
+    "host_validator": {
+      "path": "qualification/tools/validate_che12736_probe.mjs",
+      "digest_sha256": "77e6d72e4f207d550adfa63cd314d711e811a10cf060c2c2e7b0785fd4f3446a",
+      "runtime": "Node v22.23.5",
+      "oracle": "validateReport imported from the digest-verified device-probe-dist.tgz ceilings.js",
+      "self_test": "PASS: valid fixture accepted by archive validateReport and identity checks\nPASS: rejected fixture refused for missing IndexedDB telemetry",
+      "self_test_command": "sha256sum <pinned-device-probe-dist.tgz>; tar -xzf <pinned-device-probe-dist.tgz> -C <fresh-host-only-directory>; sha256sum <fresh-host-only-directory>/ceilings.js; node qualification/tools/validate_che12736_probe.mjs --self-test --ceilings <fresh-host-only-directory>/ceilings.js",
+      "actual_report_command": "node qualification/tools/validate_che12736_probe.mjs --report <exact-host-copy> --expected-sha <visible-#sha> --ua-file <captured-UA-file> --ceilings <extracted-archive>/ceilings.js",
+      "ceilings_sha256": "953d2a893b32c7cea3574d7d0c5181599c06f90e6226d47ac8e6b9727ae5bd81",
+      "oracle_line": "Oracle: <resolved-extracted-archive>/ceilings.js; compare resolved path and require ceilings_sha256",
+      "self_test_expected_output": [
+        "PASS: valid fixture accepted by archive validateReport and identity checks",
+        "PASS: rejected fixture refused for missing IndexedDB telemetry",
+        "Oracle: <resolved-extracted-archive>/ceilings.js"
+      ]
+    }
+  },
+  "assertion_contract": {
+    "path": "artemis/interfaces/cli/assertion_exit.py",
+    "digest_sha256": "3178c4272bf8d719241af6743b13007b4210858d5c51d7b0b5c092f154c0cbf2",
+    "required_flags": [
+      "--standalone",
+      "--profile pro",
+      "--verification-level final",
+      "--device-serial 52005dc458d6550f",
+      "--locked-app com.android.chrome",
+      "--require-lease-handoff",
+      "--assertion-exit (probe invocations only)",
+      "--session-id (fresh UUID per invocation)",
+      "--run-id (fresh UUID per invocation)",
+      "--traces-path (unique per-invocation directory)"
+    ],
+    "exit_contract": {
+      "pass": 0,
+      "completed_assertion_failure": 1,
+      "incomplete_evidence": 2
+    }
+  },
+  "referenced_checker_scope": [
+    {
+      "path": "qualification/tools/checker_verdict_exit.py",
+      "digest_sha256": "4f6fbe56571547f9cc1fbb875bd94eeb70c21a7de6388137625cd8be4c60aeee",
+      "scope": "Pocket Actual saved account/balance evidence; not compatible with this PWA testcase; do not execute"
+    },
+    {
+      "path": "qualification/tools/checker_negative_control_exit.py",
+      "digest_sha256": "3d860340ac97bacba401f3d91457428f0f7d1dc9dbd573c079e2400787e49628",
+      "scope": "CHE-3386 rendering labels and Checker ledger; not compatible with this PWA testcase; do not execute"
+    }
+  ],
+  "evidence_schema": {
+    "path": "qualification/evidence_schema.v1.json",
+    "digest_sha256": "7205bb5d73c729fbebd03249fbefaca1f240666e0a407276cbfa440101c8cd45",
+    "scope_note": "Gate 1 model/tier attempt reconciliation, not the PWA measurement report; do not fabricate its target, tier, or manifest fields"
+  },
+  "other_references": [
+    {
+      "path": "README.md",
+      "scope": "Documents uv run artemis run as the CLI entry point"
+    },
+    {
+      "path": "docs/live-run-fixtures.md",
+      "scope": "Angular loopback fixture only; no Android device or live Artemis backend; not this testcase's execution evidence"
+    }
+  ],
+  "target": {
+    "device_class": "physical_X99_SM-A600G_API29_armeabi-v7a",
+    "model": "SM-A600G",
+    "api": 29,
+    "abi": "armeabi-v7a",
+    "serial": "52005dc458d6550f",
+    "os": "Android 10",
+    "chip_property": "ro.board.platform=universal7870",
+    "memtotal_kb": 2879240,
+    "physical": true
+  },
+  "qualification": {
+    "matching_class_receipt_found": false,
+    "required_attempts": [
+      "clean positive pass (fresh Luna run/window/claim/lease)",
+      "clean positive rerun on a fresh origin after Sol verifies prior release",
+      "deliberate final assertion failure with native exit 1 after both positives pass"
+    ],
+    "origin_isolation": "per attempt capture filtered localhost baseline in pinned Chrome Settings preflight before opening the probe; any entry or uncertainty stops and releases; clear only exact, demonstrably run-owned attempt origin and IndexedDB using pinned cleanup goal",
+    "raw_pwa_json_required_per_attempt": true,
+    "cleanup_and_verified_release_required": true,
+    "status": "revision_5_provisional_pending_fresh_reviews",
+    "reviewer_status": "Both reviewers requested changes on revision 4; both must independently review and approve the exact same revision 5 head and full procedure digest",
+    "negative_control": "one verify-only false assertion; token must not appear in form fields or visible page; marker and process exit both 1; any duplicate or retry download invalidates the attempt and cannot be substituted",
+    "telemetry_sections": [
+      "gpu",
+      "pcm",
+      "fetchDecode",
+      "audioOverlap",
+      "heartbeat",
+      "idbWrite",
+      "frame"
+    ],
+    "host_validation": [
+      "exact new download only",
+      "download SHA-256 equals visible #sha",
+      "validateReport returns zero errors",
+      "device identity matches receipt",
+      "all seven telemetry sections complete",
+      "separate serial/run/lease identity receipt"
+    ],
+    "tab_recovery": "at most one same-origin Run/resume for each killed phase; preserve tab-killed limit; exclude recovered frame from capacity conclusions; helper/runner kill is INFRA-FAILED",
+    "canonical_freeze_input": "first clean positive export proposed to E5; rerun is independent qualification evidence; negative-control export excluded",
+    "cleanup": "restore exact helper/settings/timeout pre-state; remove run-owned reverse/server/origin/download only when granted; stop owned work; release every exit; Sol independently verifies release",
+    "probe_status": "NOT-RUN",
+    "visible_assertions": 6,
+    "positive_native_checks": "all checks pass; at least one observed trace assert maps to each of six visible assertions; do not require exact passed count",
+    "negative_control_native_checks": "exactly one failed check names the verify-only token assertion; all other native checks pass; marker and process exit both 1",
+    "port_admission": "fresh port recorded in grant and issue ledger; verify absent from serial-scoped adb reverse --list and prior ledger before use",
+    "awake_time": "screen_off_timeout temporarily set/read back at 20 minutes only with grant; exact prior value restored; block if unavailable",
+    "permissions": "snapshot Chrome storage permission; grant only if explicitly authorized; revoke only permission newly granted by this run",
+    "origin_cleanup": "pinned preflight and cleanup goals run by Luna under each grant; baseline filtered localhost list must be empty; exact target checked before Clear & reset; verify origin and IndexedDB removal; grouped localhost data only if baseline empty and all affected data is demonstrably run-owned; ambiguity means NOT-VERIFIED and phone unavailable",
+    "download_cleanup": "copy exact newly listed report; after durable host copy SHA-256 matches visible #sha, remove and verify only the exact granted phone path; attach/read back unedited copies to both issues after release",
+    "positive_visible_assertion_counts": {
+      "numbered_assertions": 6,
+      "expected_failures": 0,
+      "native_check_total": "not fixed; all native checks must pass and trace must cover each numbered assertion"
+    },
+    "negative_control_visible_assertion_counts": {
+      "numbered_assertions": 7,
+      "expected_failures": 1,
+      "native_check_total": "not fixed; exactly the intended token assertion fails and all other native checks pass"
+    },
+    "per_attempt_admission": "one fresh Luna run, CHE-9610 window (45 minutes), exclusive claim and lease (40 minutes) per attempt on serial 52005dc458d6550f and same reviewed revision; three Artemis invocations (preflight, one probe goal, cleanup), each with fresh session/run UUIDs, unique traces and separate evidence; setup+preflight <=8 min, probe observation <=10 min, hash wait <=2 min, evidence <=5 min, cleanup/restoration/release <=10 min, retain 5-minute release reserve; no extension; Sol verifies release before next attempt",
+    "ua_observation": "both probe goals capture exact visible #ua directly before Run from UI-tree/accessibility text; require Android 10 and Chrome/143.; preserve exact value and derive --ua-file from that independent observation, never the report",
+    "control_duplicate_downloads": "any duplicate/retry JSON download invalidates the control attempt; do not substitute files",
+    "cleanup_goal": "Luna performs the pinned exact-target Chrome Settings UI cleanup and verifies IndexedDB; Sol independently verifies lease release",
+    "self_test_expected_output": [
+      "PASS: valid fixture accepted by archive validateReport and identity checks",
+      "PASS: rejected fixture refused for missing IndexedDB telemetry",
+      "Oracle: <resolved-extracted-archive>/ceilings.js"
+    ],
+    "self_test_oracle": {
+      "path_rule": "resolved archive module path ending /ceilings.js; absolute parent path is host-specific",
+      "ceilings_sha256": "953d2a893b32c7cea3574d7d0c5181599c06f90e6226d47ac8e6b9727ae5bd81"
+    },
+    "invocations_per_attempt": [
+      {
+        "name": "preflight",
+        "goal": "pinned preflight goal",
+        "flags": [
+          "--profile pro",
+          "--verification-level final",
+          "--standalone",
+          "--device-serial 52005dc458d6550f",
+          "--locked-app com.android.chrome",
+          "--require-lease-handoff",
+          "--session-id <fresh UUID>",
+          "--run-id <fresh UUID>",
+          "--traces-path <unique preflight trace directory>"
+        ],
+        "assertion_exit": false,
+        "expected_process_exit": 0,
+        "success_evidence": [
+          "complete filtered localhost result",
+          "screenshot",
+          "explicit empty baseline",
+          "trace"
+        ]
+      },
+      {
+        "name": "probe",
+        "goal": "pinned positive or verify-only control goal",
+        "flags": [
+          "--profile pro",
+          "--verification-level final",
+          "--standalone",
+          "--device-serial 52005dc458d6550f",
+          "--locked-app com.android.chrome",
+          "--require-lease-handoff",
+          "--assertion-exit",
+          "--session-id <fresh UUID>",
+          "--run-id <fresh UUID>",
+          "--traces-path <unique probe trace directory>"
+        ],
+        "assertion_exit": true,
+        "positive_marker_exit": 0,
+        "control_marker_exit": 1,
+        "evidence_isolation": "unique invocation directory; complete native summary and trace mapping"
+      },
+      {
+        "name": "cleanup",
+        "goal": "pinned cleanup goal",
+        "flags": [
+          "--profile pro",
+          "--verification-level final",
+          "--standalone",
+          "--device-serial 52005dc458d6550f",
+          "--locked-app com.android.chrome",
+          "--require-lease-handoff",
+          "--session-id <fresh UUID>",
+          "--run-id <fresh UUID>",
+          "--traces-path <unique cleanup trace directory>"
+        ],
+        "assertion_exit": false,
+        "expected_process_exit": 0,
+        "success_evidence": [
+          "exact origin text and pre-clear screenshot",
+          "confirmation",
+          "final filtered readback",
+          "IndexedDB and database removal evidence",
+          "trace"
+        ]
+      }
+    ]
+  },
+  "review_scope": {
+    "required_reviewers": [
+      {
+        "name": "x99-claude-sonnet",
+        "agent_id": "75eed3bd-33c6-42f5-b612-cf0f03b8879a"
+      },
+      {
+        "name": "x99-claude-opus",
+        "agent_id": "5029c4e4-f11c-4d16-9936-934b5666ddcd"
+      }
+    ],
+    "same_revision_required": true,
+    "must_precede_execution_grant": true,
+    "scope_path": "qualification/journeys/che12736_android_chrome_capacity_probe.v1.md",
+    "verdicts_required": 2
+  },
+  "execution_boundary": {
+    "authoring_only": true,
+    "device_access_during_authoring": false,
+    "probe_execution_during_authoring": false,
+    "execution_allowed_after": [
+      "both independent non-author reviewers approve the exact revision 5 PR head and full procedure digest",
+      "fresh Android device squad CHE-9610 grant, 45-minute window, and 40-minute active exclusive lease bound to each Luna live run on serial 52005dc458d6550f",
+      "Luna completes the pinned preflight invocation in each granted attempt; any pre-existing localhost entry or uncertainty stops before opening probe",
+      "grant lists every device mutation, permission, serial-scoped transport, evidence destination and restoration"
+    ]
+  }
+}
