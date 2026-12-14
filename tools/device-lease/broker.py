@@ -91,6 +91,11 @@ _DDL = (
     "CREATE TABLE IF NOT EXISTS broker_fence_steps ("
     "seq INTEGER PRIMARY KEY AUTOINCREMENT, lease_id TEXT NOT NULL, recorded_at REAL NOT NULL, "
     "step TEXT NOT NULL, result TEXT NOT NULL, check_name TEXT, details TEXT)",
+    "CREATE TABLE IF NOT EXISTS broker_snapshot_clocks (lease_id TEXT NOT NULL, "
+    "device_id TEXT NOT NULL, sample_host_time REAL NOT NULL, grant_host_time REAL NOT NULL, "
+    "device_epoch INTEGER NOT NULL, device_tz TEXT NOT NULL, "
+    "device_boot_id TEXT NOT NULL, last_time_change_clock INTEGER NOT NULL, "
+    "last_time_change_realtime TEXT NOT NULL, PRIMARY KEY(lease_id, device_id))",
     "CREATE TABLE IF NOT EXISTS broker_maintenance ("
     "singleton INTEGER PRIMARY KEY CHECK(singleton=1), active INTEGER NOT NULL, "
     "updated_at REAL NOT NULL, reason TEXT, owner TEXT)",
@@ -1504,7 +1509,12 @@ class Broker:
             ["claim-startup" if starting else "claim", ticket_id, agent_id, issue_id, binding],
             sort_keys=True,
         )
-        snapshot_state = {"snapshots": {}, "failed": set()}
+        snapshot_state = {
+            "snapshots": {},
+            "sample_starts": {},
+            "sample_ends": {},
+            "failed": set(),
+        }
 
         def prepare_snapshots(conn):
             if self.snapshot_io is None or starting or binding["mode"] not in {"local", "managed"}:
@@ -1551,12 +1561,16 @@ class Broker:
                     snapshot_state["failed"].add(dev_id)
                     continue
                 try:
+                    sample_start = self.clock()
                     snap = self.snapshot_io(dev_id, endpoint)
+                    sample_end = self.clock()
                     validate_snapshot(snap)
                 except _SNAPSHOT_ERRORS:
                     snapshot_state["failed"].add(dev_id)
                 else:
                     snapshot_state["snapshots"][dev_id] = snap
+                    snapshot_state["sample_starts"][dev_id] = sample_start
+                    snapshot_state["sample_ends"][dev_id] = sample_end
 
         with self.transaction(prepare=prepare_snapshots) as (conn, now):
             self._require_authority(conn)
@@ -1656,6 +1670,10 @@ class Broker:
                 issue_id=issue_id,
                 starting=starting,
                 snapshots=snapshot_state["snapshots"],
+                snapshot_sample_bounds=(
+                    snapshot_state["sample_starts"],
+                    snapshot_state["sample_ends"],
+                ),
             )
             conn.execute(
                 "UPDATE broker_tickets SET state='claimed', reserved='[]' WHERE ticket_id=?",
@@ -1988,7 +2006,12 @@ class Broker:
         is an unverified label of who operates this call, distinct from the claim owner.
         """
         request_args = dict(locals())
-        snapshot_state = {"snapshots": {}, "failed": set()}
+        snapshot_state = {
+            "snapshots": {},
+            "sample_starts": {},
+            "sample_ends": {},
+            "failed": set(),
+        }
         with self.admission_guard():
             target_early = self._canonical(device_id)
 
@@ -2045,12 +2068,16 @@ class Broker:
                     snapshot_state["failed"].add(target_early)
                     return
                 try:
+                    sample_start = self.clock()
                     snap = self.snapshot_io(target_early, endpoint)
+                    sample_end = self.clock()
                     validate_snapshot(snap)
                 except _SNAPSHOT_ERRORS:
                     snapshot_state["failed"].add(target_early)
                 else:
                     snapshot_state["snapshots"][target_early] = snap
+                    snapshot_state["sample_starts"][target_early] = sample_start
+                    snapshot_state["sample_ends"][target_early] = sample_end
 
             with self.decision("transfer_physical", request_args, prepare=prepare_transfer) as (
                 conn,
@@ -2140,6 +2167,10 @@ class Broker:
                     issue_id=issue_id,
                     physical=(claim, consent, actor, actor_run_id),
                     snapshots=snapshot_state["snapshots"],
+                    snapshot_sample_bounds=(
+                        snapshot_state["sample_starts"],
+                        snapshot_state["sample_ends"],
+                    ),
                 )
                 self._record(conn, principal, run_id, idempotency_key, fingerprint, response)
                 self._decide(entry, response)
@@ -2218,7 +2249,12 @@ class Broker:
         issue_id = purpose if issue_id is None else issue_id
         binding = self._binding(binding, run_id, principal, agent_id, issue_id)
         request_args = dict(locals())
-        snapshot_state = {"snapshots": {}, "failed": set()}
+        snapshot_state = {
+            "snapshots": {},
+            "sample_starts": {},
+            "sample_ends": {},
+            "failed": set(),
+        }
 
         def prepare_snapshots(conn):
             if (
@@ -2307,12 +2343,16 @@ class Broker:
                         snapshot_state["failed"].add(dev_id)
                         continue
                     try:
+                        sample_start = self.clock()
                         snap = self.snapshot_io(dev_id, endpoint)
+                        sample_end = self.clock()
                         validate_snapshot(snap)
                     except _SNAPSHOT_ERRORS:
                         snapshot_state["failed"].add(dev_id)
                     else:
                         snapshot_state["snapshots"][dev_id] = snap
+                        snapshot_state["sample_starts"][dev_id] = sample_start
+                        snapshot_state["sample_ends"][dev_id] = sample_end
                         grantable += 1
                 if grantable >= count:
                     break
@@ -2473,6 +2513,10 @@ class Broker:
                 issue_id=issue_id,
                 starting=starting,
                 snapshots=snapshot_state["snapshots"],
+                snapshot_sample_bounds=(
+                    snapshot_state["sample_starts"],
+                    snapshot_state["sample_ends"],
+                ),
             )
             self._record(conn, principal, run_id, idempotency_key, fingerprint, response)
             self._decide(entry, response)
@@ -2555,6 +2599,7 @@ class Broker:
         starting=False,
         physical=None,
         snapshots=None,
+        snapshot_sample_bounds=None,
     ):
         if self._admission.unavailable or not self._admission.audit_ok:
             raise Refused("admission_unavailable")
@@ -2641,6 +2686,56 @@ class Broker:
                             json.dumps(snapshots[device_id], sort_keys=True),
                         ),
                     )
+                    clock_owner = getattr(self.snapshot_io, "__self__", None) or self.recovery_io
+                    consume_clock = getattr(clock_owner, "consume_snapshot_clock", None)
+                    clock_info = (
+                        consume_clock(device_id, self.admitted[device_id])
+                        if callable(consume_clock)
+                        else None
+                    )
+                    if clock_info is not None:
+                        (
+                            device_epoch,
+                            device_tz,
+                            sample_host_before,
+                            device_boot_id,
+                            last_change_clock,
+                            last_change_realtime,
+                        ) = clock_info
+                        sample_start = (
+                            snapshot_sample_bounds[0].get(device_id)
+                            if snapshot_sample_bounds is not None
+                            else None
+                        )
+                        sample_end = (
+                            snapshot_sample_bounds[1].get(device_id)
+                            if snapshot_sample_bounds is not None
+                            else None
+                        )
+                        if (
+                            sample_start is not None
+                            and sample_end is not None
+                            and sample_start <= sample_host_before <= sample_end
+                        ):
+                            sample_host_time = sample_host_before
+                        elif sample_start is not None:
+                            sample_host_time = sample_start
+                        else:
+                            sample_host_time = now
+                        conn.execute(
+                            "INSERT INTO broker_snapshot_clocks VALUES (?,?,?,?,?,?,?,?,?)",
+                            (
+                                lease_id,
+                                device_id,
+                                sample_host_time,
+                                now,
+                                device_epoch,
+                                device_tz,
+                                device_boot_id,
+                                last_change_clock,
+                                last_change_realtime,
+                            ),
+                        )
                 elif self.snapshot_io is not None:
                     raise Refused("snapshot_unavailable")
         self._used(conn, now, devices)
