@@ -88,6 +88,8 @@ _DDL = (
     "CREATE TABLE IF NOT EXISTS broker_maintenance ("
     "singleton INTEGER PRIMARY KEY CHECK(singleton=1), active INTEGER NOT NULL, "
     "updated_at REAL NOT NULL, reason TEXT, owner TEXT)",
+    "CREATE TABLE IF NOT EXISTS broker_adb_restarts ("
+    "restart_id TEXT PRIMARY KEY, recorded_at REAL NOT NULL, owner TEXT NOT NULL)",
 )
 
 _SNAPSHOT_SETTINGS = frozenset(
@@ -1138,9 +1140,17 @@ class Broker:
         missing_serials=(),
         outcome="restarted",
         reason=None,
+        restart_id=None,
     ):
-        """Leader control plane: record shared-adb restart while holding the maintenance barrier."""
+        """Leader control plane: record shared-adb restart while holding the maintenance barrier.
+
+        Idempotent by restart_id: a retry after a lost response is acknowledged (duplicate=True)
+        without a second audit record, even once the barrier has ended.
+        """
         self._text(owner, unit, outcome)
+        if restart_id is None:
+            raise Refused("invalid_request")
+        self._text(restart_id)
         if reason is not None:
             self._text(reason)
         if (old_pid is not None and type(old_pid) is not int) or (
@@ -1151,12 +1161,28 @@ class Broker:
             not isinstance(s, str) or not s.strip() for s in missing_serials
         ):
             raise Refused("invalid_request")
+        result = {
+            "recorded": True,
+            "unit": unit,
+            "old_pid": old_pid,
+            "new_pid": new_pid,
+            "outcome": outcome,
+            "restart_id": restart_id,
+        }
         with self.transaction(allow_audit_failure=True) as (conn, now):
+            prior = conn.execute(
+                "SELECT owner FROM broker_adb_restarts WHERE restart_id=?", (restart_id,)
+            ).fetchone()
+            if prior is not None:
+                if prior["owner"] != owner:
+                    raise Refused("invalid_request")
+                return dict(result, duplicate=True)
             current = conn.execute(
                 "SELECT active, owner FROM broker_maintenance WHERE singleton=1"
             ).fetchone()
             if current is None or not current["active"] or current["owner"] != owner:
                 raise Refused("maintenance_not_yours")
+            conn.execute("INSERT INTO broker_adb_restarts VALUES (?,?,?)", (restart_id, now, owner))
             audit.enqueue(
                 conn,
                 "shared_adb_restart",
@@ -1170,14 +1196,9 @@ class Broker:
                 new_pid=new_pid,
                 outcome=outcome,
                 reason=reason,
+                restart_id=restart_id,
             )
-            return {
-                "recorded": True,
-                "unit": unit,
-                "old_pid": old_pid,
-                "new_pid": new_pid,
-                "outcome": outcome,
-            }
+            return dict(result, duplicate=False)
 
     @staticmethod
     def _text(*values):

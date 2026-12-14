@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
@@ -187,6 +188,14 @@ log_path = Path({str(self.systemctl_log)!r})
 ctrl_sock = Path({str(self.ctrl_sock)!r})
 broker_sock = Path({str(self.state_dir / "broker.sock")!r})
 args = sys.argv[1:]
+if args[:2] == ["--user", "show"]:
+    state = json.loads(adb_state_path.read_text(encoding="utf-8"))
+    if state.get("show_hang"):
+        import time
+        time.sleep(float(state["show_hang"]))
+    if state.get("show_fail"):
+        print("Failed to connect to bus: No such file or directory", file=sys.stderr)
+        sys.exit(1)
 if args[:2] == ["--user", "show"] and "--property=MainPID" in args:
     state = json.loads(adb_state_path.read_text(encoding="utf-8"))
     print(state.get("pid", 0))
@@ -685,10 +694,358 @@ sys.exit(2)
             self.ctrl_sock,
             {
                 "op": "record-adb-restart",
-                "args": {"owner": "x", "unit": "artemis-shared-adb.service"},
+                "args": {"owner": "x", "unit": "artemis-shared-adb.service", "restart_id": "r-x"},
             },
         )
         self.assertEqual(no_barrier["code"], "maintenance_not_yours")
+        missing_id = rpc(
+            self.ctrl_sock,
+            {
+                "op": "record-adb-restart",
+                "args": {"owner": "x", "unit": "artemis-shared-adb.service"},
+            },
+        )
+        self.assertEqual(missing_id["code"], "invalid_request")
+
+    # --- CHE-12525 review round 2 (E5 Reviewer, e8440695) regressions ---
+
+    def _update_adb_state(self, **changes):
+        state = json.loads(self.adb_state.read_text(encoding="utf-8"))
+        state.update(changes)
+        self.adb_state.write_text(json.dumps(state), encoding="utf-8")
+
+    def _adb_calls(self):
+        return json.loads(self.adb_state.read_text(encoding="utf-8"))["adb_calls"]
+
+    def _maintenance_active(self):
+        return rpc(self.ctrl_sock, {"op": "maintenance", "args": {"action": "status"}})["active"]
+
+    def _assert_acquire_refused_for_maintenance(self, key):
+        with self.assertRaises(Refused) as ctx:
+            self.broker.acquire(
+                principal="agent",
+                run_id=f"refused-{key}",
+                purpose="CHE-test",
+                pool="rig",
+                device_id="rig-1",
+                ttl=300,
+                idempotency_key=key,
+                binding={"mode": "remote"},
+            )
+        self.assertEqual(ctx.exception.code, "maintenance")
+
+    def _restart_audits(self):
+        return [e for e in self._audit_events() if e["event"] == "shared_adb_restart"]
+
+    def _rpc_with_faults(self, faults):
+        """Wrap the real rpc; faults maps (op, action) to a list of one-shot fault callables."""
+        import adb_watchdog
+
+        real_rpc = adb_watchdog.rpc
+
+        def wrapped(sock, request, timeout=None):
+            key = (request.get("op"), request.get("args", {}).get("action"))
+            queue = faults.get(key)
+            if queue:
+                return queue.pop(0)(real_rpc, sock, request, timeout)
+            return real_rpc(sock, request, timeout=timeout)
+
+        return mock.patch.object(adb_watchdog, "rpc", wrapped)
+
+    @staticmethod
+    def _commit_then_raise(exc):
+        def fault(real_rpc, sock, request, timeout):
+            real_rpc(sock, request, timeout=timeout)
+            raise exc
+
+        return fault
+
+    @staticmethod
+    def _raise_without_send(exc):
+        def fault(real_rpc, sock, request, timeout):
+            raise exc
+
+        return fault
+
+    @staticmethod
+    def _refuse(code):
+        def fault(real_rpc, sock, request, timeout):
+            return {"code": code}
+
+        return fault
+
+    def test_failed_systemctl_show_with_server_down_never_invokes_adb_or_begins(self):
+        self._plug_usb("rig-1")
+        self._plug_usb("rig-2")
+        self._update_adb_state(active_state="failed", pid=0, show_fail=True, adb_calls=[])
+        lease = self.broker.acquire(
+            principal="holder",
+            run_id="active-during-unknown",
+            purpose="CHE-unknown",
+            pool="rig",
+            device_id="rig-2",
+            ttl=300,
+            idempotency_key="unknown-1",
+            binding={"mode": "remote"},
+        )
+        self.assertEqual(lease["state"], "active")
+        for force in (False, True):
+            res = self._run_watchdog(force=force)
+            self.assertEqual(res["action"], "error")
+            self.assertEqual(res["reason"], "unit_state_unknown")
+            self.assertEqual(res["exit_code"], 1)
+        self.assertEqual(self._adb_calls(), [])
+        self.assertEqual(self._systemctl_events(), [])
+        self.assertFalse(self._maintenance_active())
+        self.assertNotIn("maintenance_begin", [e["event"] for e in self._audit_events()])
+
+    def test_timed_out_systemctl_show_with_server_down_never_invokes_adb(self):
+        import adb_watchdog
+
+        self._plug_usb("rig-1")
+        self._update_adb_state(active_state="failed", pid=0, show_hang=2.0, adb_calls=[])
+        with mock.patch.object(adb_watchdog, "SYSTEMCTL_TIMEOUT", 0.3):
+            res = self._run_watchdog(force=True)
+        self.assertEqual(res["action"], "error")
+        self.assertEqual(res["reason"], "unit_state_unknown")
+        self.assertEqual(self._adb_calls(), [])
+        self.assertEqual(self._systemctl_events(), [])
+        self.assertFalse(self._maintenance_active())
+
+    def test_unknown_systemctl_state_with_held_barrier_never_invokes_adb_or_releases(self):
+        import adb_watchdog
+
+        self._plug_usb("rig-1")
+        self._plug_usb("rig-2")
+        self._update_adb_state(restore_on_restart=[("rig-1", "device")])
+        unready = self._run_watchdog(force=True)
+        self.assertEqual(unready["outcome"], "restart_unready")
+        self.assertTrue(self._maintenance_active())
+
+        # Server goes down and systemctl show fails while the watchdog holds the barrier.
+        self._update_adb_state(
+            active_state="failed",
+            pid=0,
+            show_fail=True,
+            adb_calls=[],
+            devices=[("rig-1", "device"), ("rig-2", "device")],
+        )
+        self.now += 60.0
+        held = self._run_watchdog()
+        self.assertEqual(held["action"], "barrier_held")
+        self.assertTrue(held["barrier_held"])
+        self.assertEqual(self._adb_calls(), [])
+        self.assertTrue(self._maintenance_active())
+        self._assert_acquire_refused_for_maintenance("unknown-held-1")
+
+        # After cooldown the managed restart may run, but readiness cannot pass on unknown state.
+        self.now += 600.0
+        retried = self._run_watchdog()
+        self.assertEqual(retried["action"], "restart_failed")
+        self.assertTrue(retried["barrier_held"])
+        self.assertEqual(
+            [c for c in self._adb_calls() if c[:1] == ["devices"]],
+            [],
+        )
+        self.assertTrue(self._maintenance_active())
+
+        # Timed-out show while held: same result, still no adb.
+        self._update_adb_state(show_fail=False, show_hang=2.0, adb_calls=[])
+        self.now += 60.0
+        with mock.patch.object(adb_watchdog, "SYSTEMCTL_TIMEOUT", 0.3):
+            timed_out = self._run_watchdog()
+        self.assertEqual(timed_out["action"], "barrier_held")
+        self.assertEqual(self._adb_calls(), [])
+        self.assertTrue(self._maintenance_active())
+
+        # Once systemctl answers "active" again and phones are ready, recovery releases it.
+        self._update_adb_state(
+            show_hang=0,
+            active_state="active",
+            pid=4300,
+            devices=[("rig-1", "device"), ("rig-2", "device")],
+        )
+        self.now += 60.0
+        self.assertEqual(self._run_watchdog()["action"], "recovered")
+        self.assertFalse(self._maintenance_active())
+
+    def test_lost_restart_audit_response_retries_without_duplicate_and_holds_barrier(self):
+        self._plug_usb("rig-1")
+        self._plug_usb("rig-2")
+        faults = {("record-adb-restart", None): [self._commit_then_raise(TimeoutError("lost"))]}
+        with self._rpc_with_faults(faults):
+            res = self._run_watchdog(force=True)
+        self.assertEqual(res["action"], "barrier_held")
+        self.assertEqual(res["reason"], "audit_pending")
+        self.assertEqual(res["exit_code"], 1)
+        self.assertTrue(self._maintenance_active())
+        self._assert_acquire_refused_for_maintenance("lost-audit-1")
+        self.assertEqual(len(self._restart_audits()), 1)
+        state = json.loads((self.state_dir / "adb-watchdog-state.json").read_text())
+        self.assertIsNotNone(state["pending_audit"])
+        restart_id = state["pending_audit"]["restart_id"]
+
+        # Next tick re-sends the same restart_id; broker acknowledges without a second record.
+        self.now += 60.0
+        recovered = self._run_watchdog()
+        self.assertEqual(recovered["action"], "recovered")
+        self.assertEqual(recovered["exit_code"], 0)
+        self.assertFalse(self._maintenance_active())
+        audits = self._restart_audits()
+        self.assertEqual(len(audits), 1)
+        self.assertEqual(audits[0]["restart_id"], restart_id)
+        self.assertEqual(audits[0]["outcome"], "restarted")
+        self.assertEqual(len(self._systemctl_events()), 1)
+        state = json.loads((self.state_dir / "adb-watchdog-state.json").read_text())
+        self.assertIsNone(state["pending_audit"])
+
+    def test_refused_restart_audit_retries_until_acknowledged_and_holds_barrier(self):
+        self._plug_usb("rig-1")
+        self._plug_usb("rig-2")
+        faults = {
+            ("record-adb-restart", None): [
+                self._refuse("unavailable"),
+                self._raise_without_send(OSError("control socket gone")),
+            ]
+        }
+        with self._rpc_with_faults(faults):
+            first = self._run_watchdog(force=True)
+            self.assertEqual(first["action"], "barrier_held")
+            self.assertEqual(first["reason"], "audit_pending")
+            self.assertTrue(self._maintenance_active())
+            self.assertEqual(self._restart_audits(), [])
+
+            # Second tick: transport error, still pending, no extra restart.
+            self.now += 60.0
+            second = self._run_watchdog()
+            self.assertEqual(second["action"], "barrier_held")
+            self.assertEqual(second["reason"], "audit_pending")
+            self.assertTrue(self._maintenance_active())
+            self._assert_acquire_refused_for_maintenance("refused-audit-1")
+            self.assertEqual(len(self._systemctl_events()), 1)
+
+        self.now += 60.0
+        recovered = self._run_watchdog()
+        self.assertEqual(recovered["action"], "recovered")
+        self.assertFalse(self._maintenance_active())
+        self.assertEqual(len(self._restart_audits()), 1)
+        self.assertEqual(len(self._systemctl_events()), 1)
+
+    def test_record_adb_restart_is_idempotent_by_restart_id(self):
+        owner = "adb-watchdog-test-owner"
+        self.broker.maintenance(action="begin", timeout=0, reason="test", owner=owner)
+        args = dict(
+            owner=owner,
+            unit="artemis-shared-adb.service",
+            old_pid=1,
+            new_pid=2,
+            missing_serials=["rig-1"],
+            outcome="restarted",
+            reason="test",
+            restart_id="r-0001",
+        )
+        first = self.broker.record_adb_restart(**args)
+        self.assertTrue(first["recorded"])
+        self.assertFalse(first.get("duplicate", False))
+        second = self.broker.record_adb_restart(**args)
+        self.assertTrue(second["recorded"])
+        self.assertTrue(second["duplicate"])
+        self.assertEqual(len(self._restart_audits()), 1)
+
+        # A committed record is still acknowledged after the barrier ends (lost response, then end).
+        self.broker.maintenance(action="end", owner=owner)
+        third = self.broker.record_adb_restart(**args)
+        self.assertTrue(third["duplicate"])
+        with self.assertRaises(Refused) as ctx:
+            self.broker.record_adb_restart(**dict(args, restart_id="r-0002"))
+        self.assertEqual(ctx.exception.code, "maintenance_not_yours")
+        with self.assertRaises(Refused) as ctx:
+            self.broker.record_adb_restart(**dict(args, restart_id=None))
+        self.assertEqual(ctx.exception.code, "invalid_request")
+        self.assertEqual(len(self._restart_audits()), 1)
+
+    def test_lost_begin_response_is_reconciled_and_never_strands_barrier(self):
+        self._plug_usb("rig-1")
+        self._plug_usb("rig-2")
+        self._set_adb_devices([("rig-2", "device")])
+        self.assertEqual(self._run_watchdog()["action"], "noop")
+        self.now += 121.0
+
+        # Begin commits on the broker, the response is lost, and the immediate end also fails.
+        faults = {
+            ("maintenance", "begin"): [self._commit_then_raise(TimeoutError("lost begin"))],
+            ("maintenance", "end"): [
+                self._raise_without_send(OSError("control down")) for _ in range(3)
+            ],
+        }
+        with self._rpc_with_faults(faults):
+            res = self._run_watchdog()
+        self.assertEqual(res["action"], "barrier_failed")
+        self.assertEqual(res["code"], "transport_error")
+        self.assertTrue(res["barrier_unreconciled"])
+        self.assertEqual(self._systemctl_events(), [])
+        self.assertTrue(self._maintenance_active())
+        state = json.loads((self.state_dir / "adb-watchdog-state.json").read_text())
+        self.assertIsNotNone(state["barrier"])
+        self.assertFalse(state["barrier"]["confirmed"])
+
+        # Next tick reconciles the persisted intent: the stranded barrier is ended, no restart.
+        self.now += 60.0
+        nxt = self._run_watchdog()
+        self.assertEqual(nxt["action"], "deferred")
+        self.assertFalse(self._maintenance_active())
+        self.assertEqual(self._systemctl_events(), [])
+        acq = self.broker.acquire(
+            principal="agent",
+            run_id="after-reconcile",
+            purpose="CHE-test",
+            pool="rig",
+            device_id="rig-2",
+            ttl=300,
+            idempotency_key="reconcile-1",
+            binding={"mode": "remote"},
+        )
+        self.assertEqual(acq["state"], "active")
+
+    def test_lost_begin_response_is_ended_in_the_same_run_when_control_answers(self):
+        self._plug_usb("rig-1")
+        faults = {("maintenance", "begin"): [self._commit_then_raise(TimeoutError("lost begin"))]}
+        with self._rpc_with_faults(faults):
+            res = self._run_watchdog(force=True)
+        self.assertEqual(res["action"], "barrier_failed")
+        self.assertEqual(res["code"], "transport_error")
+        self.assertFalse(res["barrier_unreconciled"])
+        self.assertFalse(self._maintenance_active())
+        self.assertEqual(self._systemctl_events(), [])
+
+    def test_crash_after_committed_begin_before_state_persist_is_reconciled(self):
+        class Crash(BaseException):
+            pass
+
+        self._plug_usb("rig-1")
+        faults = {("maintenance", "begin"): [self._commit_then_raise(Crash())]}
+        with self._rpc_with_faults(faults):
+            with self.assertRaises(Crash):
+                self._run_watchdog(force=True)
+        self.assertTrue(self._maintenance_active())
+        self.assertEqual(self._systemctl_events(), [])
+
+        self.now += 60.0
+        res = self._run_watchdog()
+        self.assertNotIn(res["action"], {"barrier_held", "barrier_unreconciled"})
+        self.assertFalse(self._maintenance_active())
+        self.assertEqual(self._systemctl_events(), [])
+        acq = self.broker.acquire(
+            principal="agent",
+            run_id="after-crash",
+            purpose="CHE-test",
+            pool="rig",
+            device_id="rig-1",
+            ttl=300,
+            idempotency_key="crash-reconcile-1",
+            binding={"mode": "remote"},
+        )
+        self.assertEqual(acq["state"], "active")
 
 
 if __name__ == "__main__":

@@ -14,6 +14,7 @@ from registry import DeviceRegistry
 
 DEFAULT_ADB_UNIT = "artemis-shared-adb.service"
 DEFAULT_SYSFS_ROOT = Path("/sys/bus/usb/devices")
+SYSTEMCTL_TIMEOUT = 5.0
 
 
 def _monitored_rig_serials(registry_path):
@@ -67,6 +68,8 @@ def _clean_barrier(raw):
     reason = raw.get("reason")
     return {
         "owner": owner,
+        # False: intent persisted before `maintenance begin`; the broker may or may not hold it.
+        "confirmed": raw.get("confirmed", True) is not False,
         "adb_unit": adb_unit
         if isinstance(adb_unit, str) and adb_unit.strip()
         else DEFAULT_ADB_UNIT,
@@ -76,8 +79,37 @@ def _clean_barrier(raw):
     }
 
 
+def _clean_audit(raw):
+    if not isinstance(raw, dict):
+        return None
+    text_keys = ("restart_id", "owner", "unit", "outcome", "reason")
+    if any(not isinstance(raw.get(k), str) or not raw[k].strip() for k in text_keys):
+        return None
+    if any(raw.get(k) is not None and type(raw.get(k)) is not int for k in ("old_pid", "new_pid")):
+        return None
+    missing = raw.get("missing_serials")
+    if not isinstance(missing, list) or any(not isinstance(m, str) or not m for m in missing):
+        return None
+    return {
+        "restart_id": raw["restart_id"],
+        "owner": raw["owner"],
+        "unit": raw["unit"],
+        "old_pid": raw.get("old_pid"),
+        "new_pid": raw.get("new_pid"),
+        "missing_serials": list(missing),
+        "outcome": raw["outcome"],
+        "reason": raw["reason"],
+    }
+
+
 def _load_state(path):
-    default = {"missing_since": {}, "retry_after": None, "last_ready_rig": [], "barrier": None}
+    default = {
+        "missing_since": {},
+        "retry_after": None,
+        "last_ready_rig": [],
+        "barrier": None,
+        "pending_audit": None,
+    }
     if not path.exists():
         return default
     try:
@@ -105,6 +137,7 @@ def _load_state(path):
         "retry_after": clean_retry,
         "last_ready_rig": clean_last_ready,
         "barrier": _clean_barrier(data.get("barrier")),
+        "pending_audit": _clean_audit(data.get("pending_audit")),
     }
 
 
@@ -126,7 +159,7 @@ def _unit_main_pid(systemctl_bin, adb_unit):
         out = subprocess.check_output(
             [systemctl_bin, "--user", "show", adb_unit, "--property=MainPID", "--value"],
             text=True,
-            timeout=5,
+            timeout=SYSTEMCTL_TIMEOUT,
         ).strip()
         pid = int(out)
         return pid if pid > 0 else None
@@ -135,14 +168,16 @@ def _unit_main_pid(systemctl_bin, adb_unit):
 
 
 def _unit_active_state(systemctl_bin, adb_unit):
+    """Return the unit's ActiveState, or None when systemd did not answer (unknown)."""
     try:
         out = subprocess.check_output(
             [systemctl_bin, "--user", "show", adb_unit, "--property=ActiveState", "--value"],
             text=True,
-            timeout=5,
+            timeout=SYSTEMCTL_TIMEOUT,
         ).strip()
         return out or None
-    except (OSError, ValueError, subprocess.SubprocessError):
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        print(f"adb-watchdog: systemctl show {adb_unit} failed: {exc}", file=sys.stderr)
         return None
 
 
@@ -166,9 +201,88 @@ def _end_barrier(control_socket, owner):
     return "error"
 
 
+def _record_audit(control_socket, record):
+    """Send one restart audit; "acked" includes a duplicate of an already committed record."""
+    try:
+        resp = rpc(control_socket, {"op": "record-adb-restart", "args": dict(record)}, timeout=15)
+    except (OSError, ValueError, TimeoutError) as exc:
+        print(f"adb-watchdog: record-adb-restart failed: {exc}", file=sys.stderr)
+        return "error"
+    if isinstance(resp, dict) and resp.get("recorded") is True:
+        return "acked"
+    code = resp.get("code") if isinstance(resp, dict) else None
+    print(f"adb-watchdog: record-adb-restart refused: {code}", file=sys.stderr)
+    if code == "maintenance_not_yours":
+        return "not_yours"
+    return "error"
+
+
+def _flush_pending_audit(control_socket, state_path, state):
+    """Return None once no restart audit is pending, else the result that ends this run."""
+    record = state.get("pending_audit")
+    if record is None:
+        return None
+    status = _record_audit(control_socket, record)
+    if status == "acked":
+        state["pending_audit"] = None
+        _save_state(state_path, state)
+        return None
+    if status == "not_yours":
+        # The broker committed no record for this restart_id and the barrier is no longer this
+        # owner's: an operator overrode it. Retrying cannot succeed; keep the record in the journal.
+        state["pending_audit"] = None
+        state["barrier"] = None
+        _save_state(state_path, state)
+        print(
+            f"adb-watchdog: restart audit unrecordable, barrier lost: {json.dumps(record)}",
+            file=sys.stderr,
+        )
+        return {
+            "action": "barrier_failed",
+            "code": "maintenance_not_yours",
+            "audit_unrecorded": record,
+            "unit": record["unit"],
+            "exit_code": 1,
+        }
+    barrier = state.get("barrier")
+    print(
+        f"adb-watchdog: restart audit {record['restart_id']} pending; keeping barrier",
+        file=sys.stderr,
+    )
+    return {
+        "action": "barrier_held",
+        "reason": "audit_pending",
+        "restart_id": record["restart_id"],
+        "owner": barrier["owner"] if barrier else None,
+        "barrier_held": barrier is not None,
+        "unit": record["unit"],
+        "exit_code": 1,
+    }
+
+
+def _reconcile_unconfirmed(control_socket, state_path, state):
+    """End a barrier whose begin response never arrived; None once that is settled."""
+    owner = state["barrier"]["owner"]
+    end_status = _end_barrier(control_socket, owner)
+    if end_status in {"ended", "not_yours"}:
+        print(
+            f"adb-watchdog: reconciled unconfirmed barrier owner={owner} result={end_status}",
+            file=sys.stderr,
+        )
+        state["barrier"] = None
+        _save_state(state_path, state)
+        return None
+    return {
+        "action": "barrier_unreconciled",
+        "reason": "begin_unreconciled",
+        "owner": owner,
+        "exit_code": 1,
+    }
+
+
 def _check_ready(systemctl_bin, adb_unit, adb_bin, rig_serials, expected_ready, expected_present):
-    active_state = _unit_active_state(systemctl_bin, adb_unit)
-    if active_state not in {"active", None}:
+    # Probe only a confirmed-active managed unit: `adb devices` auto-starts an unmanaged server.
+    if _unit_active_state(systemctl_bin, adb_unit) != "active":
         return False, set(), set()
     ok_after, parsed_after, ready_all_after = _read_adb_devices(adb_bin)
     ready_after = ready_all_after & rig_serials
@@ -183,6 +297,8 @@ def _check_ready(systemctl_bin, adb_unit, adb_bin, rig_serials, expected_ready, 
 def _restart_and_verify(
     *,
     control_socket,
+    state_path,
+    state,
     owner,
     adb_unit,
     adb_bin,
@@ -195,6 +311,19 @@ def _restart_and_verify(
     ready_timeout,
 ):
     old_pid = _unit_main_pid(systemctl_bin, adb_unit)
+    # Persist the audit before acting, so a crash mid-restart still yields a record next run.
+    record = {
+        "restart_id": uuid.uuid4().hex,
+        "owner": owner,
+        "unit": adb_unit,
+        "old_pid": old_pid,
+        "new_pid": None,
+        "missing_serials": list(overdue),
+        "outcome": "interrupted",
+        "reason": reason,
+    }
+    state["pending_audit"] = record
+    _save_state(state_path, state)
     try:
         proc = subprocess.run(
             [systemctl_bin, "--user", "restart", adb_unit],
@@ -232,29 +361,10 @@ def _restart_and_verify(
             time.sleep(0.25)
         outcome = "restarted" if adb_ready else "restart_unready"
 
-    record_code = None
-    try:
-        rec_resp = rpc(
-            control_socket,
-            {
-                "op": "record-adb-restart",
-                "args": {
-                    "owner": owner,
-                    "unit": adb_unit,
-                    "old_pid": old_pid,
-                    "new_pid": new_pid,
-                    "missing_serials": overdue,
-                    "outcome": outcome,
-                    "reason": reason,
-                },
-            },
-            timeout=15,
-        )
-        record_code = rec_resp.get("code")
-    except (OSError, ValueError, TimeoutError) as exc:
-        print(f"adb-watchdog: record-adb-restart failed: {exc}", file=sys.stderr)
-
-    return old_pid, new_pid, outcome, ready_after, record_code
+    record.update(new_pid=new_pid, outcome=outcome)
+    _save_state(state_path, state)
+    audit_block = _flush_pending_audit(control_socket, state_path, state)
+    return old_pid, new_pid, outcome, ready_after, audit_block
 
 
 def _finish_outcome(
@@ -272,18 +382,14 @@ def _finish_outcome(
     overdue,
     now,
     retry_seconds,
-    record_code,
+    audit_block,
 ):
-    if record_code == "maintenance_not_yours":
-        state["barrier"] = None
-        _save_state(state_path, state)
-        return {
-            "action": "barrier_failed",
-            "code": "maintenance_not_yours",
-            "unit": adb_unit,
-            "overdue": overdue,
-            "exit_code": 1,
-        }
+    if audit_block is not None:
+        # No barrier is released before its restart audit is acknowledged.
+        if outcome != "restarted" and state.get("barrier") is not None:
+            state["retry_after"] = now + retry_seconds
+            _save_state(state_path, state)
+        return dict(audit_block, outcome=outcome, old_pid=old_pid, new_pid=new_pid, overdue=overdue)
 
     if outcome == "restarted":
         end_status = _end_barrier(control_socket, owner)
@@ -372,6 +478,16 @@ def run_watchdog(
     state = _load_state(state_path)
     now = float(clock())
 
+    # 1. A begin whose response never arrived (lost reply or crash) is ended before anything else.
+    if state.get("barrier") is not None and not state["barrier"]["confirmed"]:
+        unreconciled = _reconcile_unconfirmed(control_socket, state_path, state)
+        if unreconciled is not None:
+            return unreconciled
+    # 2. A restart audit that was not acknowledged is re-sent (same restart_id) before anything else.
+    audit_block = _flush_pending_audit(control_socket, state_path, state)
+    if audit_block is not None:
+        return audit_block
+
     held = state.get("barrier")
     if held is not None:
         try:
@@ -446,8 +562,10 @@ def run_watchdog(
                     "missing_ready": sorted(expected_ready - ready_after),
                     "exit_code": 1,
                 }
-            old_pid, new_pid, outcome, ready_after, record_code = _restart_and_verify(
+            old_pid, new_pid, outcome, ready_after, audit_block = _restart_and_verify(
                 control_socket=control_socket,
+                state_path=state_path,
+                state=state,
                 owner=owner,
                 adb_unit=adb_unit,
                 adb_bin=adb_bin,
@@ -473,10 +591,18 @@ def run_watchdog(
                 overdue=sorted(expected_ready - ready_after),
                 now=now,
                 retry_seconds=retry_seconds,
-                record_code=record_code,
+                audit_block=audit_block,
             )
 
     active_state = _unit_active_state(systemctl_bin, adb_unit)
+    if active_state is None:
+        # Unknown is not active: never run `adb` (it would start an unmanaged server) or begin.
+        return {
+            "action": "error",
+            "reason": "unit_state_unknown",
+            "unit": adb_unit,
+            "exit_code": 1,
+        }
     unit_failed = active_state == "failed"
 
     sysfs_ok = True
@@ -490,7 +616,7 @@ def run_watchdog(
     if not sysfs_ok and not force and not unit_failed:
         return {"action": "noop", "reason": "sysfs_unavailable", "exit_code": 0}
 
-    if active_state in {"active", None}:
+    if active_state == "active":
         adb_ok, parsed_adb, ready_before = _read_adb_devices(adb_bin)
     else:
         adb_ok, parsed_adb, ready_before = False, {}, set()
@@ -544,6 +670,16 @@ def run_watchdog(
     else:
         reason = "adb-watchdog:unit_failed"
 
+    # Persist the intent first: a lost begin response or a crash leaves a reconcilable owner.
+    state["barrier"] = {
+        "owner": owner,
+        "confirmed": False,
+        "adb_unit": adb_unit,
+        "expected_ready": sorted(expected_ready),
+        "expected_present": sorted(expected_present),
+        "reason": reason,
+    }
+    _save_state(state_path, state)
     try:
         begin_resp = rpc(
             control_socket,
@@ -565,16 +701,20 @@ def run_watchdog(
             f"adb-watchdog: maintenance begin error ({exc}); retrying in {retry_seconds}s",
             file=sys.stderr,
         )
+        unreconciled = _reconcile_unconfirmed(control_socket, state_path, state)
         return {
             "action": "barrier_failed",
             "code": "transport_error",
             "retry_after": state["retry_after"],
             "overdue": overdue,
+            "barrier_unreconciled": unreconciled is not None,
             "exit_code": 1,
         }
 
     if "code" in begin_resp:
+        # A broker refusal is definitive: the begin transaction left no barrier for this owner.
         code = begin_resp["code"]
+        state["barrier"] = None
         state["retry_after"] = now + retry_seconds
         _save_state(state_path, state)
         print(
@@ -589,17 +729,13 @@ def run_watchdog(
             "exit_code": 1,
         }
 
-    state["barrier"] = {
-        "owner": owner,
-        "adb_unit": adb_unit,
-        "expected_ready": sorted(expected_ready),
-        "expected_present": sorted(expected_present),
-        "reason": reason,
-    }
+    state["barrier"]["confirmed"] = True
     _save_state(state_path, state)
 
-    old_pid, new_pid, outcome, ready_after, record_code = _restart_and_verify(
+    old_pid, new_pid, outcome, ready_after, audit_block = _restart_and_verify(
         control_socket=control_socket,
+        state_path=state_path,
+        state=state,
         owner=owner,
         adb_unit=adb_unit,
         adb_bin=adb_bin,
@@ -625,5 +761,5 @@ def run_watchdog(
         overdue=overdue,
         now=now,
         retry_seconds=retry_seconds,
-        record_code=record_code,
+        audit_block=audit_block,
     )
