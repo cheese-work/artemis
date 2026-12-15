@@ -44,6 +44,7 @@ _PREFIX = re.compile(r"[0-9a-fA-F]{8}")
 _SETTABLE = {"host_id", "requested_by", "pinned", "device_ref"}
 _CAPTURE = {"pending", "recording", "stopped", "partial"}
 _TRANSFER = {"waiting_for_computer", "uploading", "uploaded", "failed"}
+_UPLOAD_TRANSFERS = {"uploading", "uploaded", "failed"}
 _MAX_CANDIDATES = 20
 _MAX_CURSOR_LEN = 512  # a safe-id (128) + a float, base64-encoded, fits with room
 
@@ -692,6 +693,19 @@ class RunCatalogRepository:
             conn.commit()
             return cursor.rowcount > 0
 
+    def is_tombstoned(self, session_id: str, *, db_path: Path | None = None) -> bool:
+        """True when ``run_meta`` marks ``session_id`` deleted."""
+        path = self.db_path if self.db_path is not None else db_path
+        try:
+            with db_session(path) as conn:
+                row = conn.execute(
+                    "SELECT deleted_at FROM run_meta WHERE session_id = ?",
+                    (session_id,),
+                ).fetchone()
+        except sqlite3.Error:
+            return False
+        return row is not None and row["deleted_at"] is not None
+
     def set_recording_state(
         self,
         session_id: str,
@@ -717,6 +731,43 @@ class RunCatalogRepository:
                 "transfer = COALESCE(excluded.transfer, transfer), "
                 "updated_at = excluded.updated_at",
                 (session_id, recording_id, capture, transfer, session_id),
+            )
+            conn.commit()
+            return cursor.rowcount > 0
+
+    def record_recording_transfer(
+        self,
+        session_id: str,
+        recording_id: str,
+        transfer: str,
+        *,
+        db_path: Path | None = None,
+    ) -> bool:
+        """Record an upload transfer event; ``uploaded`` is final and stops active capture."""
+        run_catalog.validate_session_id(session_id, strict=True)
+        run_catalog.validate_session_id(recording_id)
+        if transfer not in _UPLOAD_TRANSFERS:
+            raise ValueError(f"unknown upload transfer state: {transfer}")
+        path = self.db_path if self.db_path is not None else db_path
+        with db_session(path) as conn:
+            self._require_ready(conn)
+            cursor = conn.execute(
+                "INSERT INTO run_recording_state (session_id, recording_id, capture, transfer, "
+                f"updated_at) SELECT ?, ?, NULL, ?, {run_catalog.NOW_SQL} "
+                "WHERE EXISTS (SELECT 1 FROM run_meta WHERE session_id = ?) "
+                "ON CONFLICT (session_id, recording_id) DO UPDATE SET "
+                "capture = CASE "
+                "WHEN excluded.transfer = 'uploaded' "
+                "AND run_recording_state.capture IN ('pending', 'recording') "
+                "THEN 'stopped' "
+                "ELSE run_recording_state.capture "
+                "END, "
+                "transfer = excluded.transfer, "
+                "updated_at = excluded.updated_at "
+                "WHERE COALESCE(run_recording_state.transfer, '') != 'uploaded' "
+                "OR (excluded.transfer = 'uploaded' "
+                "AND run_recording_state.capture IN ('pending', 'recording'))",
+                (session_id, recording_id, transfer, session_id),
             )
             conn.commit()
             return cursor.rowcount > 0

@@ -794,3 +794,129 @@ async def test_a_file_that_vanishes_after_listing_does_not_break_bundle_or_stora
     assert not any(
         n.startswith("video/") for n in zipfile.ZipFile(io.BytesIO(bundle.content)).namelist()
     )
+
+
+@pytest.mark.asyncio
+async def test_admin_delete_blocks_during_host_upload_then_allows_after_uploaded_and_410s_late_post(
+    library, admin, monkeypatch, tmp_path
+):
+    import base64
+    from hashlib import sha256
+    import subprocess
+
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    from apps.admin_console.routers import agent as agent_router
+    from apps.admin_console.services import host_registry as hr
+    from apps.admin_console.services import recording_conversion as rc_module
+    from apps.admin_console.services.host_registry import host_registry
+    from apps.admin_console.services.recording_assignments import RecordingAssignmentStore
+
+    monkeypatch.setenv("ARTEMIS_HOST_AGENT", "enabled")
+    monkeypatch.setattr(host_registry, "db_path", library.db)
+    monkeypatch.setattr(agent_router, "_staging_root", lambda: tmp_path / "recording-uploads")
+    monkeypatch.setattr(agent_router, "_artifact_root", lambda: tmp_path / "recording-artifacts")
+    monkeypatch.setattr(
+        agent_router, "_conversion_root", lambda: tmp_path / "recording-conversions"
+    )
+    monkeypatch.setattr(rc_module, "TRACES_PATH", library.traces)
+    host_registry.reset_memory()
+    agent_router._reset_upload_store()
+
+    try:
+        service = agent_router._conversion_service()
+        monkeypatch.setattr(
+            service,
+            "_ffmpeg_runner",
+            lambda cmd, _timeout: subprocess.CompletedProcess(cmd, 0, b"", b""),
+        )
+
+        key = Ed25519PrivateKey.generate()
+        public = base64.b64encode(
+            key.public_key().public_bytes(
+                serialization.Encoding.Raw, serialization.PublicFormat.Raw
+            )
+        ).decode()
+        code = host_registry.create_code("admin@example.com")["code"]
+        enrolled = host_registry.enroll(
+            {
+                "code": code,
+                "public_key": public,
+                "signature": base64.b64encode(key.sign(hr.enroll_message(code, public))).decode(),
+                "name": "Lab Host",
+                "os": "Linux",
+                "agent_version": "0.1.0",
+                "protocol_version": hr.PROTOCOL_VERSION,
+            }
+        )
+        host_id = enrolled["host_id"]
+        token = host_registry.begin_connection(
+            {
+                "id": host_id,
+                "agent_version": "0.1.0",
+                "protocol_version": hr.PROTOCOL_VERSION,
+            }
+        )["token"]
+        agent_headers = {"Authorization": f"Bearer {token}"}
+
+        sid = library.seed("host recorded run")
+        recording_id = RecordingAssignmentStore(library.db).assign(host_id, sid, 1).recording_id
+        assert run_catalog_repo.set_recording_state(sid, recording_id, capture="recording")
+
+        payload = b"host-mkv-segment"
+        digest = sha256(payload).hexdigest()
+        upload_body = {
+            "session_id": sid,
+            "recording_id": recording_id,
+            "segment": 1,
+            "last": True,
+            "length": len(payload),
+            "sha256": digest,
+        }
+
+        async with admin:
+            created = await admin.post(
+                "/api/agent/uploads", headers=agent_headers, json=upload_body
+            )
+            assert created.status_code == 200 and created.json()["complete"] is False
+            upload_id = created.json()["upload_id"]
+
+            blocked = await admin.post(f"/api/runs/{sid}/delete")
+            assert blocked.status_code == 409 and blocked.json()["error"] == "run_pending_upload"
+            assert await _exists(admin, sid)
+
+            finished = await admin.patch(
+                f"/api/agent/uploads/{upload_id}",
+                headers=agent_headers
+                | {"Upload-Offset": "0", "Upload-Checksum": f"sha256 {digest}"},
+                content=payload,
+            )
+            assert finished.status_code == 200 and finished.json()["complete"] is True
+            assert await asyncio.to_thread(service.wait_for_idle, 5.0)
+
+            shown = (await _run(admin, sid)).json()
+            assert shown["recordings"] == [
+                {
+                    "recording_id": recording_id,
+                    "capture": "stopped",
+                    "transfer": "uploaded",
+                }
+            ]
+
+            deleted = await admin.post(f"/api/runs/{sid}/delete")
+            assert deleted.status_code == 200 and deleted.json() == {
+                "session_id": sid,
+                "cleanup": "done",
+            }
+
+            late = await admin.post("/api/agent/uploads", headers=agent_headers, json=upload_body)
+            assert late.status_code == 410
+            assert late.json() == {
+                "detail": "The run was deleted.",
+                "code": "run_deleted",
+                "fix": "The run was deleted. Delete the local copy.",
+            }
+    finally:
+        agent_router._reset_upload_store()
+        host_registry.reset_memory()
