@@ -80,8 +80,15 @@ except ImportError:
 router = APIRouter(tags=["tasks"])
 logger = logging.getLogger(__name__)
 
-# Lifecycle events every stream historically received; each names a run.
-_RUN_BOUND_EVENTS = ("session_started", "session_ended", "background_tasks_updated")
+# Lifecycle events that bind to the run they name.
+_RUN_BOUND_EVENTS = (
+    "session_started",
+    "session_ended",
+    "session_requeued",
+    "background_tasks_updated",
+)
+# Historical lifecycle events delivered across runs on open-mode named streams.
+_OPEN_NAMED_STREAM_EVENTS = ("session_started", "session_ended", "background_tasks_updated")
 _DROP = object()
 
 
@@ -756,6 +763,7 @@ async def _status_payload() -> dict[str, Any]:
 
     # Unified Global Queue: merge web tasks and external SDK/CLI device queue tickets
     global_queued = DeviceExecutionLock.get_queued_tasks()
+    positions = DeviceExecutionLock.queue_positions()
     seen_ids = set()
     queue_data: list[dict[str, Any]] = []
 
@@ -763,13 +771,16 @@ async def _status_payload() -> dict[str, Any]:
         sid = item.get("session_id")
         if sid:
             seen_ids.add(str(sid))
-        queue_data.append({key: value for key, value in item.items() if key != "smartqa_job"})
+        queue_data.append(
+            {key: value for key, value in item.items() if key != "smartqa_job"}
+            | {"queue_position": positions.get(item.get("queue_ticket"))}
+        )
 
     for g_item in global_queued:
         sid = str(g_item.get("session_id"))
         if sid not in seen_ids:
             seen_ids.add(sid)
-            queue_data.append(g_item)
+            queue_data.append(g_item | {"queue_position": positions.get(g_item.get("token"))})
 
     if is_running:
         is_paused = state.is_paused
@@ -878,9 +889,13 @@ async def stream_events(
                     if may_see(event_session_id)
                     else _DROP
                 )
-            if event_type in _RUN_BOUND_EVENTS and str(event_session_id) != session_id:
+            if event_type in _RUN_BOUND_EVENTS and (
+                not event_session_id or str(event_session_id) != session_id
+            ):
                 return _DROP
             return present_session_data(scope, session_id, data)
+        if event_type in _RUN_BOUND_EVENTS:
+            return _DROP
         return _DROP if firehose else present_session_data(scope, session_id, data)
 
     async def event_generator():
@@ -892,18 +907,18 @@ async def stream_events(
                 data = scoped_payload(event_type, data)
                 if data is _DROP:
                     return
-                # Global queue lifecycle events should always be delivered
-                if event_type not in _RUN_BOUND_EVENTS:
+                # Historical global lifecycle events that open-mode named streams expect
+                if event_type not in _OPEN_NAMED_STREAM_EVENTS:
                     # Filter events by session_id when subscribed to a specific session
                     if session_id and session_id not in ("all", "active"):
-                        evt_session_id = None
-                        if isinstance(data, dict):
-                            evt_session_id = data.get("session_id")
+                        evt_session_id = data.get("session_id") if isinstance(data, dict) else None
 
-                        if evt_session_id and str(evt_session_id) != str(session_id):
+                        if event_type in _RUN_BOUND_EVENTS:
+                            if not evt_session_id or str(evt_session_id) != str(session_id):
+                                return
+                        elif evt_session_id and str(evt_session_id) != str(session_id):
                             return
-
-                        if (
+                        elif (
                             not evt_session_id
                             and state.active_session_id
                             and str(state.active_session_id) != str(session_id)
