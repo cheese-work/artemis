@@ -150,7 +150,7 @@ setup(
         ],
     ),
     package_data={
-        "artemis": ["**/*.json", "**/*.md"],
+        "artemis": ["**/*.json", "**/*.md", "**/*.sql.tmpl"],
         "artemis.resources": ["config/*.jsonc", "showcase_ui/*", "showcase_ui/**/*"],
         "apps.admin_console": ["index.html"],
         "apps.admin_console.core": ["preview_demo_clip.mp4"],
