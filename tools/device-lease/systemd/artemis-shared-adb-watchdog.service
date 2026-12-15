@@ -1,0 +1,9 @@
+[Unit]
+Description=Shared ADB server watchdog under broker maintenance barrier (CHE-12410 D4b)
+
+[Service]
+Type=oneshot
+UMask=0077
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PATH=%h/.local/bin:%h/Android/Sdk/platform-tools:/usr/local/bin:/usr/bin:/bin
+ExecStart=/mnt/ssd2/artemis-device-lease/releases/current/tools/device-lease/device-lease --control-socket %h/.local/state/artemis-device-lease/leader/control.sock adb-watchdog --registry /mnt/ssd2/artemis-device-lease/registry.json --state-dir %h/.local/state/artemis-device-lease --adb-unit artemis-shared-adb.service
