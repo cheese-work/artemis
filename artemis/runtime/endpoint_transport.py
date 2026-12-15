@@ -45,7 +45,7 @@ import subprocess
 import threading
 from typing import TYPE_CHECKING, Any
 
-from artemis.runtime import device_policy
+from artemis.runtime import device_policy, operation_authority
 from artemis.runtime.adb_endpoint import AdbEndpoint, AdbSession, current_adb_endpoint
 
 if TYPE_CHECKING:
@@ -190,11 +190,13 @@ class EndpointTransport:
 
     def run(self, arguments: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess:
         device_policy.authorize(arguments)
+        operation_authority.enforce(arguments)
         self._preflight()
         return self.session.run(arguments, **kwargs)
 
     def popen(self, arguments: Sequence[str], **kwargs: Any) -> subprocess.Popen:
         device_policy.authorize(arguments)
+        operation_authority.enforce(arguments)
         self._preflight()
         kwargs.setdefault("env", self.environment())
         return subprocess.Popen(self.command(arguments), **kwargs)  # noqa: S603
@@ -203,6 +205,7 @@ class EndpointTransport:
         self, arguments: Sequence[str], **kwargs: Any
     ) -> asyncio.subprocess.Process:
         device_policy.authorize(arguments)
+        operation_authority.enforce(arguments)
         # The pre-check is a blocking connect (up to its timeout on a filtered port): keep it
         # off the event loop so one slow endpoint cannot stall every other coroutine.
         await asyncio.to_thread(self._preflight)
