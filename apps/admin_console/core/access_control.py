@@ -633,12 +633,35 @@ async def require_lifecycle_token(request: Request) -> None:
         )
 
 
-async def require_effective_loopback(request: Request) -> None:
-    """Admit only a direct local caller: loopback peer, no proxy forwarding."""
+def _is_direct_local(request: HTTPConnection) -> bool:
+    """A loopback peer that no proxy (Tailscale Serve, cloudflared) forwarded."""
     forwarded = any(
         name.lower() in _FORWARDING_HEADERS for name, _value in request.scope.get("headers", ())
     )
-    if forwarded or not _is_loopback_request(request):
+    return _is_loopback_request(request) and not forwarded
+
+
+async def require_run_submitter(
+    request: Request, identity: AccessIdentity = Depends(public_tier)
+) -> None:
+    """In cloudflare mode a run needs a verified user or service, or a direct local caller.
+
+    The local CLI and MCP submit over loopback without a token.
+    """
+    if identity.auth_mode == "open" or identity.email or identity.service_principal:
+        return
+    if not _is_direct_local(request):
+        raise AdminAPIError(
+            401,
+            "Sign in through Cloudflare Access before starting a run.",
+            "not_signed_in",
+            "Open the protected SmartQA URL and sign in, then retry.",
+        )
+
+
+async def require_effective_loopback(request: Request) -> None:
+    """Admit only a direct local caller: loopback peer, no proxy forwarding."""
+    if not _is_direct_local(request):
         raise AdminAPIError(
             403,
             "This endpoint is local-only.",

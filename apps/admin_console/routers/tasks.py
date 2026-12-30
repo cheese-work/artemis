@@ -30,6 +30,7 @@ from apps.admin_console.core.access_control import (
     AdminAPIError,
     public_tier,
     require_qa_or_service,
+    require_run_submitter,
 )
 from apps.admin_console.core.device_ownership import (
     may_use_device,
@@ -148,7 +149,7 @@ async def get_models(actor: OwnerScope = Depends(actor_scope)):
     return await model_discovery.catalog()
 
 
-@router.post("/api/run")
+@router.post("/api/run", dependencies=[Depends(require_run_submitter)])
 async def run_task(
     request: RunRequest,
     actor: OwnerScope = Depends(actor_scope),

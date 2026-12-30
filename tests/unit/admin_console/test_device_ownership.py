@@ -410,7 +410,10 @@ async def test_run_on_an_unowned_browser_phone_is_refused_for_a_qa(cloudflare, s
 
 @pytest.mark.asyncio
 async def test_run_with_no_identity_on_a_browser_phone_is_refused(cloudflare, submit):
-    response = await _run(None, device_serial=QA1_PHONE)
+    """A direct local caller may submit unsigned, but never to somebody's phone."""
+    transport = ASGITransport(app=app, client=("127.0.0.1", 51000))
+    async with AsyncClient(transport=transport, base_url="http://localhost") as client:
+        response = await client.post("/api/run", json={"goal": "x", "device_serial": QA1_PHONE})
 
     assert response.status_code == 403
     assert response.json()["code"] == "device_not_yours"

@@ -34,9 +34,10 @@ JWKS, issuer, and audience before using its email claim. Forwarded email headers
 are not trusted.
 
 Requests without a valid Cloudflare JWT, including tailnet requests that bypass
-Cloudflare Access, do not receive an authenticated identity. The `/api/run`,
-`/api/stop`, and `/api/resume` task controls and the ADB WebSocket bridge remain
-public-tier. Provider and device mutations, including replay, require admin
+Cloudflare Access, do not receive an authenticated identity. In Cloudflare mode
+`POST /api/run` refuses them with 401 unless the caller is on the server host and
+no proxy forwarded the request (the local CLI and MCP). The `/api/stop` and
+`/api/resume` task controls and the ADB WebSocket bridge remain public-tier. Provider and device mutations, including replay, require admin
 identity; the approved ADB key-healing and emulator-dismissal recovery actions
 require a signed QA identity. Granting admin access to a remote tailnet client
 requires an explicitly approved authenticated route; do not treat network
