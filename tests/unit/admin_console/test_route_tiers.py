@@ -12,6 +12,7 @@ from apps.admin_console.core.access_control import (
     require_lifecycle_token,
     require_qa,
     require_qa_or_service,
+    require_run_submitter,
     require_websocket_admin,
     route_tier,
 )
@@ -66,6 +67,9 @@ def _assert_routes_have_declared_tiers(routes):
             assert require_lifecycle_token in dependency_calls, f"Missing lifecycle guard: {path}"
         if tier == "loopback":
             assert require_effective_loopback in dependency_calls, f"Missing loopback guard: {path}"
+        # Public tier, but starting a run still needs a sign-in or a direct local caller.
+        if path == "/api/run":
+            assert require_run_submitter in dependency_calls, f"Missing run guard: {path}"
         # The agent bypass prefix and the agent tier are the same set, both ways.
         assert path.startswith("/api/agent/") == (tier == "agent"), f"Tier/prefix mismatch: {path}"
         if tier == "agent":
