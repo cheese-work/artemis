@@ -616,8 +616,8 @@ async def test_submit_records_the_verified_identity_as_requester(cloudflare, mon
     assert enqueue.await_args.kwargs["requested_by"] == QA1
 
 
-@pytest.mark.asyncio
-async def test_submit_without_identity_gets_no_owner(cloudflare, monkeypatch):
+@pytest.fixture
+def submit(cloudflare, monkeypatch):
     enqueue = AsyncMock(return_value={"status": "queued", "tasks": []})
     monkeypatch.setattr(task_queue_service, "enqueue_tasks", enqueue)
     monkeypatch.setattr(
@@ -625,9 +625,39 @@ async def test_submit_without_identity_gets_no_owner(cloudflare, monkeypatch):
         "run_device_submission_probe",
         AsyncMock(return_value=_SHARED_READY),
     )
+    return enqueue
 
-    assert (await _post(None, "/api/run", json={"goal": "x"})).status_code == 200
-    assert enqueue.await_args.kwargs["requested_by"] is None
+
+async def _submit_from(peer: str, body: dict, **headers: str):
+    transport = ASGITransport(app=app, client=(peer, 51000))
+    async with AsyncClient(transport=transport, base_url="http://localhost") as client:
+        return await client.post("/api/run", json=body, headers=headers)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", [{"goal": "x"}, {}])
+@pytest.mark.parametrize(
+    ("peer", "headers"),
+    [
+        ("203.0.113.9", {}),
+        # Tailscale Serve and cloudflared both reach the console over loopback.
+        ("127.0.0.1", {"X-Forwarded-For": "100.64.0.7"}),
+        ("127.0.0.1", {"CF-Connecting-IP": "203.0.113.9"}),
+    ],
+)
+async def test_remote_submit_without_identity_is_refused(submit, peer, headers, body):
+    response = await _submit_from(peer, body, **headers)
+
+    assert response.status_code == 401
+    assert response.json()["code"] == "not_signed_in"
+    submit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_direct_local_submit_without_identity_gets_no_owner(submit):
+    """The local CLI and MCP submit over loopback with no token (runtime/daemon_client.py)."""
+    assert (await _submit_from("127.0.0.1", {"goal": "x"})).status_code == 200
+    assert submit.await_args.kwargs["requested_by"] is None
 
 
 @pytest.mark.asyncio
