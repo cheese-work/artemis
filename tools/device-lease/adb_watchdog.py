@@ -55,6 +55,12 @@ def _read_adb_devices(adb_bin):
     return True, parsed, ready
 
 
+def _clean_serials(raw):
+    if not isinstance(raw, list):
+        return []
+    return sorted({s for s in raw if isinstance(s, str) and s.strip()})
+
+
 def _clean_barrier(raw):
     if not isinstance(raw, dict):
         return None
@@ -80,6 +86,7 @@ def _clean_barrier(raw):
         else DEFAULT_ADB_UNIT,
         "expected_ready": sorted(set(expected_ready)),
         "expected_present": sorted(set(expected_present)),
+        "overdue": _clean_serials(raw.get("overdue")),
         "reason": reason if isinstance(reason, str) and reason.strip() else "adb-watchdog:recover",
     }
 
@@ -114,6 +121,7 @@ def _clean_audit(raw):
 def _load_state(path):
     default = {
         "missing_since": {},
+        "restart_suppressed": [],
         "retry_after": None,
         "last_ready_rig": [],
         "barrier": None,
@@ -129,22 +137,17 @@ def _load_state(path):
         return default
     missing = data.get("missing_since")
     retry_after = data.get("retry_after")
-    last_ready = data.get("last_ready_rig")
     if not isinstance(missing, dict):
         missing = {}
     clean_missing = {
         k: float(v) for k, v in missing.items() if isinstance(k, str) and type(v) in (int, float)
     }
     clean_retry = float(retry_after) if type(retry_after) in (int, float) else None
-    clean_last_ready = (
-        sorted({s for s in last_ready if isinstance(s, str) and s.strip()})
-        if isinstance(last_ready, list)
-        else []
-    )
     return {
         "missing_since": clean_missing,
+        "restart_suppressed": _clean_serials(data.get("restart_suppressed")),
         "retry_after": clean_retry,
-        "last_ready_rig": clean_last_ready,
+        "last_ready_rig": _clean_serials(data.get("last_ready_rig")),
         "barrier": _clean_barrier(data.get("barrier")),
         "pending_audit": _clean_audit(data.get("pending_audit")),
     }
@@ -463,11 +466,15 @@ def _restart_and_verify(
         deadline = time.monotonic() + float(ready_timeout)
         adb_ready = False
         while True:
-            passed, ready_after, _ = _check_ready(
+            passed, ready_after, present_after = _check_ready(
                 systemctl_bin, adb_unit, adb_bin, rig_serials, expected_ready, expected_present
             )
             if passed:
                 adb_ready = True
+                # Persist with the audit so a lost acknowledgement cannot rearm a stuck phone.
+                attempted = set(overdue) | set(state["barrier"]["overdue"])
+                suppressed = (set(state["restart_suppressed"]) | attempted) - present_after
+                state["restart_suppressed"] = sorted(suppressed)
                 break
             if time.monotonic() >= deadline:
                 break
@@ -803,6 +810,12 @@ def _run_watchdog_locked(
         state["last_ready_rig"] = sorted(ready_rig_before)
     missing_now = usb_serials - set(parsed_adb) if adb_ok else set(usb_serials)
 
+    # Suppress only per-phone triggers. An unreadable ADB server still needs recovery.
+    if adb_ok and sysfs_ok:
+        suppressed = set(state["restart_suppressed"]) & missing_now
+        state["restart_suppressed"] = sorted(suppressed)
+        missing_now -= suppressed
+
     prior_missing = state["missing_since"]
     updated_missing = {s: prior_missing.get(s, now) for s in sorted(missing_now)}
     state["missing_since"] = updated_missing
@@ -854,6 +867,7 @@ def _run_watchdog_locked(
         "adb_unit": adb_unit,
         "expected_ready": sorted(expected_ready),
         "expected_present": sorted(expected_present),
+        "overdue": overdue,
         "reason": reason,
     }
     _save_state(state_path, state)

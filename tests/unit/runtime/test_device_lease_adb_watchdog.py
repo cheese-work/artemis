@@ -433,6 +433,41 @@ sys.exit(2)
         self.assertEqual(res2["old_pid"], 4200)
         self.assertEqual(res2["new_pid"], 4300)
 
+    def test_persistent_missing_phone_restarts_once_until_seen_again(self):
+        self._plug_usb("rig-1")
+        self._plug_usb("rig-2")
+        healthy = [("rig-2", "device")]
+        self._set_adb_devices(healthy)
+        state = json.loads(self.adb_state.read_text())
+        state["restore_on_restart"] = healthy
+        self.adb_state.write_text(json.dumps(state))
+
+        self.assertEqual(self._run_watchdog()["action"], "noop")
+        self.now += 180
+        result = self._run_watchdog()
+        self.assertEqual(result["action"], "restarted")
+        self.assertEqual(result["ready_after"], ["rig-2"])
+        maint = rpc(self.ctrl_sock, {"op": "maintenance", "args": {"action": "status"}})
+        self.assertFalse(maint["active"])
+
+        for _ in range(30):
+            self.now += 60
+            self._run_watchdog()
+        self.assertEqual(len(self._systemctl_events()), 1)
+        self.assertTrue(self._systemctl_events()[0]["maintenance_active"])
+        restart_audits = [e for e in self._audit_events() if e["event"] == "shared_adb_restart"]
+        self.assertEqual([e["device_id"] for e in restart_audits], ["rig-1"])
+
+        self._set_adb_devices([("rig-1", "device"), *healthy], pid=4200)
+        self.assertEqual(self._run_watchdog()["action"], "noop")
+        self._set_adb_devices(healthy, pid=4200, next_pid=4300)
+        self.assertEqual(self._run_watchdog()["action"], "noop")
+        self.now += 180
+        result = self._run_watchdog()
+        self.assertEqual(result["action"], "restarted")
+        self.assertEqual(result["ready_after"], ["rig-1", "rig-2"])
+        self.assertEqual(len(self._systemctl_events()), 2)
+
     def test_barrier_timeout_skips_restart_and_retries_in_10_min(self):
         # Active lease prevents maintenance begin from draining within begin_timeout.
         lease = self.broker.acquire(
