@@ -333,12 +333,19 @@ class ComposeTests(unittest.TestCase):
             live.pop(identity["pid"])
             return True
 
+        def fake_adb(_group, _device_id, args, _timeout):
+            if args == ["shell", "settings", "get", "system", "screen_brightness"]:
+                return "128\n"
+            if args == ["shell", "settings", "get", "global", "stay_on_while_plugged_in"]:
+                return "3\n"
+            return ""
+
         with (
             patch.object(broker.recovery_io, "_daemon_pid", return_value=999),
             patch.object(broker.recovery_io, "_descendants", return_value=set()),
             patch.object(broker.recovery_io, "_identity", side_effect=lambda pid: live.get(pid)),
             patch.object(broker.recovery_io, "_stop", side_effect=stop),
-            patch.object(broker.recovery_io, "_adb", return_value=""),
+            patch.object(broker.recovery_io, "_adb", side_effect=fake_adb),
         ):
             broker.maintain()
         state = self.root / "state"

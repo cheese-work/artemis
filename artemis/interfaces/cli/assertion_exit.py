@@ -69,13 +69,26 @@ def merge_timing_test_summary(
     package: str,
     run_id: str | None = None,
     component: str | None = None,
+    endpoint_identity: str | None = None,
+    runner_sha: str | None = None,
+    case_pin: str | None = None,
+    app_pin: str | None = None,
+    state_pin: str | None = None,
+    expected_sha256: str | None = None,
+    expected_runs: int | None = None,
+    expected_max_median_ms: float | None = None,
+    expected_max_p90_ms: float | None = None,
+    baseline_report_path=None,
+    baseline_sha256: str | None = None,
+    baseline_app_pin: str | None = None,
+    max_median_ratio: float | None = None,
 ) -> dict:
     """Fold a verified host cold-start timing report into a native ``test_summary``.
 
     Fail closed: a missing, unreadable, tampered, or mismatched timing report
-    (including an omitted, blank, or mismatched ``run_id``) produces an
-    inconclusive native summary regardless of any LLM output or caller-supplied
-    ``test_summary``.
+    (including an omitted, blank, or mismatched ``run_id`` or any caller-declared
+    expected identity or baseline binding mismatch) produces an inconclusive
+    native summary regardless of any LLM output or caller-supplied ``test_summary``.
     """
     from artemis.runtime.cold_start_timing import verify_cold_start_report
 
@@ -86,6 +99,19 @@ def merge_timing_test_summary(
             package=package,
             run_id=run_id if isinstance(run_id, str) else "",
             component=component,
+            endpoint_identity=endpoint_identity,
+            runner_sha=runner_sha,
+            case_pin=case_pin,
+            app_pin=app_pin,
+            state_pin=state_pin,
+            expected_sha256=expected_sha256,
+            expected_runs=expected_runs,
+            expected_max_median_ms=expected_max_median_ms,
+            expected_max_p90_ms=expected_max_p90_ms,
+            baseline_report_path=baseline_report_path,
+            baseline_sha256=baseline_sha256,
+            baseline_app_pin=baseline_app_pin,
+            max_median_ratio=max_median_ratio,
         )
     except (OSError, ValueError, TypeError, KeyError) as exc:
         return {

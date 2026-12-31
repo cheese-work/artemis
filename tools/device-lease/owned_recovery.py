@@ -6,9 +6,10 @@ This adapter accepts local bindings only. Neither successful cleanup nor TTL
 releases a device.
 """
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -18,11 +19,12 @@ import sqlite3
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 import zipfile
 import zlib
 
-from broker import process_identity
+from broker import is_autoclean_scoped, process_identity, validate_snapshot
 from recovery import validate_app_change_sequence, validate_change
 
 SETTINGS = {
@@ -30,6 +32,11 @@ SETTINGS = {
     "screen_brightness": ("system", "screen_brightness"),
     "stay_on_while_plugged_in": ("global", "stay_on_while_plugged_in"),
 }
+
+RESTORE_SETTINGS = (
+    ("screen_brightness", ("system", "screen_brightness")),
+    ("stay_on_while_plugged_in", ("global", "stay_on_while_plugged_in")),
+)
 
 DETECT_ONLY_SETTINGS = {
     "airplane_mode_on": ("global", "airplane_mode_on"),
@@ -42,8 +49,17 @@ DETECT_ONLY_SETTINGS = {
 }
 
 _PACKAGE_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+")
+_PACKAGE_LINE_RE = re.compile(r"package:[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+")
 _SETTING_VALUE_RE = re.compile(r"-?\d+(?:\.\d+)?")
 _TIME_RE = r"\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}"
+_TZ_OFFSET_RE = re.compile(r"^([+-])(\d{2}):?(\d{2})$")
+_BOOT_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,128}")
+_ALARM_CLOCK_CHANGE_RE = re.compile(r"\bmLastTimeChangeClockTime=(-?\d+)(?:=|\s|$)")
+_ALARM_REALTIME_VALUE_RE = re.compile(r"--|[+-]?(?:\d+(?:d|h|m|s|ms))+|\d+")
+_ALARM_REALTIME_CHANGE_RE = re.compile(
+    rf"\bmLastTimeChangeRealtime=({_ALARM_REALTIME_VALUE_RE.pattern})(?=\s|$)"
+)
+_MAX_CLOCK_DRIFT_SECONDS = 5.0
 _APK_SIG_BLOCK_MAGIC = b"APK Sig Block 42"
 _APK_SIG_V2_ID = 0x7109871A
 _APK_SIG_V3_ID = 0xF05368C0
@@ -238,6 +254,66 @@ def _apk_signer_sha256s(apk_path):
     if not digests:
         raise ValueError(f"no signing certificate found in {path}")
     return ",".join(sorted(set(digests)))
+
+
+def _parse_third_party_packages(pm_output):
+    package_names = []
+    for raw_line in pm_output.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if not line.startswith("package:"):
+            raise ValueError("invalid third-party package listing")
+        pkg = line[len("package:") :]
+        if not _PACKAGE_NAME_RE.fullmatch(pkg):
+            raise ValueError("invalid package name")
+        package_names.append(pkg)
+    return sorted(set(package_names))
+
+
+def _parse_device_tz(raw_offset):
+    match = _TZ_OFFSET_RE.fullmatch(raw_offset.strip())
+    if not match:
+        raise ValueError(f"invalid device timezone offset: {raw_offset!r}")
+    sign, hours, minutes = match.groups()
+    hh, mm = int(hours), int(minutes)
+    if hh > 23 or mm > 59:
+        raise ValueError(f"invalid device timezone offset: {raw_offset!r}")
+    delta = timedelta(hours=hh, minutes=mm)
+    return timezone(-delta if sign == "-" else delta)
+
+
+def _parse_device_clock(raw_output):
+    parts = raw_output.strip().split()
+    if len(parts) != 2 or not re.fullmatch(r"\d+", parts[0]):
+        raise ValueError(f"invalid device clock output: {raw_output!r}")
+    device_epoch = int(parts[0])
+    tz_str = parts[1]
+    _parse_device_tz(tz_str)
+    return device_epoch, tz_str
+
+
+def _parse_boot_id(raw_output):
+    boot_id = raw_output.strip()
+    if (
+        not boot_id
+        or "\n" in boot_id
+        or _ACCOUNT_ERROR_RE.match(boot_id)
+        or not _BOOT_ID_RE.fullmatch(boot_id)
+    ):
+        raise ValueError(f"invalid device boot_id: {raw_output!r}")
+    return boot_id
+
+
+def _parse_alarm_clock_state(alarm_output):
+    lines = [line.strip() for line in alarm_output.splitlines() if line.strip()]
+    if not lines or _ACCOUNT_ERROR_RE.match(lines[0]):
+        raise ValueError("error in dumpsys alarm output")
+    clock_matches = _ALARM_CLOCK_CHANGE_RE.findall(alarm_output)
+    rt_matches = _ALARM_REALTIME_CHANGE_RE.findall(alarm_output)
+    if len(clock_matches) != 1 or len(rt_matches) != 1:
+        raise ValueError("missing or ambiguous time-change state in dumpsys alarm")
+    return int(clock_matches[0]), rt_matches[0]
 
 
 def _parse_pm_paths(pm_output, package):
@@ -447,16 +523,30 @@ def _active_package_version_code(dumpsys_text, package):
 
 class OwnedRecovery:
     def __init__(
-        self, db_path, *, registry=None, adb="adb", multica="multica", monotonic=time.monotonic
+        self,
+        db_path,
+        *,
+        registry=None,
+        adb="adb",
+        multica="multica",
+        monotonic=time.monotonic,
+        clock=time.time,
     ):
-        self.db_path, self.adb, self.multica, self.monotonic = (
+        self.db_path, self.adb, self.multica, self.monotonic, self.clock = (
             Path(db_path),
             adb,
             multica,
             monotonic,
+            clock,
         )
         self._fenced = set()
         self.registry = registry
+        self._snapshot_clocks = {}
+        self._clock_lock = threading.Lock()
+
+    def consume_snapshot_clock(self, device_id, endpoint):
+        with self._clock_lock:
+            return self._snapshot_clocks.pop((device_id, endpoint), None)
 
     def _changes(self, group):
         with sqlite3.connect(self.db_path) as conn:
@@ -584,22 +674,20 @@ class OwnedRecovery:
                 raise TimeoutError("snapshot timeout")
             return left
 
+        boot_id_before = _parse_boot_id(
+            self._adb_endpoint(
+                endpoint, ["shell", "cat", "/proc/sys/kernel/random/boot_id"], remaining()
+            )
+        )
+        alarm_before = _parse_alarm_clock_state(
+            self._adb_endpoint(endpoint, ["shell", "dumpsys", "alarm"], remaining())
+        )
         pm_output = self._adb_endpoint(
             endpoint, ["shell", "pm", "list", "packages", "-3"], remaining()
         )
-        package_names = []
-        for raw_line in pm_output.splitlines():
-            line = raw_line.strip()
-            if not line:
-                continue
-            if not line.startswith("package:"):
-                raise ValueError("invalid third-party package listing")
-            pkg = line[len("package:") :]
-            if not _PACKAGE_NAME_RE.fullmatch(pkg):
-                raise ValueError("invalid package name")
-            package_names.append(pkg)
+        package_names = _parse_third_party_packages(pm_output)
         packages = {}
-        for pkg in sorted(set(package_names)):
+        for pkg in package_names:
             dump = self._adb_endpoint(endpoint, ["shell", "dumpsys", "package", pkg], remaining())
             pkg_info = _parse_package_snapshot(dump, pkg)
             remote_apk = _parse_pm_paths(
@@ -639,6 +727,30 @@ class OwnedRecovery:
             )
             for direction in ("forward", "reverse")
         }
+        sample_host_before = self.clock()
+        device_epoch, device_tz = _parse_device_clock(
+            self._adb_endpoint(endpoint, ["shell", "date", "+%s %z"], remaining())
+        )
+        boot_id_after = _parse_boot_id(
+            self._adb_endpoint(
+                endpoint, ["shell", "cat", "/proc/sys/kernel/random/boot_id"], remaining()
+            )
+        )
+        alarm_after = _parse_alarm_clock_state(
+            self._adb_endpoint(endpoint, ["shell", "dumpsys", "alarm"], remaining())
+        )
+        if boot_id_before != boot_id_after or alarm_before != alarm_after:
+            raise ValueError(f"device boot or clock changed during snapshot for {device_id}")
+        last_change_clock, last_change_realtime = alarm_after
+        with self._clock_lock:
+            self._snapshot_clocks[(device_id, endpoint)] = (
+                device_epoch,
+                device_tz,
+                sample_host_before,
+                boot_id_after,
+                last_change_clock,
+                last_change_realtime,
+            )
         return {
             "packages": packages,
             "settings": settings,
@@ -906,5 +1018,208 @@ class OwnedRecovery:
                 return observed_version in allowed_versions
             # A legacy HOME intent lacks comparable state. Never claim a successful no-op.
             return False
+        except Exception:
+            return False
+
+    def _load_snapshots(self, group):
+        if self.registry is None or not is_autoclean_scoped(group, self.registry):
+            raise ValueError("group not autoclean scoped")
+        devices = group.get("devices") or []
+        with sqlite3.connect(self.db_path) as conn:
+            rows = {
+                r[0]: (r[1], json.loads(r[2]))
+                for r in conn.execute(
+                    "SELECT device_id, captured_at, snapshot FROM broker_snapshots WHERE lease_id=?",
+                    (group["lease_id"],),
+                ).fetchall()
+            }
+            clock_rows = {
+                r[0]: (r[1], r[2], r[3], r[4], r[5], r[6], r[7])
+                for r in conn.execute(
+                    "SELECT device_id, sample_host_time, grant_host_time, device_epoch, "
+                    "device_tz, device_boot_id, last_time_change_clock, "
+                    "last_time_change_realtime FROM broker_snapshot_clocks WHERE lease_id=?",
+                    (group["lease_id"],),
+                ).fetchall()
+            }
+        snapshots = {}
+        for device in devices:
+            device_id = device["device_id"]
+            if device_id not in rows:
+                raise ValueError(f"missing grant snapshot for {device_id}")
+            captured_at, snap = rows[device_id]
+            if type(captured_at) not in (int, float) or not math.isfinite(captured_at):
+                raise ValueError(f"invalid snapshot timestamp for {device_id}")
+            validate_snapshot(snap)
+            clock_basis = clock_rows.get(device_id)
+            if clock_basis is not None:
+                (
+                    sample_host_time,
+                    grant_host_time,
+                    device_epoch,
+                    device_tz,
+                    device_boot_id,
+                    last_change_clock,
+                    last_change_realtime,
+                ) = clock_basis
+                if (
+                    type(sample_host_time) not in (int, float)
+                    or not math.isfinite(sample_host_time)
+                    or type(grant_host_time) not in (int, float)
+                    or not math.isfinite(grant_host_time)
+                    or type(device_epoch) is not int
+                    or device_epoch < 0
+                    or not isinstance(device_tz, str)
+                    or not isinstance(device_boot_id, str)
+                    or type(last_change_clock) is not int
+                    or not isinstance(last_change_realtime, str)
+                    or not _ALARM_REALTIME_VALUE_RE.fullmatch(last_change_realtime)
+                ):
+                    raise ValueError(f"invalid grant clock basis for {device_id}")
+                _parse_device_tz(device_tz)
+                _parse_boot_id(device_boot_id)
+            snapshots[device_id] = (captured_at, snap, clock_basis)
+        return snapshots
+
+    def _clean_device_snapshot(
+        self, group, device_id, captured_at, snap, clock_basis, host_now, remaining
+    ):
+        pm_output = self._adb(
+            group, device_id, ["shell", "pm", "list", "packages", "-3"], remaining()
+        )
+        current_packages = _parse_third_party_packages(pm_output)
+        snap_packages = snap["packages"]
+        extra_packages = [pkg for pkg in current_packages if pkg not in snap_packages]
+        if extra_packages:
+            if clock_basis is None:
+                raise ValueError(f"missing grant clock basis for {device_id}")
+            (
+                sample_host_time,
+                grant_host_time,
+                grant_device_epoch,
+                grant_device_tz,
+                grant_boot_id,
+                grant_change_clock,
+                grant_change_realtime,
+            ) = clock_basis
+            clean_host_now = self.clock() if host_now is None else host_now
+            clean_boot_id = _parse_boot_id(
+                self._adb(
+                    group,
+                    device_id,
+                    ["shell", "cat", "/proc/sys/kernel/random/boot_id"],
+                    remaining(),
+                )
+            )
+            clean_change_clock, clean_change_realtime = _parse_alarm_clock_state(
+                self._adb(group, device_id, ["shell", "dumpsys", "alarm"], remaining())
+            )
+            if (
+                clean_boot_id != grant_boot_id
+                or (grant_change_clock, grant_change_realtime) != (0, "0")
+                or (clean_change_clock, clean_change_realtime) != (0, "0")
+            ):
+                raise ValueError(f"device boot or clock change detected for {device_id}")
+            clean_device_epoch, clean_device_tz = _parse_device_clock(
+                self._adb(group, device_id, ["shell", "date", "+%s %z"], remaining())
+            )
+            grant_tz = _parse_device_tz(grant_device_tz)
+            clean_tz = _parse_device_tz(clean_device_tz)
+            if clean_tz != grant_tz:
+                raise ValueError(f"device timezone changed for {device_id}")
+            grant_delay = grant_host_time - sample_host_time
+            device_elapsed = clean_device_epoch - grant_device_epoch
+            host_elapsed = clean_host_now - sample_host_time
+            if (
+                grant_delay < 0
+                or device_elapsed < 0
+                or host_elapsed < grant_delay
+                or abs(device_elapsed - host_elapsed) > _MAX_CLOCK_DRIFT_SECONDS
+            ):
+                raise ValueError(f"device clock uncertainty for {device_id}")
+            observed_forward_drift = max(0.0, device_elapsed - host_elapsed)
+            grant_device_bound = grant_device_epoch + math.ceil(
+                grant_delay + observed_forward_drift
+            )
+            to_uninstall = []
+            for pkg in extra_packages:
+                dump = self._adb(
+                    group, device_id, ["shell", "dumpsys", "package", pkg], remaining()
+                )
+                pkg_info = _parse_package_snapshot(dump, pkg)
+                install_ts = int(
+                    datetime.strptime(pkg_info["firstInstallTime"], "%Y-%m-%d %H:%M:%S")
+                    .replace(tzinfo=grant_tz)
+                    .timestamp()
+                )
+                if install_ts <= grant_device_bound or install_ts > clean_device_epoch:
+                    raise ValueError(f"ambiguous, future, or pre-grant install time for {pkg}")
+                to_uninstall.append(pkg)
+            for pkg in to_uninstall:
+                if (
+                    self._adb(group, device_id, ["uninstall", pkg], remaining()).strip()
+                    != "Success"
+                ):
+                    raise RuntimeError(f"failed to uninstall {pkg}")
+                post_lines = [
+                    line.strip()
+                    for line in self._adb(
+                        group, device_id, ["shell", "pm", "list", "packages", pkg], remaining()
+                    ).splitlines()
+                    if line.strip()
+                ]
+                if any(not _PACKAGE_LINE_RE.fullmatch(line) for line in post_lines):
+                    raise ValueError(f"invalid package readback for {pkg}")
+                if f"package:{pkg}" in post_lines:
+                    raise RuntimeError(f"package still installed after uninstall: {pkg}")
+
+        for key, (namespace, name) in RESTORE_SETTINGS:
+            before = snap["settings"][key]
+            expected = before if before is not None else "null"
+            current = self._adb(
+                group, device_id, ["shell", "settings", "get", namespace, name], remaining()
+            ).strip()
+            if not current or _ACCOUNT_ERROR_RE.match(current):
+                raise ValueError(f"failed reading setting {key}")
+            if current == expected:
+                continue
+            if before is None:
+                self._adb(
+                    group, device_id, ["shell", "settings", "delete", namespace, name], remaining()
+                )
+            elif _SETTING_VALUE_RE.fullmatch(before):
+                self._adb(
+                    group,
+                    device_id,
+                    ["shell", "settings", "put", namespace, name, before],
+                    remaining(),
+                )
+            else:
+                raise ValueError(f"invalid snapshot setting value for {key}")
+            readback = self._adb(
+                group, device_id, ["shell", "settings", "get", namespace, name], remaining()
+            ).strip()
+            if readback != expected:
+                raise RuntimeError(f"failed restoring setting {key}")
+
+    def clean_snapshot(self, group, *, timeout, host_now=None):
+        deadline = self.monotonic() + timeout
+
+        def remaining():
+            left = deadline - self.monotonic()
+            if left <= 0:
+                raise TimeoutError()
+            return left
+
+        try:
+            remaining()
+            snapshots = self._load_snapshots(group)
+            for device in group["devices"]:
+                device_id = device["device_id"]
+                captured_at, snap, clock_basis = snapshots[device_id]
+                self._clean_device_snapshot(
+                    group, device_id, captured_at, snap, clock_basis, host_now, remaining
+                )
+            return True
         except Exception:
             return False
