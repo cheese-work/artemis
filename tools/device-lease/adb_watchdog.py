@@ -850,7 +850,7 @@ def _run_watchdog_locked(
         expected_present = set()
     else:
         expected_ready = set(state.get("last_ready_rig", [])) & usb_serials
-        expected_present = set(usb_serials)
+        expected_present = usb_serials - set(state["restart_suppressed"])
 
     owner = _new_owner()
     if force:

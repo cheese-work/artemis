@@ -468,6 +468,45 @@ sys.exit(2)
         self.assertEqual(result["ready_after"], ["rig-1", "rig-2"])
         self.assertEqual(len(self._systemctl_events()), 2)
 
+    def _assert_server_recovers_with_suppressed_phone(self, active_state):
+        self._plug_usb("rig-1")
+        self._plug_usb("rig-2")
+        healthy = [("rig-2", "device")]
+        self._set_adb_devices(healthy)
+        state = json.loads(self.adb_state.read_text())
+        state["restore_on_restart"] = healthy
+        self.adb_state.write_text(json.dumps(state))
+
+        self.assertEqual(self._run_watchdog()["action"], "noop")
+        self.now += 180
+        self.assertEqual(self._run_watchdog()["action"], "restarted")
+
+        state = json.loads(self.adb_state.read_text())
+        state.update(active_state=active_state, pid=0, next_pid=4300)
+        self.adb_state.write_text(json.dumps(state))
+        if active_state == "inactive":
+            self.assertEqual(self._run_watchdog()["action"], "noop")
+            self.now += 180
+        recovered = self._run_watchdog()
+
+        for _ in range(3):
+            self.now += 601
+            self._run_watchdog()
+        events = self._systemctl_events()
+        self.assertEqual(len(events), 2)
+        self.assertEqual(recovered["action"], "restarted")
+        self.assertEqual(recovered["ready_after"], ["rig-2"])
+        self.assertTrue(events[-1]["maintenance_active"])
+        self.assertEqual(events[-1]["acquire_code"], "maintenance")
+        maint = rpc(self.ctrl_sock, {"op": "maintenance", "args": {"action": "status"}})
+        self.assertFalse(maint["active"])
+
+    def test_failed_service_recovers_with_suppressed_phone(self):
+        self._assert_server_recovers_with_suppressed_phone("failed")
+
+    def test_inactive_service_recovers_with_suppressed_phone(self):
+        self._assert_server_recovers_with_suppressed_phone("inactive")
+
     def test_barrier_timeout_skips_restart_and_retries_in_10_min(self):
         # Active lease prevents maintenance begin from draining within begin_timeout.
         lease = self.broker.acquire(
